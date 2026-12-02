@@ -29,15 +29,30 @@ from .vectors import (
     vector_distance,
 )
 from .vector_providers import (
-    ChromaVectorClient,
-    MilvusVectorClient,
-    NBaseVectorClient,
-    PineconeVectorClient,
-    QdrantVectorClient,
     VectorProviderError,
     VectorStoreProvider,
-    WeaviateVectorClient,
     create_vector_store,
     detect_vector_provider,
     is_vector_connection_string,
 )
+
+# The provider implementations live in their own packages. They are imported
+# lazily so that importing a provider package (which imports the shared surface
+# above) never re-enters this package initialiser.
+_VECTOR_EXPORTS = {
+    "NBaseVectorClient": "nbase.vector",
+    "QdrantVectorClient": "qdrant.vector",
+    "ChromaVectorClient": "chroma.vector",
+    "PineconeVectorClient": "pinecone.vector",
+    "WeaviateVectorClient": "weaviate.vector",
+    "MilvusVectorClient": "milvus.vector",
+}
+
+
+def __getattr__(name: str):
+    target = _VECTOR_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    return getattr(importlib.import_module(target), name)

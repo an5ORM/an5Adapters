@@ -1,5 +1,12 @@
 package an5.adapters.vector;
 
+import an5.adapters.chroma.ChromaVectorProvider;
+import an5.adapters.milvus.MilvusVectorProvider;
+import an5.adapters.nbase.NBaseVectorProvider;
+import an5.adapters.pinecone.PineconeVectorProvider;
+import an5.adapters.qdrant.QdrantVectorProvider;
+import an5.adapters.weaviate.WeaviateVectorProvider;
+
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -13,13 +20,15 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.*;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Unified vector database client for AN5 ORM (Java) using {@code java.net.HttpURLConnection}.
  * Supports NBase, Qdrant, Chroma, Pinecone, Weaviate, and Milvus with zero external dependencies,
  * fully compatible with Java 8 / Android bytecode targets.
+ *
+ * <p>This class owns connection parsing, the shared JSON helpers and dispatch. Each
+ * backend lives in its own package ({@code an5.adapters.nbase}, {@code .qdrant}, ...)
+ * behind the internal {@link WireProvider} contract.</p>
  */
 public final class VectorStoreProvider {
 
@@ -126,8 +135,10 @@ public final class VectorStoreProvider {
     private final String dbName;
     private final String token;
     private final Duration timeout;
+    /** NBase search mode: auto, exact or hnsw. */
+    private final String method;
     private final Transport transport;
-    private final Map<String, String> chromaIds = new HashMap<>();
+    private final WireProvider wire;
 
     private VectorStoreProvider(
             Kind kind,
@@ -139,6 +150,7 @@ public final class VectorStoreProvider {
             String dbName,
             String token,
             Duration timeout,
+            String method,
             Transport transport) {
         this.kind = kind;
         this.endpoint = endpoint;
@@ -149,7 +161,38 @@ public final class VectorStoreProvider {
         this.dbName = dbName;
         this.token = token;
         this.timeout = timeout;
+        this.method = method;
         this.transport = transport != null ? transport : DEFAULT_TRANSPORT;
+        this.wire = wireFor(kind);
+    }
+
+    private static WireProvider wireFor(Kind kind) {
+        switch (kind) {
+            case NBASE:
+                return new NBaseVectorProvider();
+            case QDRANT:
+                return new QdrantVectorProvider();
+            case CHROMA:
+                return new ChromaVectorProvider();
+            case PINECONE:
+                return new PineconeVectorProvider();
+            case WEAVIATE:
+                return new WeaviateVectorProvider();
+            case MILVUS:
+                return new MilvusVectorProvider();
+            default:
+                throw new IllegalArgumentException("Unhandled vector database kind: " + kind);
+        }
+    }
+
+    /** FNV-1a 64-bit hash of the UTF-8 bytes of {@code value}, masked to 63 bits. */
+    public static String hashNBaseId(String value) {
+        return NBaseVectorProvider.hashNBaseId(value);
+    }
+
+    /** Maps an AN5 id onto the uint64 id space NBase requires. */
+    public static String toNBaseId(String id) {
+        return NBaseVectorProvider.toNBaseId(id);
     }
 
     public static Kind detectProvider(String connStr) {
@@ -248,11 +291,19 @@ public final class VectorStoreProvider {
                 params.get("dbName"),
                 tok,
                 Duration.ofMillis(Math.max(ms, 100L)),
+                params.get("method"),
                 transport);
     }
 
     public Kind getKind() { return kind; }
     public String getEndpoint() { return endpoint; }
+
+    public String collection() { return collection; }
+    public String namespace() { return namespace; }
+    public String tenant() { return tenant; }
+    public String database() { return database; }
+    public String dbName() { return dbName; }
+    public String method() { return method; }
 
     private Map<String, String> headers() {
         Map<String, String> h = new HashMap<>();
@@ -266,35 +317,13 @@ public final class VectorStoreProvider {
         return h;
     }
 
-    private String call(String method, String path, String body) throws IOException, InterruptedException {
+    public String call(String method, String path, String body) throws IOException, InterruptedException {
         return transport.request(method, endpoint + path, headers(), body, timeout);
     }
 
     public boolean health() {
         try {
-            switch (kind) {
-                case NBASE:
-                    call("GET", "/health", null);
-                    break;
-                case QDRANT:
-                    call("GET", "/healthz", null);
-                    break;
-                case CHROMA:
-                    call("GET", "/api/v2/heartbeat", null);
-                    break;
-                case PINECONE:
-                    call("POST", "/describe_index_stats", "{}");
-                    break;
-                case WEAVIATE:
-                    call("GET", "/v1/.well-known/ready", null);
-                    break;
-                case MILVUS:
-                    call("POST", "/v2/vectordb/collections/list", dbName != null ? "{\"dbName\":" + quote(dbName) + "}" : "{}");
-                    break;
-                default:
-                    return false;
-            }
-            return true;
+            return wire.health(this);
         } catch (Exception e) {
             return false;
         }
@@ -302,128 +331,64 @@ public final class VectorStoreProvider {
 
     public int upsert(List<VectorRecord> vectors) throws IOException, InterruptedException {
         if (vectors == null || vectors.isEmpty()) return 0;
-        switch (kind) {
-            case NBASE: {
-                StringBuilder sb = new StringBuilder("[");
-                for (int i = 0; i < vectors.size(); i++) {
-                    if (i > 0) sb.append(',');
-                    VectorRecord r = vectors.get(i);
-                    sb.append("{\"id\":").append(quote(r.id)).append(",\"vector\":").append(vecJson(r.vector)).append('}');
-                }
-                sb.append(']');
-                call("POST", "/api/vectors", sb.toString());
-                break;
-            }
-            case QDRANT: {
-                StringBuilder sb = new StringBuilder("{\"points\":[");
-                for (int i = 0; i < vectors.size(); i++) {
-                    if (i > 0) sb.append(',');
-                    VectorRecord r = vectors.get(i);
-                    sb.append("{\"id\":").append(quote(r.id)).append(",\"vector\":").append(vecJson(r.vector)).append('}');
-                }
-                sb.append("]}");
-                call("PUT", "/collections/" + enc(collection) + "/points?wait=true", sb.toString());
-                break;
-            }
-            case CHROMA: {
-                String cid = resolveChromaId(collection);
-                StringBuilder ids = new StringBuilder("[");
-                StringBuilder embs = new StringBuilder("[");
-                for (int i = 0; i < vectors.size(); i++) {
-                    if (i > 0) { ids.append(','); embs.append(','); }
-                    ids.append(quote(vectors.get(i).id));
-                    embs.append(vecJson(vectors.get(i).vector));
-                }
-                ids.append(']');
-                embs.append(']');
-                call("POST", chromaBase() + "/" + enc(cid) + "/upsert", "{\"ids\":" + ids + ",\"embeddings\":" + embs + "}");
-                break;
-            }
-            case PINECONE: {
-                StringBuilder sb = new StringBuilder("{\"vectors\":[");
-                for (int i = 0; i < vectors.size(); i++) {
-                    if (i > 0) sb.append(',');
-                    VectorRecord r = vectors.get(i);
-                    sb.append("{\"id\":").append(quote(r.id)).append(",\"values\":").append(vecJson(r.vector)).append('}');
-                }
-                sb.append(']');
-                if (namespace != null && !namespace.isEmpty()) sb.append(",\"namespace\":").append(quote(namespace));
-                sb.append('}');
-                call("POST", "/vectors/upsert", sb.toString());
-                break;
-            }
-            case WEAVIATE: {
-                StringBuilder sb = new StringBuilder("{\"objects\":[");
-                for (int i = 0; i < vectors.size(); i++) {
-                    if (i > 0) sb.append(',');
-                    VectorRecord r = vectors.get(i);
-                    sb.append("{\"class\":").append(quote(collection)).append(",\"id\":").append(quote(r.id)).append(",\"vector\":").append(vecJson(r.vector)).append('}');
-                }
-                sb.append("]}");
-                call("POST", "/v1/batch/objects", sb.toString());
-                break;
-            }
-            case MILVUS: {
-                StringBuilder sb = new StringBuilder("{\"collectionName\":").append(quote(collection)).append(",\"data\":[");
-                for (int i = 0; i < vectors.size(); i++) {
-                    if (i > 0) sb.append(',');
-                    VectorRecord r = vectors.get(i);
-                    sb.append("{\"id\":").append(quote(r.id)).append(",\"vector\":").append(vecJson(r.vector)).append('}');
-                }
-                sb.append(']');
-                if (dbName != null) sb.append(",\"dbName\":").append(quote(dbName));
-                sb.append('}');
-                call("POST", "/v2/vectordb/entities/upsert", sb.toString());
-                break;
-            }
-            default:
-                break;
-        }
-        return vectors.size();
+        return wire.upsert(this, vectors);
     }
 
     public String searchRaw(List<Double> vector, int k) throws IOException, InterruptedException {
-        String vec = vecJson(vector);
-        switch (kind) {
-            case NBASE:
-                return call("POST", "/api/search", "{\"vector\":" + vec + ",\"k\":" + k + ",\"includeMetadata\":true}");
-            case QDRANT:
-                return call("POST", "/collections/" + enc(collection) + "/points/search", "{\"vector\":" + vec + ",\"limit\":" + k + ",\"with_payload\":true}");
-            case CHROMA:
-                return call("POST", chromaBase() + "/" + enc(resolveChromaId(collection)) + "/query", "{\"query_embeddings\":[" + vec + "],\"n_results\":" + k + "}");
-            case PINECONE:
-                return call("POST", "/query", "{\"vector\":" + vec + ",\"topK\":" + k + ",\"includeMetadata\":true" + (namespace != null ? ",\"namespace\":" + quote(namespace) : "") + "}");
-            case WEAVIATE:
-                return call("POST", "/v1/graphql", "{\"query\":" + quote("{ Get { " + collection + "(nearVector: { vector: " + vec + " }, limit: " + k + ") { _additional { id distance } } } }") + "}");
-            case MILVUS:
-                return call("POST", "/v2/vectordb/entities/search", "{\"collectionName\":" + quote(collection) + ",\"data\":[" + vec + "],\"limit\":" + k + ",\"outputFields\":[\"*\"]}");
-            default:
-                throw new IllegalStateException("Unhandled vector database kind: " + kind);
-        }
+        return searchRaw(vector, k, "cosine");
     }
 
-    private String chromaBase() {
-        return "/api/v2/tenants/" + enc(tenant) + "/databases/" + enc(database) + "/collections";
+    /**
+     * Runs a similarity search. {@code metric} is nbase's metric name: cosine,
+     * euclidean, dot, etc. NBase reads {@code query}/{@code metric}/{@code mode}
+     * and returns {@code distance}; the old {@code vector}/{@code distanceMetric}
+     * keys were silently ignored.
+     */
+    public String searchRaw(List<Double> vector, int k, String metric) throws IOException, InterruptedException {
+        return wire.search(this, vector, k, metric);
     }
 
-    private String resolveChromaId(String name) throws IOException, InterruptedException {
-        if (chromaIds.containsKey(name)) return chromaIds.get(name);
-        try {
-            String res = call("GET", chromaBase() + "/" + enc(name), null);
-            Matcher m = Pattern.compile("\"id\"\\s*:\\s*\"([^\"]+)\"").matcher(res);
-            if (m.find()) {
-                chromaIds.put(name, m.group(1));
-                return m.group(1);
+    /** Serialises a metadata value without pulling in a JSON dependency. */
+    public static String jsonValue(Object value) {
+        if (value == null) return "null";
+        if (value instanceof String) return quote((String) value);
+        if (value instanceof Number || value instanceof Boolean) return String.valueOf(value);
+        if (value instanceof Map) {
+            StringBuilder sb = new StringBuilder("{");
+            boolean first = true;
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) value).entrySet()) {
+                if (!first) sb.append(',');
+                first = false;
+                sb.append(quote(String.valueOf(e.getKey()))).append(':').append(jsonValue(e.getValue()));
             }
-        } catch (IOException ignored) {}
-        String created = call("POST", chromaBase(), "{\"name\":" + quote(name) + ",\"get_or_create\":true}");
-        Matcher m = Pattern.compile("\"id\"\\s*:\\s*\"([^\"]+)\"").matcher(created);
-        String cid = m.find() ? m.group(1) : name;
-        chromaIds.put(name, cid);
-        return cid;
+            return sb.append('}').toString();
+        }
+        if (value instanceof Collection) {
+            StringBuilder sb = new StringBuilder("[");
+            boolean first = true;
+            for (Object item : (Collection<?>) value) {
+                if (!first) sb.append(',');
+                first = false;
+                sb.append(jsonValue(item));
+            }
+            return sb.append(']').toString();
+        }
+        return quote(String.valueOf(value));
     }
 
-    private static String enc(String s) {
+    public static String metadataJson(Map<String, Object> metadata) {
+        if (metadata == null || metadata.isEmpty()) return null;
+        StringBuilder sb = new StringBuilder("{");
+        boolean first = true;
+        for (Map.Entry<String, Object> e : metadata.entrySet()) {
+            if (!first) sb.append(',');
+            first = false;
+            sb.append(quote(e.getKey())).append(':').append(jsonValue(e.getValue()));
+        }
+        return sb.append('}').toString();
+    }
+
+    public static String enc(String s) {
         try {
             return URLEncoder.encode(s, "UTF-8");
         } catch (UnsupportedEncodingException e) {
@@ -431,11 +396,11 @@ public final class VectorStoreProvider {
         }
     }
 
-    private static String quote(String s) {
+    public static String quote(String s) {
         return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
     }
 
-    private static String vecJson(List<Double> v) {
+    public static String vecJson(List<Double> v) {
         StringBuilder sb = new StringBuilder("[");
         for (int i = 0; i < v.size(); i++) {
             if (i > 0) sb.append(',');

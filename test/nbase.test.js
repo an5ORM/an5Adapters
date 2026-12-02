@@ -13,10 +13,13 @@ const {
   NBaseError,
   parseNBaseConnectionString,
   isNBaseConnectionString,
-  extractEmbeddedNBase,
   createNBaseClient,
   buildVectorId,
   parseVectorId,
+  toNBaseId,
+  hashNBaseId,
+  preserveIdPrecision,
+  resolveNBaseHit,
 } = require(path.join(root, 'dist', 'nbase', 'index.js'));
 const { createAn5Adapter, setAdapterMetadata } = require(path.join(root, 'dist', 'index.js'));
 
@@ -62,7 +65,9 @@ function stubFetch(routes) {
     return {
       ok: result.status === undefined || result.status < 400,
       status: result.status ?? 200,
-      text: async () => JSON.stringify(result.body ?? {}),
+      // `raw` sends the body verbatim, which is how a fixture keeps an
+      // integer above Number.MAX_SAFE_INTEGER exact on the way in.
+      text: async () => (result.raw !== undefined ? result.raw : JSON.stringify(result.body ?? {})),
     };
   };
   return { impl, calls };
@@ -107,6 +112,54 @@ test('createNBaseClient accepts a string or an object', () => {
   assert.ok(createNBaseClient({ url: 'http://localhost:1307' }).client);
 });
 
+// ─── uint64 id mapping ───────────────────────────────────────────────────────
+
+console.log('\nuint64 id mapping:');
+
+test('a Model:id string hashes onto a 64-bit decimal id', () => {
+  const wire = toNBaseId('User:u1');
+  assert.match(wire, /^\d+$/);
+  assert.ok(BigInt(wire) <= 0x7fffffffffffffffn, `${wire} must fit a signed 64-bit integer`);
+});
+
+test('the hash is deterministic and model-scoped', () => {
+  assert.strictEqual(toNBaseId('User:u1'), toNBaseId('User:u1'));
+  assert.strictEqual(toNBaseId('User:u1'), hashNBaseId('User:u1').toString());
+  assert.notStrictEqual(toNBaseId('User:1'), toNBaseId('Post:1'));
+  assert.strictEqual(toNBaseId('User:1'), toNBaseId('User:1'));
+});
+
+test('numeric ids are passed through untouched', () => {
+  assert.strictEqual(toNBaseId(42), '42');
+  assert.strictEqual(toNBaseId('42'), '42');
+  assert.strictEqual(toNBaseId('18446744073709551615'), '18446744073709551615');
+});
+
+test('a non-integer id is rejected', () => {
+  assert.throws(() => toNBaseId(1.5), /non-negative safe integers/);
+});
+
+test('ids above Number.MAX_SAFE_INTEGER survive JSON.parse', () => {
+  const raw = '{"id":9007199254740993,"metadata":{"an5Id":9007199254740993}}';
+  const parsed = JSON.parse(preserveIdPrecision(raw));
+  assert.strictEqual(parsed.id, '9007199254740993');
+  assert.strictEqual(parsed.metadata.an5Id, '9007199254740993');
+  // Safe integers and ordinary strings keep their original JSON shape.
+  const plain = JSON.parse(preserveIdPrecision('{"id":7,"ids":[1,2],"metadata":{"n":3}}'));
+  assert.strictEqual(plain.id, 7);
+  assert.deepStrictEqual(plain.ids, [1, 2]);
+  assert.strictEqual(plain.metadata.n, 3);
+});
+
+test('a hit maps back to its Model:id through metadata', () => {
+  const hit = { id: 7052709461279881170n.toString(), metadata: { an5Id: 'u1', an5Model: 'User' } };
+  assert.deepStrictEqual(resolveNBaseHit(hit, 'an5Id', 'an5Model'), { id: 'u1', model: 'User' });
+  // A bare uint64 with no metadata has no AN5 row behind it.
+  assert.strictEqual(resolveNBaseHit({ id: 7052709461279881170n.toString() }, 'an5Id', 'an5Model'), null);
+  // Ids written outside an5 keep the legacy `Model:id` shape.
+  assert.deepStrictEqual(resolveNBaseHit({ id: 'User:u9' }, 'an5Id', 'an5Model'), { id: 'u9', model: 'User' });
+});
+
 // ─── REST client ──────────────────────────────────────────────────────────────
 
 console.log('\nREST client:');
@@ -120,52 +173,98 @@ async function main() {
     assert.ok(calls.some((c) => c.key === 'GET /health'));
   });
 
-  await atest('addVectors() posts a single vector unwrapped', async () => {
-    const { nbase, calls } = client({ 'POST /api/vectors': { body: { success: true, count: 1, addedIds: ['User:u1'] } } });
+  await atest('addVectors() posts one vector as an array of uint64 ids', async () => {
+    const { nbase, calls } = client({ 'POST /api/vectors': { body: { success: true, added: 1 } } });
     const result = await nbase.addVectors([{ id: 'User:u1', vector: [1, 2, 3] }]);
     assert.strictEqual(result.count, 1);
-    assert.deepStrictEqual(calls[0].body.vectors, { id: 'User:u1', vector: [1, 2, 3] });
+    assert.ok(Array.isArray(calls[0].body.vectors));
+    assert.strictEqual(calls[0].body.vectors.length, 1);
+    assert.strictEqual(calls[0].body.vectors[0].id, toNBaseId('User:u1'));
+    assert.deepStrictEqual(calls[0].body.vectors[0].vector, [1, 2, 3]);
+    assert.deepStrictEqual(result.ids, [toNBaseId('User:u1')]);
   });
 
   await atest('addVectors() posts a bulk array for many vectors', async () => {
-    const { nbase, calls } = client({ 'POST /api/vectors': { body: { success: true, count: 2 } } });
+    const { nbase, calls } = client({ 'POST /api/vectors': { body: { success: true, added: 2 } } });
     await nbase.addVectors([
       { id: 'User:u1', vector: [1, 2] },
       { id: 'User:u2', vector: [3, 4] },
     ]);
     assert.ok(Array.isArray(calls[0].body.vectors));
     assert.strictEqual(calls[0].body.vectors.length, 2);
+    assert.deepStrictEqual(calls[0].body.vectors.map((v) => v.id), [toNBaseId('User:u1'), toNBaseId('User:u2')]);
   });
 
-  await atest('search() sends the query vector and returns ordered results', async () => {
+  await atest('addVectors() answers an empty batch without a request', async () => {
+    const { nbase, calls } = client({ 'POST /api/vectors': { body: { success: true, added: 0 } } });
+    const result = await nbase.addVectors([]);
+    assert.strictEqual(result.count, 0);
+    assert.strictEqual(calls.length, 0);
+  });
+
+  await atest('search() sends query/metric/mode and reads `distance`', async () => {
     const { nbase, calls } = client({
       'POST /api/search': {
-        body: { results: [{ id: 'User:u1', dist: 0.1 }, { id: 'User:u2', dist: 0.4 }], count: 2 },
+        // A raw body keeps the fixture's 64-bit id exact; JSON.stringify would
+        // round it to 7052709461279881000 before the stub ever saw it.
+        raw: '{"results":[{"id":7052709461279881170,"distance":0.1},{"id":8,"distance":0.4}],"count":2}',
       },
     });
     const results = await nbase.search([1, 2, 3], { k: 2, distanceMetric: 'cosine', method: 'hnsw' });
     assert.strictEqual(results.length, 2);
-    assert.strictEqual(results[0].dist, 0.1);
+    assert.strictEqual(results[0].distance, 0.1);
+    assert.strictEqual(results[0].dist, 0.1, 'the legacy field stays in sync');
     assert.deepStrictEqual(calls[0].body.query, [1, 2, 3]);
     assert.strictEqual(calls[0].body.k, 2);
-    assert.strictEqual(calls[0].body.distanceMetric, 'cosine');
-    assert.strictEqual(calls[0].body.method, 'hnsw');
+    assert.strictEqual(calls[0].body.metric, 'cosine');
+    assert.strictEqual(calls[0].body.mode, 'hnsw');
+    assert.strictEqual(calls[0].body.distanceMetric, undefined, 'the pre-1.x field is not sent');
+    assert.strictEqual(calls[0].body.method, undefined, 'the pre-1.x field is not sent');
+    // Ids past 2^53 are handed back as decimal strings instead of rounded doubles.
+    assert.strictEqual(results[0].id, '7052709461279881170');
+  });
+
+  await atest('search() maps the clustered hint onto nbase auto mode', async () => {
+    const { nbase, calls } = client({ 'POST /api/search': { body: { results: [] } } });
+    await nbase.search([1], { method: 'clustered', distanceMetric: 'dot' });
+    assert.strictEqual(calls[0].body.mode, 'auto');
+    assert.strictEqual(calls[0].body.metric, 'dot');
+  });
+
+  await atest('search() passes filters and include flags through', async () => {
+    const { nbase, calls } = client({ 'POST /api/search': { body: { results: [] } } });
+    await nbase.search([1], { filters: { an5Model: 'User' }, includeVectors: true, skipCache: true });
+    assert.deepStrictEqual(calls[0].body.filters, { an5Model: 'User' });
+    assert.strictEqual(calls[0].body.includeVectors, true);
+    assert.strictEqual(calls[0].body.skipCache, true);
   });
 
   await atest('get() returns undefined for a missing id', async () => {
-    const { nbase } = client({ 'GET /api/vectors/missing': { status: 404, body: { error: 'not found' } } });
-    assert.strictEqual(await nbase.get('missing'), undefined);
+    const { nbase, calls } = client({ 'GET /api/vectors/7': { status: 404, body: { error: 'not found' } } });
+    assert.strictEqual(await nbase.get(7), undefined);
+    assert.ok(calls.some((c) => c.key === 'GET /api/vectors/7'), 'the numeric id is used verbatim');
   });
 
-  await atest('delete() and updateMetadata() call the right routes', async () => {
+  await atest('delete() and updateMetadata() hash the AN5 id onto the route', async () => {
+    const wire = toNBaseId('User:u1');
     const { nbase, calls } = client({
-      'DELETE /api/vectors/User%3Au1': { body: { success: true } },
-      'PATCH /api/vectors/User%3Au1/metadata': { body: { success: true } },
+      [`DELETE /api/vectors/${wire}`]: { body: { success: true } },
+      [`PATCH /api/vectors/${wire}/metadata`]: { body: { success: true } },
     });
     await nbase.delete('User:u1');
     await nbase.updateMetadata('User:u1', { label: 'vip' });
-    assert.ok(calls.some((c) => c.key.startsWith('DELETE')));
-    assert.ok(calls.some((c) => c.key.startsWith('PATCH')));
+    assert.ok(calls.some((c) => c.key === `DELETE /api/vectors/${wire}`));
+    assert.ok(calls.some((c) => c.key === `PATCH /api/vectors/${wire}/metadata`));
+    assert.ok(!calls.some((c) => c.key.includes('User')), 'the AN5 id never reaches the wire');
+  });
+
+  await atest('an unhealthy server reports its reason instead of throwing', async () => {
+    const { nbase } = client({
+      'GET /health': { status: 503, body: { error: 'database stats unavailable' } },
+    });
+    const health = await nbase.health();
+    assert.strictEqual(health.status, 'error');
+    assert.strictEqual(health.error, 'database stats unavailable');
   });
 
   await atest('an HTTP error is surfaced with the server message', async () => {
@@ -218,7 +317,9 @@ async function main() {
   atest('a nbase:// connection string configures a vector-only adapter', async () => {
     const { impl, calls } = stubFetch({
       'GET /health': { body: { status: 'ok' } },
-      'POST /api/search': { body: { results: [{ id: 'User:u1', dist: 0.2 }] } },
+      'POST /api/search': {
+        raw: '{"results":[{"id":7052709461279881170,"distance":0.2,"metadata":{"an5Id":"u1","an5Model":"User"}}]}',
+      },
     });
     const db = createAn5Adapter({ connectionString: 'nbase://localhost:1307' });
     db._nbaseConfig = require(path.join(root, 'dist', 'nbase', 'index.js')).parseNBaseConnectionString('nbase://localhost:1307');
@@ -234,12 +335,17 @@ async function main() {
     // With no relational table the id and metadata are the result.
     assert.strictEqual(hits[0].an5Id, 'u1');
     assert.strictEqual(hits[0].an5Model, 'User');
+    assert.strictEqual(hits[0].id, 'User:u1');
   });
 
   atest('a database connection string plus nbase:// runs search in NBase', async () => {
     const { impl, calls } = stubFetch({
       'POST /api/search': {
-        body: { results: [{ id: 'User:u1', dist: 0.2, metadata: { an5Id: 'u1', an5Model: 'User' } }] },
+        body: {
+          results: [
+            { id: toNBaseId('User:u1'), distance: 0.2, metadata: { an5Id: 'u1', an5Model: 'User' } },
+          ],
+        },
       },
     });
     const { engine, execCalls } = fakeEngine((query, params) => {
@@ -348,13 +454,13 @@ async function main() {
     assert.ok(!('__an5_nbase_key' in rows[0]), 'internal key column must not leak');
   });
 
-  await atest('a dot-product request maps to the cosine metric', async () => {
+  await atest('a dot-product request is ranked by nbase\'s dot metric', async () => {
     const { db, nbaseCalls } = setupAdapter({
-      'POST /api/search': { body: { results: [{ id: 'User:u1', dist: 0.5, metadata: { an5Id: 'u1' } }] } },
+      'POST /api/search': { body: { results: [{ id: 'User:u1', distance: 0.5, metadata: { an5Id: 'u1' } }] } },
     });
     await db.table('User').vectorSearch({ vector: [1, 0], distanceMetric: 'dot' });
     const search = nbaseCalls.find((c) => c.key === 'POST /api/search');
-    assert.strictEqual(search.body.distanceMetric, 'cosine');
+    assert.strictEqual(search.body.metric, 'dot');
   });
 
   await atest('a NBase outage falls back to the database instead of failing', async () => {
@@ -389,10 +495,12 @@ async function main() {
     assert.strictEqual(result.indexed, 2);
 
     const payload = nbaseCalls.find((c) => c.key === 'POST /api/vectors').body.vectors;
-    assert.strictEqual(payload[0].id, 'User:u1');
+    // The wire id is the uint64 hash; the AN5 id travels in the metadata.
+    assert.strictEqual(payload[0].id, toNBaseId('User:u1'));
     assert.deepStrictEqual(payload[0].vector, [1, 2]);
     assert.strictEqual(payload[0].metadata.an5Id, 'u1');
     assert.strictEqual(payload[0].metadata.an5Model, 'User');
+    assert.strictEqual(payload[1].id, toNBaseId('User:u2'));
   });
 
   await atest('indexVectorsInNBase explains itself when NBase is missing', async () => {

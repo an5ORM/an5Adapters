@@ -1,0 +1,53 @@
+import Foundation
+
+/// Vector databases AN5 can use for similarity search.
+public enum VectorProviderKind: String, Sendable {
+    case nbase
+    case qdrant
+    case chroma
+    case pinecone
+    case weaviate
+    case milvus
+}
+
+/// A vector to store: the AN5 id, the embedding and its metadata.
+public struct VectorRecord: Sendable {
+    public let id: String
+    public let vector: [Double]
+    public let metadata: [String: String]?
+
+    public init(id: String, vector: [Double], metadata: [String: String]? = nil) {
+        self.id = id
+        self.vector = vector
+        self.metadata = metadata
+    }
+}
+
+/// A similarity search result. Lower `distance` is closer.
+public struct VectorSearchHit: Sendable {
+    public let id: String
+    public let distance: Double
+
+    public init(id: String, distance: Double) {
+        self.id = id
+        self.distance = distance
+    }
+}
+
+/// Connection defaults a provider contributes to connection-string parsing.
+struct VectorProviderDescriptor {
+    let scheme: String
+    let endpoint: String
+    let collection: String
+
+    static func forKind(_ kind: VectorProviderKind) -> VectorProviderDescriptor {
+        switch kind {
+        case .nbase: return NBaseVectorProvider.descriptor
+        case .qdrant: return QdrantVectorProvider.descriptor
+        case .chroma: return ChromaVectorProvider.descriptor
+        case .pinecone: return PineconeVectorProvider.descriptor
+        case .weaviate: return WeaviateVectorProvider.descriptor
+        case .milvus: return MilvusVectorProvider.descriptor
+        }
+    }
+}

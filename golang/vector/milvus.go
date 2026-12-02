@@ -1,0 +1,131 @@
+// Milvus vector database client.
+package vector
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ─── Milvus ──────────────────────────────────────────────────────────────────
+
+type MilvusClient struct {
+	baseConfig
+	Collection string
+	DBName     string
+}
+
+func NewMilvusClient(endpoint, collection, dbName, token string, httpClient HTTPDoer) *MilvusClient {
+	if collection == "" {
+		collection = "an5"
+	}
+	return &MilvusClient{
+		baseConfig: baseConfig{provider: "milvus", endpoint: strings.TrimRight(endpoint, "/"), token: token, idField: "an5Id", modelField: "an5Model", timeout: 30 * time.Second, httpClient: httpClient},
+		Collection: collection,
+		DBName:     dbName,
+	}
+}
+
+func (c *MilvusClient) headers() map[string]string {
+	if c.token != "" {
+		return map[string]string{"Authorization": "Bearer " + c.token}
+	}
+	return nil
+}
+
+func (c *MilvusClient) Health(ctx context.Context) (map[string]interface{}, error) {
+	body := map[string]interface{}{}
+	if c.DBName != "" {
+		body["dbName"] = c.DBName
+	}
+	var res map[string]interface{}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/v2/vectordb/collections/list", c.headers(), body, &res); err != nil {
+		return map[string]interface{}{"ok": false, "provider": c.provider, "error": err.Error()}, err
+	}
+	return map[string]interface{}{"ok": true, "provider": c.provider, "endpoint": c.endpoint}, nil
+}
+
+func (c *MilvusClient) Upsert(ctx context.Context, vectors []VectorRecord, opts *UpsertOptions) (int, error) {
+	if len(vectors) == 0 {
+		return 0, nil
+	}
+	col := c.Collection
+	if opts != nil && opts.Collection != "" {
+		col = opts.Collection
+	}
+	data := make([]map[string]interface{}, len(vectors))
+	for i, v := range vectors {
+		row := map[string]interface{}{"id": v.ID, "vector": v.Vector}
+		for mk, mv := range v.Metadata {
+			row[mk] = mv
+		}
+		data[i] = row
+	}
+	body := map[string]interface{}{"collectionName": col, "data": data}
+	if c.DBName != "" {
+		body["dbName"] = c.DBName
+	}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/v2/vectordb/entities/upsert", c.headers(), body, nil); err != nil {
+		return 0, err
+	}
+	return len(vectors), nil
+}
+
+func (c *MilvusClient) Search(ctx context.Context, vector []float64, opts *SearchOptions) ([]VectorSearchHit, error) {
+	col := c.Collection
+	k := 10
+	if opts != nil {
+		if opts.Collection != "" {
+			col = opts.Collection
+		}
+		if opts.K > 0 {
+			k = opts.K
+		}
+	}
+	body := map[string]interface{}{"collectionName": col, "data": [][]float64{vector}, "limit": k, "outputFields": []string{"*"}}
+	if c.DBName != "" {
+		body["dbName"] = c.DBName
+	}
+	var res struct {
+		Data []map[string]interface{} `json:"data"`
+	}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/v2/vectordb/entities/search", c.headers(), body, &res); err != nil {
+		return nil, err
+	}
+	hits := make([]VectorSearchHit, 0, len(res.Data))
+	for _, item := range res.Data {
+		dist, _ := item["distance"].(float64)
+		meta := map[string]interface{}{}
+		for mk, mv := range item {
+			if mk != "id" && mk != "distance" && mk != "vector" {
+				meta[mk] = mv
+			}
+		}
+		hits = append(hits, VectorSearchHit{ID: fmt.Sprint(item["id"]), Distance: dist, Metadata: meta})
+	}
+	return hits, nil
+}
+
+func (c *MilvusClient) Delete(ctx context.Context, ids []string, opts *DeleteOptions) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	col := c.Collection
+	if opts != nil && opts.Collection != "" {
+		col = opts.Collection
+	}
+	quoted := make([]string, len(ids))
+	for i, id := range ids {
+		quoted[i] = strconv.Quote(id)
+	}
+	body := map[string]interface{}{"collectionName": col, "filter": "id in [" + strings.Join(quoted, ", ") + "]"}
+	if c.DBName != "" {
+		body["dbName"] = c.DBName
+	}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/v2/vectordb/entities/delete", c.headers(), body, nil); err != nil {
+		return 0, err
+	}
+	return len(ids), nil
+}

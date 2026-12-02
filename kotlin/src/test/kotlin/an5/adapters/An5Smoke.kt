@@ -23,12 +23,21 @@ object An5Smoke {
         transactions()
         vectorFallback()
         sqliteVectorSearch()
+        nbaseIds()
 
         if (failures > 0) {
             println("kotlin smoke: $failures check(s) failed")
             kotlin.system.exitProcess(1)
         }
         println("kotlin smoke: all checks passed")
+    }
+
+    private fun nbaseIds() {
+        val wire = VectorProviders.nbaseId("Doc:1")
+        check("nbase id is a decimal uint64") { wire.matches(Regex("\\d+")) }
+        check("nbase hash is deterministic") { wire == VectorProviders.nbaseHash("Doc:1") }
+        check("nbase ids differ per model") { wire != VectorProviders.nbaseId("Post:1") }
+        check("nbase numeric ids pass through") { VectorProviders.nbaseId("42") == "42" }
     }
 
     private fun crud() {

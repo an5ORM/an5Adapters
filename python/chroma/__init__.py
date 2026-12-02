@@ -1,3 +1,5 @@
-from base.vector_providers import ChromaVectorClient
+"""Chroma vector database client."""
+
+from .vector import ChromaVectorClient
 
 __all__ = ["ChromaVectorClient"]

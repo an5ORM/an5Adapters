@@ -10,6 +10,7 @@ import an5.adapters.base.Metadata;
 import an5.adapters.base.SqlBuilder;
 import an5.adapters.base.SqliteVectors;
 import an5.adapters.base.Vectors;
+import an5.adapters.vector.VectorStoreProvider;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -49,6 +50,7 @@ public final class An5AdaptersSmoke {
     sqliteVectorCodecAndPlan();
     sqliteVectorSearch();
     sqliteVectorColumnRoundTrip();
+    checkNBaseProtocol();
 
     if (failures > 0) {
       System.out.println("java smoke: " + failures + " check(s) failed");
@@ -58,6 +60,37 @@ public final class An5AdaptersSmoke {
   }
 
   // ─── Units ──────────────────────────────────────────────────────────────────────
+
+  private static void checkNBaseProtocol() throws Exception {
+    String wire = VectorStoreProvider.toNBaseId("Doc:1");
+    equals("nbase id is a decimal uint64", true, wire.matches("\\d+"));
+    equals("nbase hash is deterministic", VectorStoreProvider.hashNBaseId("Doc:1"), wire);
+    equals("nbase ids differ per model", false, wire.equals(VectorStoreProvider.toNBaseId("Post:1")));
+    equals("nbase numeric id passes through", "42", VectorStoreProvider.toNBaseId("42"));
+
+    final String[] lastPath = {""};
+    final String[] lastBody = {""};
+    VectorStoreProvider.Transport transport = (method, url, headers, body, timeout) -> {
+      lastPath[0] = method + " " + url;
+      lastBody[0] = body == null ? "" : body;
+      return url.contains("/api/search") ? "{\"results\":[]}" : "{\"added\":1}";
+    };
+    VectorStoreProvider nbase =
+        VectorStoreProvider.fromConnectionString("nbase://localhost:1307?method=hnsw", transport);
+
+    nbase.upsert(java.util.Collections.singletonList(
+        new VectorStoreProvider.VectorRecord("Doc:1", java.util.Arrays.asList(1.0, 0.0), null)));
+    equals("nbase upsert route", "POST http://localhost:1307/api/vectors", lastPath[0]);
+    equals("nbase upsert wraps a vectors array", true, lastBody[0].startsWith("{\"vectors\":[{"));
+    equals("nbase upsert hashes the id", true, lastBody[0].contains("\"id\":\"" + wire + "\""));
+
+    nbase.searchRaw(java.util.Arrays.asList(1.0, 0.0), 3, "dot");
+    equals("nbase search route", "POST http://localhost:1307/api/search", lastPath[0]);
+    equals("nbase search sends query", true, lastBody[0].contains("\"query\":["));
+    equals("nbase search sends metric", true, lastBody[0].contains("\"metric\":\"dot\""));
+    equals("nbase search sends mode", true, lastBody[0].contains("\"mode\":\"hnsw\""));
+    equals("nbase search drops the old field", false, lastBody[0].contains("distanceMetric"));
+  }
 
   private static void checkDialectDetection() {
     equals("mssql adoc", Dialect.MSSQL, Dialect.detect("Server=db;Database=app"));

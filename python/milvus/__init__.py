@@ -1,3 +1,5 @@
-from base.vector_providers import MilvusVectorClient
+"""Milvus vector database client."""
+
+from .vector import MilvusVectorClient
 
 __all__ = ["MilvusVectorClient"]

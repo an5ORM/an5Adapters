@@ -1,0 +1,52 @@
+//! Weaviate wire contract: batch objects, the ready probe and GraphQL search.
+
+use super::*;
+
+pub(super) fn health(client: &HttpVectorClient) -> VectorResult<Value> {
+    client.call("GET", "/v1/.well-known/ready", None)
+}
+
+pub(super) fn upsert(
+    client: &HttpVectorClient,
+    vectors: &[VectorRecord],
+    col: &str,
+) -> VectorResult<usize> {
+    let objs: Vec<Value> = vectors
+        .iter()
+        .map(|v| json!({ "class": col, "id": v.id, "vector": v.vector, "properties": v.metadata.clone().unwrap_or_default() }))
+        .collect();
+    client.call("POST", "/v1/batch/objects", Some(&json!({ "objects": objs })))?;
+    Ok(vectors.len())
+}
+
+pub(super) fn search(
+    client: &HttpVectorClient,
+    vector: &[f64],
+    _opts: &VectorSearchOptions,
+    k: usize,
+    _metric: &str,
+    col: &str,
+) -> VectorResult<Vec<VectorSearchHit>> {
+    let vec_json = serde_json::to_string(vector).unwrap_or_else(|_| "[]".into());
+    let gql = format!("{{ Get {{ {col}(nearVector: {{ vector: {vec_json} }}, limit: {k}) {{ an5Id an5Model _additional {{ id distance }} }} }} }}");
+    let res = client.call("POST", "/v1/graphql", Some(&json!({ "query": gql })))?;
+    let items = res.pointer(&format!("/data/Get/{col}")).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .map(|item| {
+            let add = item.get("_additional").and_then(|v| v.as_object());
+            let id = add.and_then(|a| a.get("id")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let distance = add.and_then(|a| a.get("distance")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let mut meta = item.as_object().cloned().unwrap_or_default();
+            meta.remove("_additional");
+            VectorSearchHit { id, distance, metadata: Some(meta), vector: None }
+        })
+        .collect())
+}
+
+pub(super) fn delete(client: &HttpVectorClient, ids: &[String], col: &str) -> VectorResult<usize> {
+    for id in ids {
+        client.call("DELETE", &format!("/v1/objects/{col}/{id}"), None)?;
+    }
+    Ok(ids.len())
+}

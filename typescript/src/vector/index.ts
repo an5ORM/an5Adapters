@@ -2,6 +2,7 @@ import {
   NBaseError,
   NBaseVectorClient,
   isNBaseConnectionString,
+  originalIdFromMetadata,
   parseNBaseConnectionString,
   type NBaseAdapterConfig,
 } from '../nbase';
@@ -77,17 +78,20 @@ export class NBaseVectorStoreAdapter implements VectorStoreProvider {
     try {
       const hits = await this.client.search(vector, {
         ...(options.k !== undefined ? { k: options.k } : {}),
-        distanceMetric: options.distanceMetric === 'euclidean' ? 'euclidean' : 'cosine',
+        // nbase ranks by the requested metric; `dot` is a first-class metric
+        // since 1.x, so the caller's choice goes through unchanged.
+        distanceMetric: options.distanceMetric ?? 'cosine',
         includeMetadata: options.includeMetadata ?? true,
         ...(options.includeVectors !== undefined ? { includeVectors: options.includeVectors } : {}),
         ...(options.filter !== undefined ? { filters: options.filter } : {}),
         ...(this.config.method ? { method: this.config.method } : {}),
       });
-      return hits.map((h) => ({
-        id: h.id,
-        distance: h.dist,
-        ...(h.metadata ? { metadata: h.metadata } : {}),
-        ...(h.vector ? { vector: h.vector } : {}),
+      return hits.map((hit) => ({
+        // The wire id is a uint64 nbase assigned; the AN5 id lives in metadata.
+        id: originalIdFromMetadata(hit.metadata, this.idField, this.modelField) ?? hit.id,
+        distance: hit.distance,
+        ...(hit.metadata ? { metadata: hit.metadata } : {}),
+        ...(hit.vector ? { vector: hit.vector } : {}),
       }));
     } catch (err) {
       if (err instanceof NBaseError) {

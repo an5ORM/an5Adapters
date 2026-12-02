@@ -33,12 +33,12 @@ func stubHTTP(routes map[string]string) HTTPDoer {
 
 func TestDetectAndCreateVectorStore(t *testing.T) {
 	cases := map[string]string{
-		"nbase://localhost:1307":               "nbase",
-		"qdrant://localhost:6333/docs":         "qdrant",
-		"chroma://localhost:8000/docs":         "chroma",
-		"pinecone://idx.pinecone.io/ns1":       "pinecone",
-		"weaviate://localhost:8080/Article":    "weaviate",
-		"milvus://localhost:19530/docs":        "milvus",
+		"nbase://localhost:1307":            "nbase",
+		"qdrant://localhost:6333/docs":      "qdrant",
+		"chroma://localhost:8000/docs":      "chroma",
+		"pinecone://idx.pinecone.io/ns1":    "pinecone",
+		"weaviate://localhost:8080/Article": "weaviate",
+		"milvus://localhost:19530/docs":     "milvus",
 	}
 	for conn, want := range cases {
 		if got := DetectVectorProvider(conn); got != want {
@@ -61,9 +61,9 @@ func TestAllGoVectorClients(t *testing.T) {
 	ctx := context.Background()
 
 	q := NewQdrantClient("http://localhost:6333", "docs", "qk", stubHTTP(map[string]string{
-		"GET /healthz":                        `{"status":"ok"}`,
-		"PUT /collections/docs/points?wait=true": `{"status":"ok"}`,
-		"POST /collections/docs/points/search":   `{"result":[{"id":"Doc:1","score":0.9,"payload":{"an5Id":"1"}}]}`,
+		"GET /healthz":                                   `{"status":"ok"}`,
+		"PUT /collections/docs/points?wait=true":         `{"status":"ok"}`,
+		"POST /collections/docs/points/search":           `{"result":[{"id":"Doc:1","score":0.9,"payload":{"an5Id":"1"}}]}`,
 		"POST /collections/docs/points/delete?wait=true": `{"status":"ok"}`,
 	}))
 	if h, err := q.Health(ctx); err != nil || h["ok"] != true {
@@ -80,8 +80,8 @@ func TestAllGoVectorClients(t *testing.T) {
 	}
 
 	ch := NewChromaClient("http://localhost:8000", "docs", "", "", "", stubHTTP(map[string]string{
-		"GET /api/v2/heartbeat":                                                          `{}`,
-		"GET /api/v2/tenants/default_tenant/databases/default_database/collections/docs": `{"id":"cid-1"}`,
+		"GET /api/v2/heartbeat": `{}`,
+		"GET /api/v2/tenants/default_tenant/databases/default_database/collections/docs":          `{"id":"cid-1"}`,
 		"POST /api/v2/tenants/default_tenant/databases/default_database/collections/cid-1/upsert": `{}`,
 		"POST /api/v2/tenants/default_tenant/databases/default_database/collections/cid-1/query":  `{"ids":[["Doc:1"]],"distances":[[0.2]],"metadatas":[[{"an5Id":"1"}]]}`,
 		"POST /api/v2/tenants/default_tenant/databases/default_database/collections/cid-1/delete": `{}`,

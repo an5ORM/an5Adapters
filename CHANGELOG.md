@@ -8,11 +8,13 @@
 - **`groupBy` HAVING** — filter aggregate results (`_count`, `_sum`, `_avg`, `_min`, `_max`) and grouped scalar fields with `AND`/`OR`/`NOT`, plus per-field `_count` and filtered relation counts (`_count: { select, where }`). Kotlin and Swift expose `relationCounts()`.
 - **Strict query validation** — unknown filter fields and operators, unknown or duplicate relation operators, invalid `mode` values and malformed `_count`/`having` payloads throw instead of being ignored. Python resolves snake_case keys and accepts filter dataclasses; Go adds `BoolFilter.Not`; Swift compares `NSNull`.
 - **SQLite offset pagination** for the Rust and Go runtimes, and Google Sheets `groupBy` parity.
+- **NBase 1.23.0 protocol alignment in every runtime** — vector ids are mapped onto NBase's `uint64` space with the same 63-bit FNV-1a hash (`hash_nbase_id` / `toNBaseId` / `NBaseIds.id`), and the original `Model:id` value is kept in the vector metadata (`an5Id`/`an5Model`) so search hits hydrate back to relational rows. Upsert now always sends `{"vectors":[…]}`; search sends `query`/`metric`/`mode` and reads `distance`; `/health` reports a reachable-but-unhealthy server (HTTP 503) instead of treating it as unreachable. TypeScript additionally keeps ids above `Number.MAX_SAFE_INTEGER` as strings.
 
 ### Changed
 - `include` pagination is applied per relation and `select` is preserved when combined with `include`; nested `_count` hydration now matches the parent rows.
 - The optional `better-sqlite3` peer accepts both the 11.x and 12.x lines.
 - Rust `upsert` returns the updated row.
+- **One file/folder per vector provider** — the monolithic provider files were split while keeping the public entry points unchanged. TypeScript uses `typescript/src/vector/<provider>.ts`; Python clients moved into `python/<provider>/vector.py` with `base/vector_providers.py` re-exporting them; Go uses `golang/vector/<provider>.go`; Rust uses `rust/src/vector/<provider>.rs`; .NET clients live in `dotnet/<Provider>/`; Java clients live in `an5/adapters/<provider>/`; Swift clients live in `swift/Sources/An5Adapters/Vector/`.
 
 ### Fixed
 - Nested `not` filters inherit the outer `mode: 'insensitive'` and can override it.

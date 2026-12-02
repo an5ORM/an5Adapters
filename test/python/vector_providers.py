@@ -16,7 +16,10 @@ from base.vector_providers import (
     WeaviateVectorClient,
     create_vector_store,
     detect_vector_provider,
+    hash_nbase_id,
     is_vector_connection_string,
+    resolve_nbase_hit,
+    to_nbase_id,
 )
 
 
@@ -126,17 +129,56 @@ class TestPythonVectorProviders(unittest.TestCase):
         self.assertEqual(m.search([1.0, 0.0])[0]["distance"], 0.11)
         self.assertEqual(m.delete(["Doc:1"])["deleted"], 1)
 
-        req_n, _ = make_requester({
+        wire_id = to_nbase_id("Doc:1")
+        req_n, calls_n = make_requester({
             "GET /health": {"status": "ok"},
-            "POST /api/vectors": {"count": 1},
-            "POST /api/search": {"results": [{"id": "Doc:1", "dist": 0.12}]},
-            "DELETE /api/vectors/Doc%3A1": {"deleted": True},
+            "POST /api/vectors": {"added": 1},
+            "POST /api/search": {
+                "results": [{
+                    "id": int(wire_id),
+                    "distance": 0.12,
+                    "metadata": {"an5Id": "1", "an5Model": "Doc"},
+                }],
+            },
+            f"DELETE /api/vectors/{wire_id}": {"deleted": True},
         })
         n = NBaseVectorClient("http://localhost:1307", requester=req_n)
         self.assertTrue(n.health()["ok"])
         self.assertEqual(n.upsert([{"id": "Doc:1", "vector": [1.0, 0.0]}])["count"], 1)
-        self.assertEqual(n.search([1.0, 0.0])[0]["distance"], 0.12)
+        # nbase wants a vectors array of uint64 ids, not a bare array or Model:id.
+        add = next(c for c in calls_n if c["key"] == "POST /api/vectors")
+        self.assertIsInstance(add["body"]["vectors"], list)
+        self.assertEqual(add["body"]["vectors"][0]["id"], wire_id)
+        hits = n.search([1.0, 0.0])
+        self.assertEqual(hits[0]["distance"], 0.12)
+        self.assertEqual(hits[0]["id"], "Doc:1")
+        search = next(c for c in calls_n if c["key"] == "POST /api/search")
+        self.assertEqual(search["body"]["query"], [1.0, 0.0])
+        self.assertEqual(search["body"]["metric"], "cosine")
+        self.assertNotIn("distanceMetric", search["body"])
         self.assertEqual(n.delete(["Doc:1"])["deleted"], 1)
+
+    def test_nbase_uint64_id_mapping(self):
+        wire = to_nbase_id("Doc:1")
+        self.assertRegex(wire, r"^\d+$")
+        self.assertLessEqual(int(wire), 0x7FFFFFFFFFFFFFFF)
+        self.assertEqual(to_nbase_id("Doc:1"), str(hash_nbase_id("Doc:1")))
+        self.assertNotEqual(to_nbase_id("Doc:1"), to_nbase_id("Post:1"))
+        self.assertEqual(to_nbase_id("42"), "42")
+        self.assertEqual(to_nbase_id(42), "42")
+        self.assertEqual(
+            resolve_nbase_hit({"id": int(wire), "metadata": {"an5Id": "1", "an5Model": "Doc"}}),
+            ("1", "Doc"),
+        )
+        self.assertIsNone(resolve_nbase_hit({"id": 42}))
+
+    def test_nbase_unhealthy_server_keeps_its_reason(self):
+        def unhealthy(method, url, headers, body, timeout_s):
+            raise VectorProviderError("nbase", "HTTP 503", status=503, body={"error": "index unavailable"})
+        n = NBaseVectorClient("http://localhost:1307", requester=unhealthy)
+        result = n.health()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "index unavailable")
 
     def test_adapter_connection_string_providers(self):
         for uri, expected in [

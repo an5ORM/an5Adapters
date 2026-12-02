@@ -43,7 +43,11 @@ namespace An5Adapters.Vector
         Task<int> DeleteAsync(IEnumerable<string> ids, string? collection = null, CancellationToken ct = default);
     }
 
-    public sealed class HttpVectorStoreClient : IVectorStoreProvider
+    /// <summary>
+    /// Vector-database client. The shared plumbing lives here; each provider's
+    /// wire contract is a partial-class file under <c>Vector/Providers</c>.
+    /// </summary>
+    public sealed partial class HttpVectorStoreClient : IVectorStoreProvider
     {
         private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(30) };
 
@@ -54,6 +58,8 @@ namespace An5Adapters.Vector
         public string Tenant { get; }
         public string Database { get; }
         public string? DbName { get; }
+        /// <summary>NBase search mode: auto, exact or hnsw.</summary>
+        public string? Method { get; }
         private readonly string? _token;
         private readonly HttpClient _http;
         private readonly Dictionary<string, string> _chromaIds = new();
@@ -67,7 +73,8 @@ namespace An5Adapters.Vector
             string database = "default_database",
             string? dbName = null,
             string? token = null,
-            HttpClient? httpClient = null)
+            HttpClient? httpClient = null,
+            string? method = null)
         {
             Provider = provider;
             Endpoint = endpoint.TrimEnd('/');
@@ -76,6 +83,7 @@ namespace An5Adapters.Vector
             Tenant = tenant;
             Database = database;
             DbName = dbName;
+            Method = method;
             _token = token;
             _http = httpClient ?? SharedHttp;
         }
@@ -150,7 +158,8 @@ namespace An5Adapters.Vector
                 query.GetValueOrDefault("database") ?? "default_database",
                 query.GetValueOrDefault("dbName"),
                 token,
-                httpClient);
+                httpClient,
+                query.GetValueOrDefault("method"));
         }
 
         private async Task<JsonDocument> SendJsonAsync(HttpMethod method, string path, object? payload, CancellationToken ct)
@@ -177,15 +186,16 @@ namespace An5Adapters.Vector
         {
             try
             {
-                switch (Provider)
+                await (Provider switch
                 {
-                    case VectorProviderKind.NBase: await SendJsonAsync(HttpMethod.Get, "/health", null, ct); break;
-                    case VectorProviderKind.Qdrant: await SendJsonAsync(HttpMethod.Get, "/healthz", null, ct); break;
-                    case VectorProviderKind.Chroma: await SendJsonAsync(HttpMethod.Get, "/api/v2/heartbeat", null, ct); break;
-                    case VectorProviderKind.Pinecone: await SendJsonAsync(HttpMethod.Post, "/describe_index_stats", new { }, ct); break;
-                    case VectorProviderKind.Weaviate: await SendJsonAsync(HttpMethod.Get, "/v1/.well-known/ready", null, ct); break;
-                    case VectorProviderKind.Milvus: await SendJsonAsync(HttpMethod.Post, "/v2/vectordb/collections/list", new { }, ct); break;
-                }
+                    VectorProviderKind.NBase => NBaseHealthAsync(ct),
+                    VectorProviderKind.Qdrant => QdrantHealthAsync(ct),
+                    VectorProviderKind.Chroma => ChromaHealthAsync(ct),
+                    VectorProviderKind.Pinecone => PineconeHealthAsync(ct),
+                    VectorProviderKind.Weaviate => WeaviateHealthAsync(ct),
+                    VectorProviderKind.Milvus => MilvusHealthAsync(ct),
+                    _ => throw new ArgumentOutOfRangeException(),
+                });
                 return true;
             }
             catch
@@ -194,128 +204,54 @@ namespace An5Adapters.Vector
             }
         }
 
-        public async Task<int> UpsertAsync(IEnumerable<VectorRecord> vectors, string? collection = null, CancellationToken ct = default)
+        public Task<int> UpsertAsync(IEnumerable<VectorRecord> vectors, string? collection = null, CancellationToken ct = default)
         {
             var list = vectors.ToList();
-            if (list.Count == 0) return 0;
+            if (list.Count == 0) return Task.FromResult(0);
             var col = collection ?? Collection;
-            switch (Provider)
+            return Provider switch
             {
-                case VectorProviderKind.NBase:
-                    await SendJsonAsync(HttpMethod.Post, "/api/vectors", list.Select(v => new { id = v.Id, vector = v.Vector, metadata = v.Metadata }), ct);
-                    break;
-                case VectorProviderKind.Qdrant:
-                    await SendJsonAsync(HttpMethod.Put, $"/collections/{Uri.EscapeDataString(col)}/points?wait=true", new { points = list.Select(v => new { id = v.Id, vector = v.Vector, payload = v.Metadata }) }, ct);
-                    break;
-                case VectorProviderKind.Chroma:
-                    var cid = await ResolveChromaIdAsync(col, ct);
-                    await SendJsonAsync(HttpMethod.Post, $"{ChromaBase()}/{Uri.EscapeDataString(cid)}/upsert", new { ids = list.Select(v => v.Id), embeddings = list.Select(v => v.Vector), metadatas = list.Select(v => v.Metadata ?? new()) }, ct);
-                    break;
-                case VectorProviderKind.Pinecone:
-                    await SendJsonAsync(HttpMethod.Post, "/vectors/upsert", new { vectors = list.Select(v => new { id = v.Id, values = v.Vector, metadata = v.Metadata }), @namespace = Namespace }, ct);
-                    break;
-                case VectorProviderKind.Weaviate:
-                    await SendJsonAsync(HttpMethod.Post, "/v1/batch/objects", new { objects = list.Select(v => new { @class = col, id = v.Id, vector = v.Vector, properties = v.Metadata ?? new() }) }, ct);
-                    break;
-                case VectorProviderKind.Milvus:
-                    await SendJsonAsync(HttpMethod.Post, "/v2/vectordb/entities/upsert", new { collectionName = col, dbName = DbName, data = list.Select(v => new { id = v.Id, vector = v.Vector }) }, ct);
-                    break;
-            }
-            return list.Count;
+                VectorProviderKind.NBase => NBaseUpsertAsync(list, ct),
+                VectorProviderKind.Qdrant => QdrantUpsertAsync(list, col, ct),
+                VectorProviderKind.Chroma => ChromaUpsertAsync(list, col, ct),
+                VectorProviderKind.Pinecone => PineconeUpsertAsync(list, ct),
+                VectorProviderKind.Weaviate => WeaviateUpsertAsync(list, col, ct),
+                VectorProviderKind.Milvus => MilvusUpsertAsync(list, col, ct),
+                _ => throw new ArgumentOutOfRangeException(),
+            };
         }
 
-        public async Task<List<VectorSearchHit>> SearchAsync(IEnumerable<double> vector, int k = 10, string distanceMetric = "cosine", string? collection = null, CancellationToken ct = default)
+        public Task<List<VectorSearchHit>> SearchAsync(IEnumerable<double> vector, int k = 10, string distanceMetric = "cosine", string? collection = null, CancellationToken ct = default)
         {
             var vec = vector.ToList();
             var col = collection ?? Collection;
-            var hits = new List<VectorSearchHit>();
-            switch (Provider)
+            return Provider switch
             {
-                case VectorProviderKind.Qdrant:
-                    using (var doc = await SendJsonAsync(HttpMethod.Post, $"/collections/{Uri.EscapeDataString(col)}/points/search", new { vector = vec, limit = k, with_payload = true }, ct))
-                    {
-                        if (doc.RootElement.TryGetProperty("result", out var arr))
-                        {
-                            foreach (var el in arr.EnumerateArray())
-                            {
-                                var score = el.TryGetProperty("score", out var s) ? s.GetDouble() : 0.0;
-                                hits.Add(new VectorSearchHit { Id = el.GetProperty("id").ToString(), Distance = distanceMetric == "euclidean" ? score : (distanceMetric == "dot" ? -score : 1.0 - score) });
-                            }
-                        }
-                    }
-                    break;
-                case VectorProviderKind.Pinecone:
-                    using (var doc = await SendJsonAsync(HttpMethod.Post, "/query", new { vector = vec, topK = k, includeMetadata = true, @namespace = Namespace }, ct))
-                    {
-                        if (doc.RootElement.TryGetProperty("matches", out var arr))
-                        {
-                            foreach (var el in arr.EnumerateArray())
-                            {
-                                var score = el.TryGetProperty("score", out var s) ? s.GetDouble() : 0.0;
-                                hits.Add(new VectorSearchHit { Id = el.GetProperty("id").ToString(), Distance = distanceMetric == "euclidean" ? score : (distanceMetric == "dot" ? -score : 1.0 - score) });
-                            }
-                        }
-                    }
-                    break;
-                default:
-                    using (var doc = await SendJsonAsync(HttpMethod.Post, "/api/search", new { vector = vec, k, includeMetadata = true }, ct))
-                    {
-                        if (doc.RootElement.TryGetProperty("results", out var arr))
-                        {
-                            foreach (var el in arr.EnumerateArray())
-                            {
-                                hits.Add(new VectorSearchHit { Id = el.GetProperty("id").ToString(), Distance = el.TryGetProperty("dist", out var d) ? d.GetDouble() : 0.0 });
-                            }
-                        }
-                    }
-                    break;
-            }
-            return hits;
+                VectorProviderKind.NBase => NBaseSearchAsync(vec, k, distanceMetric, ct),
+                VectorProviderKind.Qdrant => QdrantSearchAsync(vec, k, distanceMetric, col, ct),
+                VectorProviderKind.Chroma => LegacySearchAsync(vec, k, ct),
+                VectorProviderKind.Pinecone => PineconeSearchAsync(vec, k, distanceMetric, ct),
+                VectorProviderKind.Weaviate => LegacySearchAsync(vec, k, ct),
+                VectorProviderKind.Milvus => LegacySearchAsync(vec, k, ct),
+                _ => throw new ArgumentOutOfRangeException(),
+            };
         }
 
-        public async Task<int> DeleteAsync(IEnumerable<string> ids, string? collection = null, CancellationToken ct = default)
+        public Task<int> DeleteAsync(IEnumerable<string> ids, string? collection = null, CancellationToken ct = default)
         {
             var list = ids.ToList();
-            if (list.Count == 0) return 0;
+            if (list.Count == 0) return Task.FromResult(0);
             var col = collection ?? Collection;
-            switch (Provider)
+            return Provider switch
             {
-                case VectorProviderKind.Qdrant:
-                    await SendJsonAsync(HttpMethod.Post, $"/collections/{Uri.EscapeDataString(col)}/points/delete?wait=true", new { points = list }, ct);
-                    break;
-                case VectorProviderKind.Pinecone:
-                    await SendJsonAsync(HttpMethod.Post, "/vectors/delete", new { ids = list, @namespace = Namespace }, ct);
-                    break;
-                default:
-                    foreach (var id in list)
-                    {
-                        await SendJsonAsync(HttpMethod.Delete, $"/api/vectors/{Uri.EscapeDataString(id)}", null, ct);
-                    }
-                    break;
-            }
-            return list.Count;
-        }
-
-        private string ChromaBase() => $"/api/v2/tenants/{Uri.EscapeDataString(Tenant)}/databases/{Uri.EscapeDataString(Database)}/collections";
-
-        private async Task<string> ResolveChromaIdAsync(string name, CancellationToken ct)
-        {
-            if (_chromaIds.TryGetValue(name, out var cached)) return cached;
-            try
-            {
-                using var doc = await SendJsonAsync(HttpMethod.Get, $"{ChromaBase()}/{Uri.EscapeDataString(name)}", null, ct);
-                if (doc.RootElement.TryGetProperty("id", out var idEl))
-                {
-                    var id = idEl.GetString() ?? name;
-                    _chromaIds[name] = id;
-                    return id;
-                }
-            }
-            catch { }
-            using var created = await SendJsonAsync(HttpMethod.Post, ChromaBase(), new { name, get_or_create = true }, ct);
-            var cid = created.RootElement.TryGetProperty("id", out var cidEl) ? (cidEl.GetString() ?? name) : name;
-            _chromaIds[name] = cid;
-            return cid;
+                VectorProviderKind.NBase => NBaseDeleteAsync(list, ct),
+                VectorProviderKind.Qdrant => QdrantDeleteAsync(list, col, ct),
+                VectorProviderKind.Chroma => LegacyDeleteAsync(list, ct),
+                VectorProviderKind.Pinecone => PineconeDeleteAsync(list, ct),
+                VectorProviderKind.Weaviate => LegacyDeleteAsync(list, ct),
+                VectorProviderKind.Milvus => LegacyDeleteAsync(list, ct),
+                _ => throw new ArgumentOutOfRangeException(),
+            };
         }
     }
 }

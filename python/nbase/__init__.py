@@ -1,3 +1,5 @@
-from base.vector_providers import NBaseVectorClient
+"""NBase vector database client."""
 
-__all__ = ["NBaseVectorClient"]
+from .vector import NBaseVectorClient, hash_nbase_id, resolve_nbase_hit, to_nbase_id
+
+__all__ = ["NBaseVectorClient", "hash_nbase_id", "to_nbase_id", "resolve_nbase_hit"]

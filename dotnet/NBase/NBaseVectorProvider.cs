@@ -1,0 +1,146 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace An5Adapters.Vector
+{
+    /// <summary>
+    /// Maps AN5's string ids onto the uint64 ids NBase stores.
+    ///
+    /// The hash is FNV-1a 64-bit over the UTF-8 bytes of the logical id, masked
+    /// to 63 bits so it fits a signed long. Every language port uses the same
+    /// hash, and the original id travels in the vector metadata.
+    /// </summary>
+    internal static class NBaseIds
+    {
+        private const ulong OffsetBasis = 0xCBF29CE484222325UL;
+        private const ulong Prime = 0x100000001B3UL;
+        private const ulong Int63Max = 0x7FFFFFFFFFFFFFFFUL;
+
+        public static string Hash(string value)
+        {
+            ulong h = OffsetBasis;
+            foreach (byte b in Encoding.UTF8.GetBytes(value))
+            {
+                h ^= b;
+                h *= Prime;
+            }
+            return (h & Int63Max).ToString(CultureInfo.InvariantCulture);
+        }
+
+        public static string ToId(string id) =>
+            ulong.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var n)
+                ? n.ToString(CultureInfo.InvariantCulture)
+                : Hash(id);
+
+        /// <summary>
+        /// Recovers the AN5 id a search hit was written with, from its
+        /// metadata first and from a legacy <c>Model:id</c> id second.
+        /// A bare uint64 maps to an empty string: no row is behind it.
+        /// </summary>
+        public static string Resolve(string wireId, Dictionary<string, object?>? metadata, string idField = "an5Id", string modelField = "an5Model")
+        {
+            var raw = string.Empty;
+            var model = string.Empty;
+            if (metadata != null)
+            {
+                if (metadata.TryGetValue(idField, out var idValue) && idValue != null) raw = Scalar(idValue);
+                if (metadata.TryGetValue(modelField, out var modelValue) && modelValue != null) model = Scalar(modelValue);
+            }
+            if (raw.Length > 0) return model.Length > 0 ? model + ":" + raw : raw;
+            if (ulong.TryParse(wireId, NumberStyles.None, CultureInfo.InvariantCulture, out _)) return string.Empty;
+            var colon = wireId.IndexOf(':');
+            return colon >= 0 ? wireId.Substring(colon + 1) : wireId;
+        }
+
+        private static string Scalar(object value) => value switch
+        {
+            JsonElement e when e.ValueKind == JsonValueKind.String => e.GetString() ?? string.Empty,
+            JsonElement e => e.GetRawText(),
+            _ => value.ToString() ?? string.Empty,
+        };
+    }
+
+    /// <summary>
+    /// NBase 1.x wire contract: uint64 ids, a `vectors` array on upsert,
+    /// `query`/`metric`/`mode` on search and `distance` on each result.
+    /// </summary>
+    public sealed partial class HttpVectorStoreClient
+    {
+        private async Task<bool> NBaseHealthAsync(CancellationToken ct)
+        {
+            await SendJsonAsync(HttpMethod.Get, "/health", null, ct);
+            return true;
+        }
+
+        private async Task<int> NBaseUpsertAsync(List<VectorRecord> list, CancellationToken ct)
+        {
+            // nbase wants a `vectors` array of uint64 ids, even for one vector,
+            // and reports the batch size as `added`.
+            var count = list.Count;
+            using var doc = await SendJsonAsync(
+                HttpMethod.Post,
+                "/api/vectors",
+                new { vectors = list.Select(v => new { id = NBaseIds.ToId(v.Id), vector = v.Vector, metadata = v.Metadata }) },
+                ct);
+            if (doc.RootElement.TryGetProperty("added", out var added) && added.TryGetInt32(out var n)) count = n;
+            else if (doc.RootElement.TryGetProperty("count", out var reported) && reported.TryGetInt32(out var c)) count = c;
+            return count;
+        }
+
+        private async Task<List<VectorSearchHit>> NBaseSearchAsync(List<double> vec, int k, string distanceMetric, CancellationToken ct)
+        {
+            // nbase 1.x reads query/metric/mode and returns `distance`;
+            // vector/distanceMetric/dist were silently ignored.
+            var body = new Dictionary<string, object?>
+            {
+                ["query"] = vec,
+                ["k"] = k,
+                ["metric"] = distanceMetric,
+                ["includeMetadata"] = true,
+            };
+            if (!string.IsNullOrEmpty(Method))
+            {
+                body["mode"] = Method == "clustered" ? "auto" : Method;
+            }
+
+            var hits = new List<VectorSearchHit>();
+            using var doc = await SendJsonAsync(HttpMethod.Post, "/api/search", body, ct);
+            if (!doc.RootElement.TryGetProperty("results", out var arr)) return hits;
+            foreach (var el in arr.EnumerateArray())
+            {
+                var wireId = el.TryGetProperty("id", out var idEl) ? idEl.GetRawText() : string.Empty;
+                Dictionary<string, object?>? metadata = null;
+                if (el.TryGetProperty("metadata", out var metaEl) && metaEl.ValueKind == JsonValueKind.Object)
+                {
+                    metadata = JsonSerializer.Deserialize<Dictionary<string, object?>>(metaEl.GetRawText());
+                }
+                var originalId = NBaseIds.Resolve(wireId, metadata);
+                var distance = el.TryGetProperty("distance", out var d) ? d.GetDouble()
+                    : el.TryGetProperty("dist", out var legacy) ? legacy.GetDouble() : 0.0;
+                hits.Add(new VectorSearchHit
+                {
+                    Id = originalId.Length > 0 ? originalId : wireId,
+                    Distance = distance,
+                    Metadata = metadata,
+                });
+            }
+            return hits;
+        }
+
+        private async Task<int> NBaseDeleteAsync(List<string> ids, CancellationToken ct)
+        {
+            foreach (var id in ids)
+            {
+                await SendJsonAsync(HttpMethod.Delete, $"/api/vectors/{Uri.EscapeDataString(NBaseIds.ToId(id))}", null, ct);
+            }
+            return ids.Count;
+        }
+    }
+}

@@ -1,10 +1,18 @@
 //! Unified vector database providers for AN5 ORM (Rust).
 //!
 //! Supports NBase, Qdrant, Chroma, Pinecone, Weaviate, and Milvus via
-//! connection strings (`qdrant://...`, `chroma://...`, `pinecone://...`,
-//! `weaviate://...`, `milvus://...`, `nbase://...`) and an injectable
-//! [`VectorTransport`] trait so HTTP calls work out of the box and can be
-//! stubbed in offline tests.
+//! connection strings and an injectable [`VectorTransport`] trait. Each
+//! provider's wire contract lives in its own module.
+
+mod chroma;
+mod milvus;
+mod nbase;
+mod pinecone;
+mod qdrant;
+mod weaviate;
+
+pub use nbase::{hash_nbase_id, to_nbase_id};
+pub(crate) use nbase::resolve_nbase_hit;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -84,7 +92,6 @@ impl std::error::Error for VectorProviderError {}
 
 pub type VectorResult<T> = std::result::Result<T, VectorProviderError>;
 
-/// Abstracts HTTP JSON transport for vector database clients.
 pub trait VectorTransport: Send + Sync {
     fn request_json(
         &self,
@@ -281,6 +288,8 @@ pub struct HttpVectorClient {
     database: String,
     db_name: Option<String>,
     token: Option<String>,
+    /// NBase search mode: auto, exact or hnsw.
+    method: Option<String>,
     timeout_ms: u64,
     transport: Arc<dyn VectorTransport>,
     chroma_collection_ids: Mutex<HashMap<String, String>>,
@@ -338,6 +347,7 @@ impl HttpVectorClient {
             database: parsed.params.get("database").cloned().unwrap_or_else(|| "default_database".into()),
             db_name: parsed.params.get("dbName").cloned(),
             token,
+            method: parsed.params.get("method").cloned(),
             timeout_ms,
             transport,
             chroma_collection_ids: Mutex::new(HashMap::new()),
@@ -368,35 +378,8 @@ impl HttpVectorClient {
                 e
             })
     }
-
-    fn chroma_base(&self) -> String {
-        format!("/api/v2/tenants/{}/databases/{}/collections", self.tenant, self.database)
-    }
-
-    fn resolve_chroma_id(&self, name: &str) -> VectorResult<String> {
-        if let Some(id) = self.chroma_collection_ids.lock().unwrap().get(name).cloned() {
-            return Ok(id);
-        }
-        if let Ok(v) = self.call("GET", &format!("{}/{}", self.chroma_base(), name), None) {
-            if let Some(id) = v.get("id").and_then(|s| s.as_str()) {
-                self.chroma_collection_ids.lock().unwrap().insert(name.to_string(), id.to_string());
-                return Ok(id.to_string());
-            }
-        }
-        let created = self.call(
-            "POST",
-            &self.chroma_base(),
-            Some(&json!({ "name": name, "get_or_create": true })),
-        )?;
-        let id = created
-            .get("id")
-            .and_then(|s| s.as_str())
-            .unwrap_or(name)
-            .to_string();
-        self.chroma_collection_ids.lock().unwrap().insert(name.to_string(), id.clone());
-        Ok(id)
-    }
 }
+
 
 impl VectorStoreProvider for HttpVectorClient {
     fn provider(&self) -> VectorProviderKind {
@@ -409,18 +392,12 @@ impl VectorStoreProvider for HttpVectorClient {
 
     fn health(&self) -> VectorResult<Value> {
         match self.kind {
-            VectorProviderKind::NBase => self.call("GET", "/health", None),
-            VectorProviderKind::Qdrant => self.call("GET", "/healthz", None),
-            VectorProviderKind::Chroma => self.call("GET", "/api/v2/heartbeat", None),
-            VectorProviderKind::Pinecone => self.call("POST", "/describe_index_stats", Some(&json!({}))),
-            VectorProviderKind::Weaviate => self.call("GET", "/v1/.well-known/ready", None),
-            VectorProviderKind::Milvus => {
-                let mut body = json!({});
-                if let Some(ref db) = self.db_name {
-                    body["dbName"] = json!(db);
-                }
-                self.call("POST", "/v2/vectordb/collections/list", Some(&body))
-            }
+            VectorProviderKind::NBase => nbase::health(self),
+            VectorProviderKind::Qdrant => qdrant::health(self),
+            VectorProviderKind::Chroma => chroma::health(self),
+            VectorProviderKind::Pinecone => pinecone::health(self),
+            VectorProviderKind::Weaviate => weaviate::health(self),
+            VectorProviderKind::Milvus => milvus::health(self),
         }
     }
 
@@ -430,68 +407,12 @@ impl VectorStoreProvider for HttpVectorClient {
         }
         let col = collection.unwrap_or(&self.collection);
         match self.kind {
-            VectorProviderKind::NBase => {
-                let val = serde_json::to_value(vectors).unwrap_or(json!([]));
-                let res = self.call("POST", "/api/vectors", Some(&val))?;
-                Ok(res.get("count").and_then(|v| v.as_u64()).unwrap_or(vectors.len() as u64) as usize)
-            }
-            VectorProviderKind::Qdrant => {
-                let points: Vec<Value> = vectors
-                    .iter()
-                    .map(|v| json!({ "id": v.id, "vector": v.vector, "payload": v.metadata.clone().unwrap_or_default() }))
-                    .collect();
-                self.call("PUT", &format!("/collections/{col}/points?wait=true"), Some(&json!({ "points": points })))?;
-                Ok(vectors.len())
-            }
-            VectorProviderKind::Chroma => {
-                let cid = self.resolve_chroma_id(col)?;
-                let ids: Vec<&str> = vectors.iter().map(|v| v.id.as_str()).collect();
-                let embs: Vec<&Vec<f64>> = vectors.iter().map(|v| &v.vector).collect();
-                let metas: Vec<Map<String, Value>> = vectors.iter().map(|v| v.metadata.clone().unwrap_or_default()).collect();
-                self.call(
-                    "POST",
-                    &format!("{}/{cid}/upsert", self.chroma_base()),
-                    Some(&json!({ "ids": ids, "embeddings": embs, "metadatas": metas })),
-                )?;
-                Ok(vectors.len())
-            }
-            VectorProviderKind::Pinecone => {
-                let vecs: Vec<Value> = vectors
-                    .iter()
-                    .map(|v| json!({ "id": v.id, "values": v.vector, "metadata": v.metadata.clone().unwrap_or_default() }))
-                    .collect();
-                let mut body = json!({ "vectors": vecs });
-                if let Some(ref ns) = self.namespace {
-                    body["namespace"] = json!(ns);
-                }
-                let res = self.call("POST", "/vectors/upsert", Some(&body))?;
-                Ok(res.get("upsertedCount").and_then(|v| v.as_u64()).unwrap_or(vectors.len() as u64) as usize)
-            }
-            VectorProviderKind::Weaviate => {
-                let objs: Vec<Value> = vectors
-                    .iter()
-                    .map(|v| json!({ "class": col, "id": v.id, "vector": v.vector, "properties": v.metadata.clone().unwrap_or_default() }))
-                    .collect();
-                self.call("POST", "/v1/batch/objects", Some(&json!({ "objects": objs })))?;
-                Ok(vectors.len())
-            }
-            VectorProviderKind::Milvus => {
-                let data: Vec<Value> = vectors
-                    .iter()
-                    .map(|v| {
-                        let mut m = v.metadata.clone().unwrap_or_default();
-                        m.insert("id".into(), json!(v.id));
-                        m.insert("vector".into(), json!(v.vector));
-                        Value::Object(m)
-                    })
-                    .collect();
-                let mut body = json!({ "collectionName": col, "data": data });
-                if let Some(ref db) = self.db_name {
-                    body["dbName"] = json!(db);
-                }
-                self.call("POST", "/v2/vectordb/entities/upsert", Some(&body))?;
-                Ok(vectors.len())
-            }
+            VectorProviderKind::NBase => nbase::upsert(self, vectors, col),
+            VectorProviderKind::Qdrant => qdrant::upsert(self, vectors, col),
+            VectorProviderKind::Chroma => chroma::upsert(self, vectors, col),
+            VectorProviderKind::Pinecone => pinecone::upsert(self, vectors, col),
+            VectorProviderKind::Weaviate => weaviate::upsert(self, vectors, col),
+            VectorProviderKind::Milvus => milvus::upsert(self, vectors, col),
         }
     }
 
@@ -499,122 +420,13 @@ impl VectorStoreProvider for HttpVectorClient {
         let k = opts.k.unwrap_or(10);
         let metric = opts.distance_metric.as_deref().unwrap_or("cosine");
         let col = opts.collection.as_deref().unwrap_or(&self.collection);
-
         match self.kind {
-            VectorProviderKind::NBase => {
-                let res = self.call(
-                    "POST",
-                    "/api/search",
-                    Some(&json!({
-                        "vector": vector,
-                        "k": k,
-                        "distanceMetric": if metric == "euclidean" { "euclidean" } else { "cosine" },
-                        "includeMetadata": opts.include_metadata.unwrap_or(true),
-                    })),
-                )?;
-                let hits = res.get("results").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                Ok(hits
-                    .into_iter()
-                    .map(|h| VectorSearchHit {
-                        id: h.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        distance: h.get("dist").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                        metadata: h.get("metadata").and_then(|v| v.as_object()).cloned(),
-                        vector: None,
-                    })
-                    .collect())
-            }
-            VectorProviderKind::Qdrant => {
-                let res = self.call(
-                    "POST",
-                    &format!("/collections/{col}/points/search"),
-                    Some(&json!({ "vector": vector, "limit": k, "with_payload": opts.include_metadata.unwrap_or(true) })),
-                )?;
-                let items = res.get("result").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                Ok(items
-                    .into_iter()
-                    .map(|item| VectorSearchHit {
-                        id: item.get("id").map(|v| v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
-                        distance: similarity_to_distance(item.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0), metric),
-                        metadata: item.get("payload").and_then(|v| v.as_object()).cloned(),
-                        vector: None,
-                    })
-                    .collect())
-            }
-            VectorProviderKind::Chroma => {
-                let cid = self.resolve_chroma_id(col)?;
-                let res = self.call(
-                    "POST",
-                    &format!("{}/{cid}/query", self.chroma_base()),
-                    Some(&json!({ "query_embeddings": [vector], "n_results": k, "include": ["distances", "metadatas"] })),
-                )?;
-                let ids = res.get("ids").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|a| a.as_array()).cloned().unwrap_or_default();
-                let dists = res.get("distances").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|a| a.as_array()).cloned().unwrap_or_default();
-                let metas = res.get("metadatas").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|a| a.as_array()).cloned().unwrap_or_default();
-                Ok(ids
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, idv)| VectorSearchHit {
-                        id: idv.as_str().unwrap_or("").to_string(),
-                        distance: dists.get(i).and_then(|d| d.as_f64()).unwrap_or(0.0),
-                        metadata: metas.get(i).and_then(|m| m.as_object()).cloned(),
-                        vector: None,
-                    })
-                    .collect())
-            }
-            VectorProviderKind::Pinecone => {
-                let mut body = json!({ "vector": vector, "topK": k, "includeMetadata": true });
-                if let Some(ref ns) = opts.namespace.as_ref().or(self.namespace.as_ref()) {
-                    body["namespace"] = json!(ns);
-                }
-                let res = self.call("POST", "/query", Some(&body))?;
-                let matches = res.get("matches").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                Ok(matches
-                    .into_iter()
-                    .map(|m| VectorSearchHit {
-                        id: m.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        distance: similarity_to_distance(m.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0), metric),
-                        metadata: m.get("metadata").and_then(|v| v.as_object()).cloned(),
-                        vector: None,
-                    })
-                    .collect())
-            }
-            VectorProviderKind::Weaviate => {
-                let vec_json = serde_json::to_string(vector).unwrap_or_else(|_| "[]".into());
-                let gql = format!("{{ Get {{ {col}(nearVector: {{ vector: {vec_json} }}, limit: {k}) {{ an5Id an5Model _additional {{ id distance }} }} }} }}");
-                let res = self.call("POST", "/v1/graphql", Some(&json!({ "query": gql })))?;
-                let items = res.pointer(&format!("/data/Get/{col}")).and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                Ok(items
-                    .into_iter()
-                    .map(|item| {
-                        let add = item.get("_additional").and_then(|v| v.as_object());
-                        let id = add.and_then(|a| a.get("id")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let distance = add.and_then(|a| a.get("distance")).and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let mut meta = item.as_object().cloned().unwrap_or_default();
-                        meta.remove("_additional");
-                        VectorSearchHit { id, distance, metadata: Some(meta), vector: None }
-                    })
-                    .collect())
-            }
-            VectorProviderKind::Milvus => {
-                let mut body = json!({ "collectionName": col, "data": [vector], "limit": k, "outputFields": ["*"] });
-                if let Some(ref db) = self.db_name {
-                    body["dbName"] = json!(db);
-                }
-                let res = self.call("POST", "/v2/vectordb/entities/search", Some(&body))?;
-                let items = res.get("data").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                Ok(items
-                    .into_iter()
-                    .map(|item| {
-                        let id = item.get("id").map(|v| v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string())).unwrap_or_default();
-                        let distance = item.get("distance").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                        let mut meta = item.as_object().cloned().unwrap_or_default();
-                        meta.remove("id");
-                        meta.remove("distance");
-                        meta.remove("vector");
-                        VectorSearchHit { id, distance, metadata: Some(meta), vector: None }
-                    })
-                    .collect())
-            }
+            VectorProviderKind::NBase => nbase::search(self, vector, opts, k, metric, col),
+            VectorProviderKind::Qdrant => qdrant::search(self, vector, opts, k, metric, col),
+            VectorProviderKind::Chroma => chroma::search(self, vector, opts, k, metric, col),
+            VectorProviderKind::Pinecone => pinecone::search(self, vector, opts, k, metric, col),
+            VectorProviderKind::Weaviate => weaviate::search(self, vector, opts, k, metric, col),
+            VectorProviderKind::Milvus => milvus::search(self, vector, opts, k, metric, col),
         }
     }
 
@@ -624,44 +436,12 @@ impl VectorStoreProvider for HttpVectorClient {
         }
         let col = collection.unwrap_or(&self.collection);
         match self.kind {
-            VectorProviderKind::NBase => {
-                for id in ids {
-                    self.call("DELETE", &format!("/api/vectors/{id}"), None)?;
-                }
-                Ok(ids.len())
-            }
-            VectorProviderKind::Qdrant => {
-                self.call("POST", &format!("/collections/{col}/points/delete?wait=true"), Some(&json!({ "points": ids })))?;
-                Ok(ids.len())
-            }
-            VectorProviderKind::Chroma => {
-                let cid = self.resolve_chroma_id(col)?;
-                self.call("POST", &format!("{}/{cid}/delete", self.chroma_base()), Some(&json!({ "ids": ids })))?;
-                Ok(ids.len())
-            }
-            VectorProviderKind::Pinecone => {
-                let mut body = json!({ "ids": ids });
-                if let Some(ref ns) = self.namespace {
-                    body["namespace"] = json!(ns);
-                }
-                self.call("POST", "/vectors/delete", Some(&body))?;
-                Ok(ids.len())
-            }
-            VectorProviderKind::Weaviate => {
-                for id in ids {
-                    self.call("DELETE", &format!("/v1/objects/{col}/{id}"), None)?;
-                }
-                Ok(ids.len())
-            }
-            VectorProviderKind::Milvus => {
-                let quoted: Vec<String> = ids.iter().map(|id| format!("\"{}\"", id.replace('"', "\\\""))).collect();
-                let mut body = json!({ "collectionName": col, "filter": format!("id in [{}]", quoted.join(", ")) });
-                if let Some(ref db) = self.db_name {
-                    body["dbName"] = json!(db);
-                }
-                self.call("POST", "/v2/vectordb/entities/delete", Some(&body))?;
-                Ok(ids.len())
-            }
+            VectorProviderKind::NBase => nbase::delete(self, ids, col),
+            VectorProviderKind::Qdrant => qdrant::delete(self, ids, col),
+            VectorProviderKind::Chroma => chroma::delete(self, ids, col),
+            VectorProviderKind::Pinecone => pinecone::delete(self, ids, col),
+            VectorProviderKind::Weaviate => weaviate::delete(self, ids, col),
+            VectorProviderKind::Milvus => milvus::delete(self, ids, col),
         }
     }
 }
@@ -682,6 +462,79 @@ mod tests {
                 message: format!("no route for {key}"),
             })
         }
+    }
+
+    struct RecordingTransport {
+        routes: HashMap<String, Value>,
+        calls: Mutex<Vec<(String, String, Option<Value>)>>,
+    }
+
+    impl VectorTransport for RecordingTransport {
+        fn request_json(&self, method: &str, url: &str, _headers: &[(String, String)], body: Option<&Value>, _timeout_ms: u64) -> VectorResult<Value> {
+            let path = url.split("://").nth(1).and_then(|s| s.find('/').map(|i| &s[i..])).unwrap_or("/");
+            let key = format!("{method} {path}");
+            self.calls.lock().unwrap().push((method.to_string(), path.to_string(), body.cloned()));
+            self.routes.get(&key).cloned().ok_or_else(|| VectorProviderError {
+                provider: "stub".into(),
+                status: Some(404),
+                message: format!("no route for {key}"),
+            })
+        }
+    }
+
+    #[test]
+    fn nbase_id_mapping_matches_every_port() {
+        let wire = to_nbase_id("Doc:1");
+        assert!(wire.bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!(wire, hash_nbase_id("Doc:1"));
+        assert_ne!(wire, to_nbase_id("Post:1"));
+        assert_eq!(to_nbase_id("42"), "42");
+        assert!(resolve_nbase_hit(
+            &json!({ "id": wire, "metadata": { "an5Id": "1", "an5Model": "Doc" } }),
+            "an5Id", "an5Model",
+        ).as_deref() == Some("Doc:1"));
+        assert_eq!(resolve_nbase_hit(&json!({ "id": 42 }), "an5Id", "an5Model"), None);
+    }
+
+    #[test]
+    fn nbase_speaks_the_current_protocol() {
+        let wire = to_nbase_id("Doc:1");
+        let mut routes = HashMap::new();
+        routes.insert("POST /api/vectors".into(), json!({ "success": true, "added": 1 }));
+        routes.insert("POST /api/search".into(), json!({
+            "results": [{ "id": 7052709461279881170u64, "distance": 0.12,
+                          "metadata": { "an5Id": "1", "an5Model": "Doc" } }],
+        }));
+        routes.insert(format!("DELETE /api/vectors/{wire}"), json!({ "success": true, "deleted": 1 }));
+        let transport = Arc::new(RecordingTransport { routes, calls: Mutex::new(Vec::new()) });
+        let client = HttpVectorClient::from_connection_string_with_transport(
+            "nbase://localhost:1307?method=hnsw",
+            transport.clone(),
+        ).unwrap();
+
+        assert_eq!(client.upsert(
+            &[VectorRecord { id: "Doc:1".into(), vector: vec![1.0, 0.0], metadata: None }],
+            None,
+        ).unwrap(), 1);
+        let hits = client.search(&[1.0, 0.0], &VectorSearchOptions {
+            distance_metric: Some("dot".into()), ..Default::default()
+        }).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "Doc:1");
+        assert!((hits[0].distance - 0.12).abs() < 1e-9);
+        assert_eq!(client.delete(&["Doc:1".into()], None).unwrap(), 1);
+
+        let calls = transport.calls.lock().unwrap();
+        let add = calls.iter().find(|c| c.1 == "/api/vectors").unwrap();
+        let vectors = add.2.as_ref().unwrap().get("vectors").unwrap().as_array().unwrap();
+        assert_eq!(vectors[0].get("id").unwrap().as_str().unwrap(), wire);
+        let search = calls.iter().find(|c| c.1 == "/api/search").unwrap();
+        let body = search.2.as_ref().unwrap();
+        assert_eq!(body.get("query").unwrap().as_array().unwrap().len(), 2);
+        assert_eq!(body.get("metric").unwrap().as_str().unwrap(), "dot");
+        assert_eq!(body.get("mode").unwrap().as_str().unwrap(), "hnsw");
+        assert!(body.get("distanceMetric").is_none());
+        assert!(calls.iter().any(|c| c.0 == "DELETE" && c.1 == format!("/api/vectors/{wire}")));
     }
 
     #[test]
@@ -715,3 +568,4 @@ mod tests {
         assert_eq!(q.delete(&["Doc:1".into()], None).unwrap(), 1);
     }
 }
+

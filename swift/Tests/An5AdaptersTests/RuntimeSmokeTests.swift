@@ -27,6 +27,17 @@ final class RuntimeSmokeTests: XCTestCase {
         XCTAssertEqual(Dialect.detect(":memory:"), .sqlite)
     }
 
+    func testNBaseIds() {
+        let wire = NBaseIds.id("Doc:1")
+        XCTAssertFalse(wire.isEmpty)
+        XCTAssertTrue(wire.allSatisfy { $0 >= "0" && $0 <= "9" })
+        XCTAssertEqual(wire, NBaseIds.hash("Doc:1"))
+        XCTAssertNotEqual(wire, NBaseIds.id("Post:1"))
+        XCTAssertEqual(NBaseIds.id("42"), "42")
+        XCTAssertEqual(VectorProviderKind.nbase.rawValue, "nbase")
+        XCTAssertEqual(HttpVectorStoreClient.detectProvider("nbase://localhost:1307"), .nbase)
+    }
+
     func testQuoting() {
         XCTAssertEqual(Dialect.mssql.quote("name"), "[name]")
         XCTAssertEqual(Dialect.mssql.quote("we]ird"), "[we]]ird]")

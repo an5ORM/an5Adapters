@@ -1,3 +1,5 @@
-from base.vector_providers import QdrantVectorClient
+"""Qdrant vector database client."""
+
+from .vector import QdrantVectorClient
 
 __all__ = ["QdrantVectorClient"]

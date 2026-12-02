@@ -23,6 +23,7 @@ import {
   isNBaseConnectionString,
   parseNBaseConnectionString,
   createNBaseVectorClient,
+  resolveNBaseHit,
   type NBaseAdapterConfig,
   type NBaseVectorClient,
 } from './nbase';
@@ -1517,26 +1518,25 @@ export class AdapterTableClient<T = any> {
 
     const results = await client.search(args.vector, {
       k: take,
-      // NBase implements cosine and euclidean; a dot-product request falls back
-      // to cosine, which still orders the results sensibly.
-      distanceMetric: metric === 'euclidean' ? 'euclidean' : 'cosine',
+      // NBase ranks by cosine, euclidean or inner product; the metric goes
+      // through unchanged so a dot-product request is ranked as one.
+      distanceMetric: metric,
       includeMetadata: true,
       ...(config.method ? { method: config.method } : {}),
     });
 
-    // Map each hit back to its row id. Ids are written as `Model:id`, and the
-    // metadata key is honoured for projects that index vectors themselves.
+    // Map each hit back to its row id. The wire id is the uint64 NBase
+    // assigned, so the row id has to come from the metadata an5 wrote when the
+    // vector was indexed.
     const ids: string[] = [];
     const distances = new Map<string, number>();
     for (const hit of results) {
-      const fromMetadata = hit.metadata?.[idField];
-      const rawId = fromMetadata !== undefined && fromMetadata !== null
-        ? String(fromMetadata)
-        : parseVectorId(hit.id).id;
-      if (!rawId) continue;
-      const model = hit.metadata?.[modelField] ?? parseVectorId(hit.id).model;
-      ids.push(model === this.modelName ? rawId : `${model}:${rawId}`);
-      distances.set(ids[ids.length - 1] as string, hit.dist);
+      const resolved = resolveNBaseHit(hit, idField, modelField);
+      if (!resolved || !resolved.id) continue;
+      const { id: rawId, model } = resolved;
+      const sameModel = !model || model.toLowerCase() === this.modelName.toLowerCase();
+      ids.push(sameModel ? rawId : `${model}:${rawId}`);
+      distances.set(ids[ids.length - 1] as string, hit.distance);
     }
     if (ids.length === 0) return [];
 
@@ -1580,21 +1580,32 @@ export class AdapterTableClient<T = any> {
   ): Promise<Array<Record<string, unknown> & { distance: number }>> {
     const { client, config } = nbase;
     const idField = config.idField ?? 'an5Id';
+    const modelField = config.modelField ?? 'an5Model';
     const results = await client.search(args.vector, {
       k: take,
-      distanceMetric: metric === 'euclidean' ? 'euclidean' : 'cosine',
+      distanceMetric: metric,
       includeMetadata: true,
       ...(config.method ? { method: config.method } : {}),
     });
 
     return results.map((hit) => {
       const metadata = { ...(hit.metadata ?? {}) };
+      const resolved = resolveNBaseHit(hit, idField, modelField);
       if (metadata[idField] === undefined) {
-        const parsed = parseVectorId(hit.id);
-        if (parsed.id) metadata[idField] = parsed.id;
-        if (parsed.model) metadata[config.modelField ?? 'an5Model'] = parsed.model;
+        if (resolved) {
+          metadata[idField] = resolved.id;
+          if (resolved.model) metadata[modelField] = resolved.model;
+        } else {
+          // No metadata to recover an AN5 id from: the stored id is all there is.
+          metadata[idField] = String(hit.id);
+        }
       }
-      return { id: hit.id, ...metadata, distance: hit.dist };
+      const originalId = resolved
+        ? resolved.model
+          ? `${resolved.model}:${resolved.id}`
+          : resolved.id
+        : hit.id;
+      return { id: originalId, ...metadata, distance: hit.distance };
     });
   }
 

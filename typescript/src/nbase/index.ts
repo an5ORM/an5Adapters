@@ -15,11 +15,23 @@ import {
   NBaseError,
   createNBaseVectorClient,
   type NBaseClientConfig,
-  type NBaseVector,
+  type NBaseHealth,
+  type NBaseMetric,
+  type NBaseSearchMode,
   type NBaseSearchOptions,
   type NBaseSearchResult,
   type NBaseStats,
+  type NBaseVector,
+  type NBaseVectorRecord,
 } from './client';
+import {
+  hashNBaseId,
+  isNBaseNumericId,
+  originalIdFromMetadata,
+  preserveIdPrecision,
+  resolveNBaseHit,
+  toNBaseId,
+} from './ids';
 
 export interface NBaseAdapterConfig extends NBaseClientConfig {
   url: string;
@@ -79,12 +91,23 @@ export function parseNBaseConnectionString(connectionString: string): NBaseAdapt
   return buildOptions(url ?? '', query);
 }
 
-/** Builds the vector id used to link a NBase vector back to a relational row. */
+/**
+ * Builds the logical id used to link a NBase vector back to a relational row.
+ *
+ * NBase stores `uint64` ids, so the client hashes this value (see `ids.ts`)
+ * before it goes on the wire; the metadata written alongside keeps the original
+ * `Model:id` pair, which is what search hydration reads back.
+ */
 export function buildVectorId(model: string, id: string | number): string {
   return `${model}:${id}`;
 }
 
-/** Splits a vector id produced by {@link buildVectorId}. */
+/**
+ * Splits a vector id produced by {@link buildVectorId}.
+ *
+ * Ids NBase itself assigned are plain numbers, so they split into
+ * `{ model: '', id: '<number>' }`.
+ */
 export function parseVectorId(vectorId: string | number): { model: string; id: string } {
   const raw = String(vectorId);
   const separator = raw.indexOf(':');
@@ -101,4 +124,15 @@ export function createNBaseClient(config: NBaseAdapterConfig | string): {
 }
 
 export { NBaseVectorClient, NBaseError, createNBaseVectorClient };
-export type { NBaseClientConfig, NBaseVector, NBaseSearchOptions, NBaseSearchResult, NBaseStats };
+export { hashNBaseId, isNBaseNumericId, originalIdFromMetadata, preserveIdPrecision, resolveNBaseHit, toNBaseId };
+export type {
+  NBaseClientConfig,
+  NBaseHealth,
+  NBaseMetric,
+  NBaseSearchMode,
+  NBaseSearchOptions,
+  NBaseSearchResult,
+  NBaseStats,
+  NBaseVector,
+  NBaseVectorRecord,
+};

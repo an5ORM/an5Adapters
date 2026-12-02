@@ -25,6 +25,14 @@ try {
   copy('dotnet/Postgres/PostgresEngine.cs', 'Postgres/PostgresEngine.cs');
   copy('dotnet/Sqlite/SqliteEngine.cs', 'Sqlite/SqliteEngine.cs');
   copy('dotnet/Sqlite/SqliteVectors.cs', 'Sqlite/SqliteVectors.cs');
+  // The vector providers ship as source too, so compile-check them alongside
+  // the engine files (an NBase protocol regression must fail CI). Each provider
+  // lives in a folder next to Base/Mssql/Postgres/Sqlite.
+  copy('dotnet/Vector/VectorProviders.cs', 'Vector/VectorProviders.cs');
+  copy('dotnet/Vector/LegacyProvider.cs', 'Vector/LegacyProvider.cs');
+  for (const name of ['NBase', 'Qdrant', 'Chroma', 'Pinecone', 'Weaviate', 'Milvus']) {
+    copy(`dotnet/${name}/${name}VectorProvider.cs`, `${name}/${name}VectorProvider.cs`);
+  }
 
   fs.writeFileSync(
     path.join(tmp, 'An5DotnetCheck.csproj'),

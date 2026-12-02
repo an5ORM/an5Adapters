@@ -1,0 +1,85 @@
+package an5.adapters.nbase;
+
+import an5.adapters.vector.VectorStoreProvider;
+import an5.adapters.vector.WireProvider;
+
+import java.io.IOException;
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+
+/**
+ * NBase wire contract.
+ *
+ * <p>NBase stores {@code uint64} ids, so every non-numeric AN5 id is folded
+ * onto a 63-bit FNV-1a hash of the UTF-8 bytes of the logical id. The hash is
+ * identical in every language port and the original id travels in the vector
+ * metadata. Upsert always sends a {@code vectors} array and search uses
+ * {@code query}/{@code metric}/{@code mode} with {@code distance} results.</p>
+ */
+public final class NBaseVectorProvider implements WireProvider {
+
+    private static final long FNV_OFFSET = 0xcbf29ce484222325L;
+    private static final long FNV_PRIME = 0x100000001b3L;
+    private static final long INT63_MAX = 0x7fffffffffffffffL;
+    private static final BigInteger UINT64_MAX = new BigInteger("18446744073709551615");
+
+    /** FNV-1a 64-bit hash of the UTF-8 bytes of {@code value}, masked to 63 bits. */
+    public static String hashNBaseId(String value) {
+        long h = FNV_OFFSET;
+        for (byte b : value.getBytes(StandardCharsets.UTF_8)) {
+            h ^= (b & 0xffL);
+            h *= FNV_PRIME;
+        }
+        return Long.toString(h & INT63_MAX);
+    }
+
+    /** Maps an AN5 id onto the uint64 id space NBase requires. */
+    public static String toNBaseId(String id) {
+        if (id != null && id.matches("\\d{1,20}")) {
+            BigInteger n = new BigInteger(id);
+            if (n.compareTo(UINT64_MAX) <= 0) return n.toString();
+        }
+        return hashNBaseId(String.valueOf(id));
+    }
+
+    @Override
+    public boolean health(VectorStoreProvider client) throws IOException, InterruptedException {
+        client.call("GET", "/health", null);
+        return true;
+    }
+
+    @Override
+    public int upsert(VectorStoreProvider client, List<VectorStoreProvider.VectorRecord> vectors)
+            throws IOException, InterruptedException {
+        // nbase requires a `vectors` array of uint64 ids, even for a single
+        // vector, and keeps the AN5 id in the vector metadata.
+        StringBuilder sb = new StringBuilder("{\"vectors\":[");
+        for (int i = 0; i < vectors.size(); i++) {
+            if (i > 0) sb.append(',');
+            VectorStoreProvider.VectorRecord r = vectors.get(i);
+            sb.append("{\"id\":").append(VectorStoreProvider.quote(toNBaseId(r.id)))
+              .append(",\"vector\":").append(VectorStoreProvider.vecJson(r.vector));
+            String meta = VectorStoreProvider.metadataJson(r.metadata);
+            if (meta != null) sb.append(",\"metadata\":").append(meta);
+            sb.append('}');
+        }
+        sb.append("]}");
+        client.call("POST", "/api/vectors", sb.toString());
+        return vectors.size();
+    }
+
+    @Override
+    public String search(VectorStoreProvider client, List<Double> vector, int k, String metric)
+            throws IOException, InterruptedException {
+        StringBuilder sb = new StringBuilder("{\"query\":").append(VectorStoreProvider.vecJson(vector))
+                .append(",\"k\":").append(k)
+                .append(",\"metric\":").append(VectorStoreProvider.quote(metric == null ? "cosine" : metric))
+                .append(",\"includeMetadata\":true");
+        String mode = client.method();
+        if (mode != null && !mode.isEmpty()) {
+            sb.append(",\"mode\":").append(VectorStoreProvider.quote("clustered".equals(mode) ? "auto" : mode));
+        }
+        return client.call("POST", "/api/search", sb.append('}').toString());
+    }
+}
