@@ -29,7 +29,6 @@ try {
   // the engine files (an NBase protocol regression must fail CI). Each provider
   // lives in a folder next to Base/Mssql/Postgres/Sqlite.
   copy('dotnet/Vector/VectorProviders.cs', 'Vector/VectorProviders.cs');
-  copy('dotnet/Vector/LegacyProvider.cs', 'Vector/LegacyProvider.cs');
   for (const name of ['NBase', 'Qdrant', 'Chroma', 'Pinecone', 'Weaviate', 'Milvus']) {
     copy(`dotnet/${name}/${name}VectorProvider.cs`, `${name}/${name}VectorProvider.cs`);
   }

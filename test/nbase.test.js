@@ -213,7 +213,7 @@ async function main() {
     const results = await nbase.search([1, 2, 3], { k: 2, distanceMetric: 'cosine', method: 'hnsw' });
     assert.strictEqual(results.length, 2);
     assert.strictEqual(results[0].distance, 0.1);
-    assert.strictEqual(results[0].dist, 0.1, 'the legacy field stays in sync');
+    assert.strictEqual(results[0].dist, undefined, 'the pre-1.x alias is gone');
     assert.deepStrictEqual(calls[0].body.query, [1, 2, 3]);
     assert.strictEqual(calls[0].body.k, 2);
     assert.strictEqual(calls[0].body.metric, 'cosine');
@@ -433,8 +433,8 @@ async function main() {
       'POST /api/search': {
         body: {
           results: [
-            { id: 'User:u1', dist: 0.12, metadata: { an5Id: 'u1', an5Model: 'User' } },
-            { id: 'User:u2', dist: 0.34, metadata: { an5Id: 'u2', an5Model: 'User' } },
+            { id: 'User:u1', distance: 0.12, metadata: { an5Id: 'u1', an5Model: 'User' } },
+            { id: 'User:u2', distance: 0.34, metadata: { an5Id: 'u2', an5Model: 'User' } },
           ],
         },
       },

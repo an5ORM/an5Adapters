@@ -150,7 +150,7 @@ class NBaseVectorClient(VectorStoreProvider):
                 hit_id = f"{model}:{row_id}" if model else row_id
             hits.append({
                 "id": hit_id,
-                "distance": float(h.get("distance", h.get("dist", 0.0))),
+                "distance": float(h.get("distance", 0.0)),
                 **({"metadata": h["metadata"]} if "metadata" in h and h["metadata"] is not None else {}),
                 **({"vector": h["vector"]} if "vector" in h and h["vector"] is not None else {}),
             })

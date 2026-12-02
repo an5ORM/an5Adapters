@@ -53,8 +53,6 @@ export interface NBaseSearchResult {
   id: string | number;
   /** Distance from the query vector. Lower is more similar. */
   distance: number;
-  /** @deprecated nbase 1.x returns `distance`; kept as an alias for callers written against the older field. */
-  dist: number;
   metadata?: Record<string, unknown>;
   vector?: number[];
   dimension?: number;
@@ -111,8 +109,7 @@ export class NBaseError extends Error {
 /** A search hit exactly as NBase serialises it. */
 interface NBaseWireResult {
   id: string | number;
-  distance?: number;
-  dist?: number;
+  distance: number;
   metadata?: Record<string, unknown>;
   vector?: number[];
   dimension?: number;
@@ -263,18 +260,13 @@ export class NBaseVectorClient {
         ...(options.rerankLambda !== undefined ? { rerankLambda: options.rerankLambda } : {}),
       }),
     });
-    return (body.results ?? []).map((hit) => {
-      const distance = hit.distance ?? hit.dist ?? 0;
-      return {
-        id: hit.id,
-        distance,
-        // The pre-1.x field, kept so callers reading `.dist` keep working.
-        dist: distance,
-        ...(hit.metadata ? { metadata: hit.metadata } : {}),
-        ...(hit.vector ? { vector: hit.vector } : {}),
-        ...(hit.dimension !== undefined ? { dimension: hit.dimension } : {}),
-      };
-    });
+    return (body.results ?? []).map((hit) => ({
+      id: hit.id,
+      distance: hit.distance,
+      ...(hit.metadata ? { metadata: hit.metadata } : {}),
+      ...(hit.vector ? { vector: hit.vector } : {}),
+      ...(hit.dimension !== undefined ? { dimension: hit.dimension } : {}),
+    }));
   }
 
   /** Reads a single vector. Returns undefined when the id is unknown. */

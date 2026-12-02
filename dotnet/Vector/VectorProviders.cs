@@ -229,10 +229,10 @@ namespace An5Adapters.Vector
             {
                 VectorProviderKind.NBase => NBaseSearchAsync(vec, k, distanceMetric, ct),
                 VectorProviderKind.Qdrant => QdrantSearchAsync(vec, k, distanceMetric, col, ct),
-                VectorProviderKind.Chroma => LegacySearchAsync(vec, k, ct),
+                VectorProviderKind.Chroma => ChromaSearchAsync(vec, k, col, ct),
                 VectorProviderKind.Pinecone => PineconeSearchAsync(vec, k, distanceMetric, ct),
-                VectorProviderKind.Weaviate => LegacySearchAsync(vec, k, ct),
-                VectorProviderKind.Milvus => LegacySearchAsync(vec, k, ct),
+                VectorProviderKind.Weaviate => WeaviateSearchAsync(vec, k, col, ct),
+                VectorProviderKind.Milvus => MilvusSearchAsync(vec, k, col, ct),
                 _ => throw new ArgumentOutOfRangeException(),
             };
         }
@@ -246,10 +246,10 @@ namespace An5Adapters.Vector
             {
                 VectorProviderKind.NBase => NBaseDeleteAsync(list, ct),
                 VectorProviderKind.Qdrant => QdrantDeleteAsync(list, col, ct),
-                VectorProviderKind.Chroma => LegacyDeleteAsync(list, ct),
+                VectorProviderKind.Chroma => ChromaDeleteAsync(list, col, ct),
                 VectorProviderKind.Pinecone => PineconeDeleteAsync(list, ct),
-                VectorProviderKind.Weaviate => LegacyDeleteAsync(list, ct),
-                VectorProviderKind.Milvus => LegacyDeleteAsync(list, ct),
+                VectorProviderKind.Weaviate => WeaviateDeleteAsync(list, col, ct),
+                VectorProviderKind.Milvus => MilvusDeleteAsync(list, col, ct),
                 _ => throw new ArgumentOutOfRangeException(),
             };
         }

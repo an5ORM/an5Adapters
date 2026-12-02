@@ -122,8 +122,7 @@ namespace An5Adapters.Vector
                     metadata = JsonSerializer.Deserialize<Dictionary<string, object?>>(metaEl.GetRawText());
                 }
                 var originalId = NBaseIds.Resolve(wireId, metadata);
-                var distance = el.TryGetProperty("distance", out var d) ? d.GetDouble()
-                    : el.TryGetProperty("dist", out var legacy) ? legacy.GetDouble() : 0.0;
+                var distance = el.TryGetProperty("distance", out var d) ? d.GetDouble() : 0.0;
                 hits.Add(new VectorSearchHit
                 {
                     Id = originalId.Length > 0 ? originalId : wireId,

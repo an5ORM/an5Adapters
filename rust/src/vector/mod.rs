@@ -12,7 +12,6 @@ mod qdrant;
 mod weaviate;
 
 pub use nbase::{hash_nbase_id, to_nbase_id};
-pub(crate) use nbase::resolve_nbase_hit;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -489,11 +488,11 @@ mod tests {
         assert_eq!(wire, hash_nbase_id("Doc:1"));
         assert_ne!(wire, to_nbase_id("Post:1"));
         assert_eq!(to_nbase_id("42"), "42");
-        assert!(resolve_nbase_hit(
+        assert!(nbase::resolve_nbase_hit(
             &json!({ "id": wire, "metadata": { "an5Id": "1", "an5Model": "Doc" } }),
             "an5Id", "an5Model",
         ).as_deref() == Some("Doc:1"));
-        assert_eq!(resolve_nbase_hit(&json!({ "id": 42 }), "an5Id", "an5Model"), None);
+        assert_eq!(nbase::resolve_nbase_hit(&json!({ "id": 42 }), "an5Id", "an5Model"), None);
     }
 
     #[test]

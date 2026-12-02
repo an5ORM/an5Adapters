@@ -125,11 +125,7 @@ pub(super) fn search(
             };
             VectorSearchHit {
                 id: resolve_nbase_hit(&h, "an5Id", "an5Model").unwrap_or(wire_id),
-                distance: h
-                    .get("distance")
-                    .or_else(|| h.get("dist"))
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0),
+                distance: h.get("distance").and_then(|v| v.as_f64()).unwrap_or(0.0),
                 metadata: h.get("metadata").and_then(|v| v.as_object()).cloned(),
                 vector: h.get("vector").and_then(|v| serde_json::from_value(v.clone()).ok()),
             }

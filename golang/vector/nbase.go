@@ -121,7 +121,6 @@ func (c *NBaseClient) Search(ctx context.Context, vector []float64, opts *Search
 			// would round them through float64 above 2^53.
 			ID       json.Number            `json:"id"`
 			Distance float64                `json:"distance"`
-			Dist     float64                `json:"dist"`
 			Metadata map[string]interface{} `json:"metadata"`
 			Vector   []float64              `json:"vector"`
 		} `json:"results"`
@@ -135,13 +134,9 @@ func (c *NBaseClient) Search(ctx context.Context, vector []float64, opts *Search
 		if id == "" {
 			id = r.ID.String()
 		}
-		distance := r.Distance
-		if distance == 0 {
-			distance = r.Dist // pre-1.x field name
-		}
 		hits = append(hits, VectorSearchHit{
 			ID:       id,
-			Distance: distance,
+			Distance: r.Distance,
 			Metadata: r.Metadata,
 			Vector:   r.Vector,
 		})

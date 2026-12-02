@@ -15,6 +15,7 @@
 - The optional `better-sqlite3` peer accepts both the 11.x and 12.x lines.
 - Rust `upsert` returns the updated row.
 - **One file/folder per vector provider** — the monolithic provider files were split while keeping the public entry points unchanged. TypeScript uses `typescript/src/vector/<provider>.ts`; Python clients moved into `python/<provider>/vector.py` with `base/vector_providers.py` re-exporting them; Go uses `golang/vector/<provider>.go`; Rust uses `rust/src/vector/<provider>.rs`; .NET clients live in `dotnet/<Provider>/`; Java clients live in `an5/adapters/<provider>/`; Swift clients live in `swift/Sources/An5Adapters/Vector/`.
+- **Legacy vector fallbacks removed** — the pre-1.x `dist` search alias and the shared `/api/search` fallback previously used by Chroma, Weaviate and Milvus are gone. Each provider now speaks only its own current wire contract.
 
 ### Fixed
 - Nested `not` filters inherit the outer `mode: 'insensitive'` and can override it.
