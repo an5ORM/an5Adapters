@@ -66,6 +66,13 @@ function structuralCheck() {
 
 const kotlinc = toolchain();
 if (!kotlinc) {
+  structuralCheck();
+  const gradleScript = path.join(__dirname, 'kotlin-gradle-build.js');
+  if (fs.existsSync(gradleScript)) {
+    console.log('kotlin-compile-check: kotlinc not installed, falling back to Gradle build');
+    execFileSync(process.execPath, [gradleScript], { stdio: 'inherit' });
+    process.exit(0);
+  }
   console.log('kotlin-compile-check: kotlinc not installed, skipping');
   process.exit(0);
 }
