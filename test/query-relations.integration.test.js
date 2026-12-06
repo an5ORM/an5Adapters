@@ -54,10 +54,15 @@ async function run(target) {
   }
 }
 
-async function runGeneratedMetadataOrientationSuite() {
-  const db = createAn5Adapter({ dialect: 'sqlite', connectionString: ':memory:' });
+async function runGeneratedMetadataOrientationSuite(target) {
+  const db = createAn5Adapter(target);
+  const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const users = `an5_meta_users_${suffix}`;
+  const orders = `an5_meta_orders_${suffix}`;
+  const profiles = `an5_meta_profiles_${suffix}`;
+  const q = name => quote(name, target.dialect);
   setAdapterMetadata({
-    modelToTable: { User: 'users', Order: 'orders', Profile: 'profiles' },
+    modelToTable: { User: users, Order: orders, Profile: profiles },
     modelFields: {
       User: { id: { ts: 'number', isId: true }, name: { ts: 'string' } },
       Order: { id: { ts: 'number', isId: true }, userId: { ts: 'number' }, status: { ts: 'string' } },
@@ -78,26 +83,26 @@ async function runGeneratedMetadataOrientationSuite() {
   });
   try {
     await db.$connect();
-    await db._executeRaw('CREATE TABLE [users] ([id] INTEGER PRIMARY KEY, [name] TEXT NOT NULL)');
-    await db._executeRaw('CREATE TABLE [orders] ([id] INTEGER PRIMARY KEY, [userId] INTEGER NULL, [status] TEXT NOT NULL)');
-    await db._executeRaw('CREATE TABLE [profiles] ([id] INTEGER PRIMARY KEY, [userId] INTEGER NOT NULL, [bio] TEXT NOT NULL)');
-    await db._executeRaw("INSERT INTO [users] ([id], [name]) VALUES (1, 'Alice'), (2, 'Bob')");
-    await db._executeRaw("INSERT INTO [orders] ([id], [userId], [status]) VALUES (10, 1, 'paid'), (20, 2, 'open'), (30, NULL, 'orphan')");
-    await db._executeRaw("INSERT INTO [profiles] ([id], [userId], [bio]) VALUES (100, 1, 'Systems Engineer')");
+    await db._executeRaw(`CREATE TABLE ${q(users)} (${q('id')} INTEGER PRIMARY KEY, ${q('name')} VARCHAR(100) NOT NULL)`);
+    await db._executeRaw(`CREATE TABLE ${q(orders)} (${q('id')} INTEGER PRIMARY KEY, ${q('userId')} INTEGER NULL, ${q('status')} VARCHAR(100) NOT NULL)`);
+    await db._executeRaw(`CREATE TABLE ${q(profiles)} (${q('id')} INTEGER PRIMARY KEY, ${q('userId')} INTEGER NOT NULL, ${q('bio')} VARCHAR(255) NOT NULL)`);
+    await db._executeRaw(`INSERT INTO ${q(users)} (${q('id')}, ${q('name')}) VALUES (1, 'Alice'), (2, 'Bob')`);
+    await db._executeRaw(`INSERT INTO ${q(orders)} (${q('id')}, ${q('userId')}, ${q('status')}) VALUES (10, 1, 'paid'), (20, 2, 'open'), (30, NULL, 'orphan')`);
+    await db._executeRaw(`INSERT INTO ${q(profiles)} (${q('id')}, ${q('userId')}, ${q('bio')}) VALUES (100, 1, 'Systems Engineer')`);
 
     const user = db.table('User');
     const order = db.table('Order');
 
     // FK-holding to-one filter + include (Order.user with foreignKey='userId', localKey='id')
     const aliceOrders = await order.findMany({ where: { user: { is: { name: 'Alice' } } }, include: { user: true }, orderBy: { id: 'asc' } });
-    assert.deepEqual(aliceOrders.map(o => o.id), [10]);
+    assert.deepEqual(aliceOrders.map(o => Number(o.id)), [10]);
     assert.equal(aliceOrders[0].user.name, 'Alice');
 
     const notAliceOrders = await order.findMany({ where: { user: { isNot: { name: 'Alice' } } }, orderBy: { id: 'asc' } });
-    assert.deepEqual(notAliceOrders.map(o => o.id), [20, 30]);
+    assert.deepEqual(notAliceOrders.map(o => Number(o.id)), [20, 30]);
 
     const presentOrders = await order.findMany({ where: { user: { is_not: null } }, orderBy: { id: 'asc' } });
-    assert.deepEqual(presentOrders.map(o => o.id), [10, 20]);
+    assert.deepEqual(presentOrders.map(o => Number(o.id)), [10, 20]);
 
     // Inverse 1-to-1 filter + include (User.profile with foreignKey='userId' on Profile, localKey='id' on User)
     const usersWithProfile = await user.findMany({
@@ -105,17 +110,17 @@ async function runGeneratedMetadataOrientationSuite() {
       include: { profile: true },
       orderBy: { id: 'asc' },
     });
-    assert.deepEqual(usersWithProfile.map(u => u.id), [1]);
+    assert.deepEqual(usersWithProfile.map(u => Number(u.id)), [1]);
     assert.equal(usersWithProfile[0].profile.bio, 'Systems Engineer');
 
     const usersWithoutProfile = await user.findMany({ where: { profile: { is: null } }, orderBy: { id: 'asc' } });
-    assert.deepEqual(usersWithoutProfile.map(u => u.id), [2]);
+    assert.deepEqual(usersWithoutProfile.map(u => Number(u.id)), [2]);
 
     const usersSomeAndEvery = await user.findMany({
       where: { orders: { some: { status: 'paid' }, every: { status: { not: 'cancelled' } } } },
       orderBy: { id: 'asc' },
     });
-    assert.deepEqual(usersSomeAndEvery.map(u => u.id), [1]);
+    assert.deepEqual(usersSomeAndEvery.map(u => Number(u.id)), [1]);
 
     // Strict validation propagates through TableClient
     await assert.rejects(() => user.findMany({ where: { bogusField: 'x' } }), /Unknown field 'bogusField'/);
@@ -125,7 +130,7 @@ async function runGeneratedMetadataOrientationSuite() {
     await assert.rejects(() => user.findMany({ include: { _count: { select: { nonexistent: true } } } }), /Unknown or non-list relation/);
 
     // Multi-parent per-parent include skip/take, take=0, safe AND nested where on join column, select+include, and filtered _count
-    await db._executeRaw("INSERT INTO [orders] ([id], [userId], [status]) VALUES (11, 1, 'open'), (12, 1, 'paid'), (21, 2, 'paid'), (22, 2, 'paid')");
+    await db._executeRaw(`INSERT INTO ${q(orders)} (${q('id')}, ${q('userId')}, ${q('status')}) VALUES (11, 1, 'open'), (12, 1, 'paid'), (21, 2, 'paid'), (22, 2, 'paid')`);
     const pagedUsers = await user.findMany({
       orderBy: { id: 'asc' },
       select: { name: true },
@@ -144,15 +149,15 @@ async function runGeneratedMetadataOrientationSuite() {
     assert.equal(pagedUsers.length, 2);
     assert.equal('id' in pagedUsers[0], false);
     assert.equal(pagedUsers[0].name, 'Alice');
-    assert.equal(pagedUsers[0]._count.orders, 2);
+    assert.equal(Number(pagedUsers[0]._count.orders), 2);
     assert.equal(pagedUsers[0].orders.length, 1);
-    assert.equal(pagedUsers[0].orders[0].id, 11);
+    assert.equal(Number(pagedUsers[0].orders[0].id), 11);
     assert.equal('userId' in pagedUsers[0].orders[0], false);
     assert.equal(pagedUsers[0].orders[0].user.name, 'Alice');
     assert.equal(pagedUsers[1].name, 'Bob');
-    assert.equal(pagedUsers[1]._count.orders, 2);
+    assert.equal(Number(pagedUsers[1]._count.orders), 2);
     assert.equal(pagedUsers[1].orders.length, 1);
-    assert.equal(pagedUsers[1].orders[0].id, 21);
+    assert.equal(Number(pagedUsers[1].orders[0].id), 21);
     assert.equal(pagedUsers[1].orders[0].user.name, 'Bob');
 
     const zeroTakeUsers = await user.findMany({
@@ -161,9 +166,10 @@ async function runGeneratedMetadataOrientationSuite() {
     });
     assert.deepEqual(zeroTakeUsers.map(u => u.orders), [[], []]);
 
-    console.log('Generated metadata relation orientation & strict validation suite passed');
+    console.log(`Generated metadata relation orientation & strict validation suite passed: ${target.dialect}`);
   } finally {
     setAdapterMetadata({});
+    for (const table of [profiles, orders, users]) await db._executeRaw(`DROP TABLE IF EXISTS ${q(table)}`).catch(() => {});
     await db.$disconnect().catch(() => {});
   }
 }
@@ -177,6 +183,7 @@ const MISSING_DRIVER = /better-sqlite3 package is required/;
   for (const target of targets) {
     try {
       await run(target);
+      await runGeneratedMetadataOrientationSuite(target);
     } catch (error) {
       if (target.dialect === 'sqlite' && MISSING_DRIVER.test(error.message)) {
         console.log(`Query/relation contract skipped for sqlite: ${error.message}`);
@@ -184,10 +191,5 @@ const MISSING_DRIVER = /better-sqlite3 package is required/;
       }
       throw error;
     }
-  }
-  try {
-    await runGeneratedMetadataOrientationSuite();
-  } catch (error) {
-    if (!MISSING_DRIVER.test(error.message)) throw error;
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

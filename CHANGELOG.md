@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Multi-provider relation orientation and pagination integration coverage** — expanded `test/query-relations.integration.test.js` (`runGeneratedMetadataOrientationSuite`) to run across all configured SQL dialects (`sqlite`, `postgres`, `mssql`, and `mysql`) instead of SQLite-only, verifying FK-holding to-one filters, inverse 1-to-1 relation filters, `mode: 'insensitive'` nested filters, strict validation errors, per-parent `include` `skip`/`take` (`take: 0`), `select` + `include`, and filtered `_count` against live databases in CI.
+
 ## [0.3.0] - 2026-11-28
 
 ### Added
