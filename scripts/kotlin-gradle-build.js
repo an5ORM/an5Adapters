@@ -36,8 +36,8 @@ function command(binary, args, options = {}) {
 }
 
 function isNetworkFailure(error) {
-  const output = `${error.message || ''}${error.stderr || ''}`;
-  return /Could not resolve|Could not download|Connection (refused|reset|timed out)|UnknownHost|No space left|timed? ?out/i.test(
+  const output = `${error.message || ''}${error.stdout || ''}${error.stderr || ''}`;
+  return /Could not resolve|Could not download|Could not transfer|TransferFailedException|PluginResolutionException|Connection (refused|reset|timed out)|UnknownHost|No space left|Read timed out|timed? ?out|status code:\s*5\d\d/i.test(
     output,
   );
 }
@@ -108,14 +108,26 @@ const installed =
   fs.existsSync(installedJar) &&
   fs.statSync(installedJar).mtimeMs >= javaSourceMtime;
 if (!installed) {
-  try {
-    command('mvn', ['-q', '-B', '-f', path.join(javaDir, 'pom.xml'), 'install', '-DskipTests'], {
-      stdio: ['ignore', 'ignore', 'pipe'],
-    });
-  } catch (error) {
-    if (isNetworkFailure(error)) skip('Maven repository unreachable while installing the Java adapter');
-    throw error;
+  let lastError = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      command('mvn', ['-B', '-f', path.join(javaDir, 'pom.xml'), 'install', '-DskipTests'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      lastError = null;
+      break;
+    } catch (error) {
+      lastError = error;
+      if (attempt < 2 && isNetworkFailure(error)) {
+        continue;
+      }
+      if (isNetworkFailure(error)) skip('Maven repository unreachable while installing the Java adapter');
+      if (error.stdout) process.stderr.write(error.stdout);
+      if (error.stderr) process.stderr.write(error.stderr);
+      throw error;
+    }
   }
+  if (lastError) throw lastError;
 }
 
 try {
