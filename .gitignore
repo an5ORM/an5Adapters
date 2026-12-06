@@ -29,3 +29,4 @@ java/target/
 kotlin/.gradle/
 kotlin/build/
 kotlin/.kotlin/
+kotlin/bin/
