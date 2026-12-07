@@ -533,7 +533,7 @@ public class An5TableClient {
       throws SQLException {
     int limit = take == null ? 10 : take;
     String field = vectorField == null || vectorField.isEmpty() ? "embedding" : vectorField;
-    String distanceMetric = metric == null || metric.isEmpty() ? "cosine" : metric;
+    String distanceMetric = Vectors.normalizeMetric(metric);
 
     Map<String, Object> params = new LinkedHashMap<String, Object>();
     SqlBuilder.Where clause = SqlBuilder.parseWhere(where, dialect, params, "", modelName);

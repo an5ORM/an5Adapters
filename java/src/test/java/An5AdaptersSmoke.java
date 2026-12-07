@@ -158,6 +158,10 @@ public final class An5AdaptersSmoke {
   }
 
   private static void checkVectors() {
+    equals("unknown metric is normalized to cosine", "cosine", Vectors.normalizeMetric("nonsense"));
+    equals("metric SQL injection text is discarded", "cosine", Vectors.normalizeMetric("cosine'; DROP TABLE users; --"));
+    equals("dot metric is canonicalized", "dot", Vectors.normalizeMetric(" DOT "));
+    equals("euclidean metric is canonicalized", "euclidean", Vectors.normalizeMetric("Euclidean"));
     approximately("cosine of identical vectors", 1.0, Vectors.cosineSimilarity(new double[] {1, 2}, new double[] {1, 2}));
     approximately("cosine of opposites", -1.0, Vectors.cosineSimilarity(new double[] {1, 0}, new double[] {-1, 0}));
     equals("cosine of mismatched lengths", 0.0, Vectors.cosineSimilarity(new double[] {1}, new double[] {1, 2}));

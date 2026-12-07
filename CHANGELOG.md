@@ -5,6 +5,11 @@
 ### Added
 - **Multi-provider relation orientation and pagination integration coverage** — expanded `test/query-relations.integration.test.js` (`runGeneratedMetadataOrientationSuite`) to run across all configured SQL dialects (`sqlite`, `postgres`, `mssql`, and `mysql`) instead of SQLite-only, verifying FK-holding to-one filters, inverse 1-to-1 relation filters, `mode: 'insensitive'` nested filters, strict validation errors, per-parent `include` `skip`/`take` (`take: 0`), `select` + `include`, and filtered `_count` against live databases in CI.
 
+## [0.3.1] - 2026-12-08
+
+### Fixed
+- **Java vector-search metric injection** — `An5TableClient.vectorSearch` now normalizes the metric to `cosine`, `euclidean`, or `dot` before constructing SQL. Unsupported values default to `cosine`, so user-supplied metric text cannot alter native SQL queries.
+
 ## [0.3.0] - 2026-11-28
 
 ### Added

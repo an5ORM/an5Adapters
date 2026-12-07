@@ -1,9 +1,23 @@
 package an5.adapters.base;
 
+import java.util.Locale;
+
 /** The distance metrics {@code vectorSearch} supports, and the math behind them. */
 public final class Vectors {
 
   private Vectors() {}
+
+  /** Returns a canonical supported metric name, defaulting to cosine. */
+  public static String normalizeMetric(String metric) {
+    if (metric == null) {
+      return "cosine";
+    }
+    String lowered = metric.trim().toLowerCase(Locale.ROOT);
+    if ("euclidean".equals(lowered) || "dot".equals(lowered)) {
+      return lowered;
+    }
+    return "cosine";
+  }
 
   /** Cosine similarity in {@code [-1, 1]}; {@code 0} when the lengths differ or either side is empty. */
   public static double cosineSimilarity(double[] left, double[] right) {
