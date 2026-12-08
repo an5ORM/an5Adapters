@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-08
+
 ### Added
 - **Multi-provider relation orientation and pagination integration coverage** — expanded `test/query-relations.integration.test.js` (`runGeneratedMetadataOrientationSuite`) to run across all configured SQL dialects (`sqlite`, `postgres`, `mssql`, and `mysql`) instead of SQLite-only, verifying FK-holding to-one filters, inverse 1-to-1 relation filters, `mode: 'insensitive'` nested filters, strict validation errors, per-parent `include` `skip`/`take` (`take: 0`), `select` + `include`, and filtered `_count` against live databases in CI.
+
+### Changed
+- **Java 25, Kotlin 2.4.0 and Gradle 9.7 build toolchain** — CI and the Kotlin module now build with Kotlin 2.4.0 on Gradle 9.7, the Java adapter is compiled on JDK 25 while retaining Java 8 bytecode for Android, and the Kotlin test task disables Gradle 9's failure when a test source set discovers no framework tests (`An5Smoke` still runs through the `smoke` task).
 
 ## [0.3.1] - 2026-12-08
 

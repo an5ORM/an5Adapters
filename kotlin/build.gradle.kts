@@ -1,5 +1,5 @@
 plugins {
-    kotlin("jvm") version "2.0.21"
+    kotlin("jvm") version "2.4.0"
     `java-library`
     `maven-publish`
     signing
@@ -9,7 +9,7 @@ plugins {
 // phone app cannot resolve is not a mobile runtime. Maven consumers can still use the
 // published Maven coordinates; this module publishes both.
 group = "io.github.an5orm"
-version = "0.3.1"
+version = "0.3.2"
 
 repositories {
     // The Java runtime is a sibling checkout, not a published artifact during development:
@@ -74,6 +74,8 @@ tasks.named("check") {
 
 tasks.test {
     // An5Smoke is executed by `smoke`; there is nothing here for a test framework to find.
+    // Gradle 9.7 fails test tasks with test sources but no discovered tests by default.
+    failOnNoDiscoveredTests = false
     testLogging {
         events("passed", "failed", "skipped")
     }

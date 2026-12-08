@@ -17,7 +17,7 @@
 
   <groupId>io.github.an5orm</groupId>
   <artifactId>an5-adapters-java</artifactId>
-  <version>0.3.1</version>
+  <version>0.3.2</version>
   <packaging>jar</packaging>
 
   <name>AN5 ORM Java adapter</name>
@@ -44,7 +44,7 @@
 
   <properties>
     <!--
-      Java 8 bytecode, not the JDK in use: Android desugars Java 8 but not Java 17 language
+      Java 8 bytecode, not the JDK in use: Android desugars Java 8 but not Java 25 language
       features, so a runtime compiled to a newer target simply cannot be used on a device.
     -->
     <maven.compiler.release>8</maven.compiler.release>
