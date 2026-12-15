@@ -16,13 +16,15 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
- * End-to-end exercise of the Java adapter against a real in-memory SQLite database.
+ * End-to-end exercise of the Java adapter against SQLite and live PostgreSQL / SQL Server databases.
  *
- * <p>Covers the parts a compile check cannot reach: identifier quoting per dialect, the
- * pagination forms, generated primary keys, nested relation writes, transaction rollback,
- * and the in-memory vector fallback. Run by {@code scripts/java-sqlite-smoke.js}.
+ * <p>Covers the parts a compile check cannot reach: identifier quoting per dialect, JDBC URI
+ * normalization, pagination forms, generated primary keys, relation EXISTS filters and eager
+ * includes, case-insensitive string filters, transaction rollback, and the in-memory vector
+ * fallback. Run by {@code scripts/java-sqlite-smoke.js}.
  */
 public final class An5AdaptersSmoke {
 
@@ -31,26 +33,58 @@ public final class An5AdaptersSmoke {
   private An5AdaptersSmoke() {}
 
   public static void main(String[] args) throws Exception {
-    Class.forName("org.sqlite.JDBC");
+    boolean liveOnly = false;
+    if (args != null) {
+      for (String arg : args) {
+        if ("--live-only".equals(arg)) {
+          liveOnly = true;
+        }
+      }
+    }
+
+    if (!liveOnly) {
+      Class.forName("org.sqlite.JDBC");
+    }
 
     checkDialectDetection();
     checkJdbcUrls();
     checkQuoting();
-    checkVectors();
-    crud();
-    relations();
-    relationFiltersAndIncludes();
-    includePaginationAndFilteredCount();
-    strictFilterValidation();
-    aggregation();
-    insensitiveAndHavingValidation();
-    transactionRollback();
-    viewIsReadOnly();
-    vectorFallback();
-    sqliteVectorCodecAndPlan();
-    sqliteVectorSearch();
-    sqliteVectorColumnRoundTrip();
-    checkNBaseProtocol();
+
+    if (!liveOnly) {
+      checkVectors();
+      crud();
+      relations();
+      relationFiltersAndIncludes();
+      includePaginationAndFilteredCount();
+      strictFilterValidation();
+      aggregation();
+      insensitiveAndHavingValidation();
+      transactionRollback();
+      viewIsReadOnly();
+      vectorFallback();
+      sqliteVectorCodecAndPlan();
+      sqliteVectorSearch();
+      sqliteVectorColumnRoundTrip();
+      checkNBaseProtocol();
+    }
+
+    boolean requireLive = "1".equals(System.getenv("REQUIRE_LIVE_DB"));
+    String pgUrl = System.getenv("POSTGRES_DATABASE_URL");
+    String mssqlUrl = System.getenv("MSSQL_DATABASE_URL");
+
+    if (pgUrl != null && !pgUrl.trim().isEmpty()) {
+      runLiveJavaAdapterSuite("PostgreSQL", pgUrl.trim(), Dialect.POSTGRES);
+    } else if (requireLive) {
+      failures++;
+      System.out.println("FAIL POSTGRES_DATABASE_URL is required when REQUIRE_LIVE_DB=1");
+    }
+
+    if (mssqlUrl != null && !mssqlUrl.trim().isEmpty()) {
+      runLiveJavaAdapterSuite("SQL Server", mssqlUrl.trim(), Dialect.MSSQL);
+    } else if (requireLive) {
+      failures++;
+      System.out.println("FAIL MSSQL_DATABASE_URL is required when REQUIRE_LIVE_DB=1");
+    }
 
     if (failures > 0) {
       System.out.println("java smoke: " + failures + " check(s) failed");
@@ -110,9 +144,35 @@ public final class An5AdaptersSmoke {
         "jdbc:postgresql://localhost/app",
         JdbcUrls.url("postgres://localhost/app"));
     equals(
+        "postgres uri strips userinfo and preserves search_path as currentSchema",
+        "jdbc:postgresql://db.internal:5433/app?sslmode=require&currentSchema=analytics",
+        JdbcUrls.url(
+            "postgres://alice:s%40cret@db.internal:5433/app?sslmode=require&options=-c%20search_path%3Danalytics"));
+    String[] pgCreds =
+        JdbcUrls.credentials("postgres://alice:s%40cret@db.internal:5433/app?sslmode=require");
+    equals("postgres uri decodes user", "alice", pgCreds[0]);
+    equals("postgres uri decodes password", "s@cret", pgCreds[1]);
+    equals(
         "mssql adoc becomes a jdbc url",
         "jdbc:sqlserver://db.internal:1434;databaseName=app;encrypt=true;trustServerCertificate=true",
         JdbcUrls.url("Server=db.internal,1434;Database=app"));
+    equals(
+        "mssql sqlserver:// uri keeps host port and explicit flags",
+        "jdbc:sqlserver://localhost:1433;databaseName=tempdb;encrypt=false;trustServerCertificate=true",
+        JdbcUrls.url(
+            "sqlserver://localhost:1433;database=tempdb;user=sa;password=Str0ng!Pass;encrypt=false;trustServerCertificate=true"));
+    String[] mssqlUriCreds =
+        JdbcUrls.credentials(
+            "sqlserver://localhost:1433;database=tempdb;user=sa;password=Str0ng!Pass;encrypt=false");
+    equals("mssql sqlserver:// uri extracts user", "sa", mssqlUriCreds[0]);
+    equals("mssql sqlserver:// uri extracts password", "Str0ng!Pass", mssqlUriCreds[1]);
+    equals(
+        "mssql rfc uri extracts userinfo and database",
+        "jdbc:sqlserver://sql.internal:1435;databaseName=app;encrypt=false;trustServerCertificate=true",
+        JdbcUrls.url("sqlserver://sa:p%40ss@sql.internal:1435/app?encrypt=false"));
+    String[] mssqlRfcCreds = JdbcUrls.credentials("sqlserver://sa:p%40ss@sql.internal:1435/app");
+    equals("mssql rfc uri decodes user", "sa", mssqlRfcCreds[0]);
+    equals("mssql rfc uri decodes password", "p@ss", mssqlRfcCreds[1]);
     equals("memory detected", true, JdbcUrls.isMemory("sqlite::memory:"));
     equals("file is not memory", false, JdbcUrls.isMemory("/tmp/app.db"));
     equals("credentials read", "sa", JdbcUrls.credentials("Server=db;User=sa;Password=pw")[0]);
@@ -569,19 +629,30 @@ public final class An5AdaptersSmoke {
     return new ArrayList<Object>(values);
   }
 
-  private static An5Adapter openRelational() throws Exception {
+  private static Map<String, Object> relationalMetadata(
+      String usersTable, String postsTable, String profilesTable) {
     Map<String, Object> fields = new LinkedHashMap<String, Object>();
     fields.put("User", list(field("id", true), field("name", false), field("score", false)));
-    fields.put("Post", list(field("id", true), field("title", false), field("published", false), field("authorId", false)));
+    fields.put(
+        "Post",
+        list(field("id", true), field("title", false), field("published", false), field("authorId", false)));
     fields.put("Profile", list(field("id", true), field("bio", false), field("userId", false)));
 
     Map<String, Object> userRels = new LinkedHashMap<String, Object>();
-    userRels.put("posts", map("modelName", "Post", "relationType", "many", "foreignKey", "authorId", "localKey", "id"));
-    userRels.put("profile", map("modelName", "Profile", "relationType", "one", "foreignKey", "userId", "localKey", "id"));
+    userRels.put(
+        "posts",
+        map("modelName", "Post", "relationType", "many", "foreignKey", "authorId", "localKey", "id"));
+    userRels.put(
+        "profile",
+        map("modelName", "Profile", "relationType", "one", "foreignKey", "userId", "localKey", "id"));
     Map<String, Object> postRels = new LinkedHashMap<String, Object>();
-    postRels.put("author", map("modelName", "User", "relationType", "one", "foreignKey", "authorId", "localKey", "id"));
+    postRels.put(
+        "author",
+        map("modelName", "User", "relationType", "one", "foreignKey", "authorId", "localKey", "id"));
     Map<String, Object> profileRels = new LinkedHashMap<String, Object>();
-    profileRels.put("user", map("modelName", "User", "relationType", "one", "foreignKey", "userId", "localKey", "id"));
+    profileRels.put(
+        "user",
+        map("modelName", "User", "relationType", "one", "foreignKey", "userId", "localKey", "id"));
 
     Map<String, Object> relations = new LinkedHashMap<String, Object>();
     relations.put("User", userRels);
@@ -589,16 +660,25 @@ public final class An5AdaptersSmoke {
     relations.put("Profile", profileRels);
 
     Map<String, Object> tables = new LinkedHashMap<String, Object>();
-    tables.put("User", "users");
-    tables.put("Post", "posts");
-    tables.put("Profile", "profiles");
+    tables.put("User", usersTable);
+    tables.put("Post", postsTable);
+    tables.put("Profile", profilesTable);
 
-    Metadata.setAdapterMetadata(map("modelToTable", tables, "modelFields", fields, "relationMap", relations));
+    return map("modelToTable", tables, "modelFields", fields, "relationMap", relations);
+  }
+
+  private static An5Adapter openRelational() throws Exception {
+    Metadata.setAdapterMetadata(relationalMetadata("users", "posts", "profiles"));
     An5Adapter adapter = new An5Adapter(":memory:");
     adapter.executeRaw("CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT, score INTEGER)");
     adapter.executeRaw("CREATE TABLE posts (id TEXT PRIMARY KEY, title TEXT, published INTEGER, authorId TEXT)");
     adapter.executeRaw("CREATE TABLE profiles (id TEXT PRIMARY KEY, bio TEXT, userId TEXT)");
 
+    seedRelationalFixtures(adapter);
+    return adapter;
+  }
+
+  private static void seedRelationalFixtures(An5Adapter adapter) throws Exception {
     adapter.table("User").create(map("id", "u1", "name", "Alice", "score", Integer.valueOf(100)));
     adapter.table("User").create(map("id", "u2", "name", "Bob", "score", Integer.valueOf(50)));
     adapter.table("User").create(map("id", "u3", "name", "Charlie", "score", Integer.valueOf(10)));
@@ -610,7 +690,261 @@ public final class An5AdaptersSmoke {
     adapter.table("Post").create(map("id", "p2", "title", "Draft One", "published", Integer.valueOf(0), "authorId", "u1"));
     adapter.table("Post").create(map("id", "p3", "title", "All Published", "published", Integer.valueOf(1), "authorId", "u2"));
     adapter.table("Post").create(map("id", "p4", "title", "Orphan Post", "published", Integer.valueOf(1)));
-    return adapter;
+  }
+
+  private static void runLiveJavaAdapterSuite(
+      String label, String connectionString, Dialect expectedDialect) throws Exception {
+    System.out.println("\n[live " + label + " adapter]");
+    String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+    String usersTbl = "an5_java_adap_users_" + suffix;
+    String postsTbl = "an5_java_adap_posts_" + suffix;
+    String profilesTbl = "an5_java_adap_profiles_" + suffix;
+    String activeView = "an5_java_adap_active_" + suffix;
+
+    Metadata.setAdapterMetadata(relationalMetadata(usersTbl, postsTbl, profilesTbl));
+    An5Adapter adapter = new An5Adapter(connectionString);
+    equals("live " + label + " dialect detected", expectedDialect, adapter.dialect());
+
+    String strCol = expectedDialect == Dialect.MSSQL ? "NVARCHAR(255)" : "TEXT";
+    String qUsers = expectedDialect.quoteIdentifier(usersTbl);
+    String qPosts = expectedDialect.quoteIdentifier(postsTbl);
+    String qProfiles = expectedDialect.quoteIdentifier(profilesTbl);
+    String qView = expectedDialect.quoteIdentifier(activeView);
+    String qId = expectedDialect.quoteIdentifier("id");
+    String qName = expectedDialect.quoteIdentifier("name");
+    String qScore = expectedDialect.quoteIdentifier("score");
+    String qTitle = expectedDialect.quoteIdentifier("title");
+    String qPublished = expectedDialect.quoteIdentifier("published");
+    String qAuthorId = expectedDialect.quoteIdentifier("authorId");
+    String qBio = expectedDialect.quoteIdentifier("bio");
+    String qUserId = expectedDialect.quoteIdentifier("userId");
+
+    try {
+      adapter.executeRaw(
+          "CREATE TABLE "
+              + qUsers
+              + " ("
+              + qId
+              + " "
+              + strCol
+              + " PRIMARY KEY, "
+              + qName
+              + " "
+              + strCol
+              + ", "
+              + qScore
+              + " INT)");
+      adapter.executeRaw(
+          "CREATE TABLE "
+              + qPosts
+              + " ("
+              + qId
+              + " "
+              + strCol
+              + " PRIMARY KEY, "
+              + qTitle
+              + " "
+              + strCol
+              + ", "
+              + qPublished
+              + " INT, "
+              + qAuthorId
+              + " "
+              + strCol
+              + ")");
+      adapter.executeRaw(
+          "CREATE TABLE "
+              + qProfiles
+              + " ("
+              + qId
+              + " "
+              + strCol
+              + " PRIMARY KEY, "
+              + qBio
+              + " "
+              + strCol
+              + ", "
+              + qUserId
+              + " "
+              + strCol
+              + ")");
+      adapter.executeRaw(
+          "CREATE VIEW "
+              + qView
+              + " AS SELECT "
+              + qId
+              + ", "
+              + qName
+              + ", "
+              + qScore
+              + " FROM "
+              + qUsers
+              + " WHERE "
+              + qScore
+              + " >= 50");
+
+      seedRelationalFixtures(adapter);
+
+      An5TableClient users = adapter.table("User");
+      An5TableClient posts = adapter.table("Post");
+
+      // 1. Relation EXISTS filters: some / none / every / is / isNot / nested multi-hop
+      equals(
+          "live " + label + " to-many some filtered",
+          list("Alice", "Bob"),
+          sortedValues(
+              users.findMany(new An5Query().where(map("posts", map("some", map("published", Integer.valueOf(1)))))),
+              "name"));
+      equals(
+          "live " + label + " to-many every vacuous truth",
+          list("Bob", "Charlie"),
+          sortedValues(
+              users.findMany(new An5Query().where(map("posts", map("every", map("published", Integer.valueOf(1)))))),
+              "name"));
+      equals(
+          "live " + label + " to-many none filtered",
+          list("Bob", "Charlie"),
+          sortedValues(
+              users.findMany(new An5Query().where(map("posts", map("none", map("published", Integer.valueOf(0)))))),
+              "name"));
+      equals(
+          "live " + label + " to-one is nested",
+          list("Alice"),
+          sortedValues(
+              users.findMany(new An5Query().where(map("profile", map("is", map("bio", "Systems engineer"))))),
+              "name"));
+      equals(
+          "live " + label + " to-one is null",
+          list("Orphan Post"),
+          sortedValues(
+              posts.findMany(new An5Query().where(map("author", map("is", null)))),
+              "title"));
+      equals(
+          "live " + label + " multi-hop nested relation filter",
+          list("Alice"),
+          sortedValues(
+              users.findMany(
+                  new An5Query()
+                      .where(
+                          map(
+                              "posts",
+                              map(
+                                  "some",
+                                  map("author", map("is", map("profile", map("is", map("bio", "Systems engineer"))))))))),
+              "name"));
+
+      // 2. Include pagination + filtered _count + to-one include
+      Map<String, Object> include = new LinkedHashMap<String, Object>();
+      include.put(
+          "posts",
+          map(
+              "orderBy",
+              map("id", "asc"),
+              "skip",
+              Integer.valueOf(1),
+              "take",
+              Integer.valueOf(1),
+              "select",
+              list("id", "title")));
+      include.put("_count", map("select", map("posts", map("where", map("published", Integer.valueOf(1))))));
+      List<Map<String, Object>> included =
+          users.findMany(
+              new An5Query()
+                  .where(map("name", map("in", list("Alice", "Bob"))))
+                  .orderBy("name", "asc")
+                  .include(include));
+      equals("live " + label + " include row count", 2, included.size());
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> alicePosts = (List<Map<String, Object>>) included.get(0).get("posts");
+      equals("live " + label + " include skip/take size", 1, alicePosts.size());
+      equals("live " + label + " include skip/take id", "p2", alicePosts.get(0).get("id"));
+      @SuppressWarnings("unchecked")
+      Map<String, Object> aliceCounts = (Map<String, Object>) included.get(0).get("_count");
+      equals(
+          "live " + label + " filtered _count.posts",
+          1L,
+          ((Number) aliceCounts.get("posts")).longValue());
+
+      // 3. Case-insensitive StringFilter + nested NOT inheritance
+      equals(
+          "live " + label + " insensitive startsWith",
+          list("Alice"),
+          sortedValues(
+              users.findMany(new An5Query().where(map("name", map("startsWith", "ali", "mode", "insensitive")))),
+              "name"));
+      equals(
+          "live " + label + " insensitive nested not",
+          list("Bob", "Charlie"),
+          sortedValues(
+              users.findMany(
+                  new An5Query()
+                      .where(map("name", map("not", map("equals", "ALICE"), "mode", "insensitive")))),
+              "name"));
+
+      // 4. groupBy + HAVING + read-only view
+      List<Map<String, Object>> grouped =
+          posts.groupBy(
+              new An5GroupBy()
+                  .by("authorId")
+                  .where(map("authorId", map("not", null)))
+                  .count()
+                  .sum("published")
+                  .having(map("_sum", map("published", map("gte", Integer.valueOf(1)))))
+                  .orderBy("authorId", "asc"));
+      equals("live " + label + " groupBy having count", 2, grouped.size());
+      equals(
+          "live " + label + " groupBy first author",
+          "u1",
+          String.valueOf(grouped.get(0).get("authorId")));
+
+      List<Map<String, Object>> activeRows =
+          adapter.view(activeView).findMany(new An5Query().orderBy("name", "asc"));
+      equals("live " + label + " view row count", 2, activeRows.size());
+      equals("live " + label + " view first row", "Alice", String.valueOf(activeRows.get(0).get("name")));
+
+      // 5. Transaction commit & rollback on same connection
+      adapter.transaction(
+          tx -> {
+            tx.table("User").create(map("id", "u_tx_ok", "name", "Committed", "score", Integer.valueOf(5)));
+            return null;
+          });
+      equals("live " + label + " tx commit count", 4L, users.count(null));
+
+      try {
+        adapter.transaction(
+            tx -> {
+              tx.table("User").create(map("id", "u_tx_rb", "name", "RolledBack", "score", Integer.valueOf(9)));
+              throw new IllegalStateException("force rollback");
+            });
+        equals("live " + label + " tx rollback threw", true, false);
+      } catch (IllegalStateException expected) {
+        equals("live " + label + " tx rollback threw", true, true);
+      }
+      equals("live " + label + " tx rollback count", 4L, users.count(null));
+    } finally {
+      String dropView =
+          expectedDialect == Dialect.MSSQL
+              ? "IF OBJECT_ID('" + activeView + "', 'V') IS NOT NULL DROP VIEW " + qView
+              : "DROP VIEW IF EXISTS " + qView;
+      try {
+        adapter.executeRaw(dropView);
+      } catch (Exception ignored) {
+      }
+      String[] dropTables = new String[] {postsTbl, profilesTbl, usersTbl};
+      for (String tbl : dropTables) {
+        String qt = expectedDialect.quoteIdentifier(tbl);
+        String dropTbl =
+            expectedDialect == Dialect.MSSQL
+                ? "IF OBJECT_ID('" + tbl + "', 'U') IS NOT NULL DROP TABLE " + qt
+                : "DROP TABLE IF EXISTS " + qt;
+        try {
+          adapter.executeRaw(dropTbl);
+        } catch (Exception ignored) {
+        }
+      }
+      adapter.close();
+      Metadata.setAdapterMetadata(metadata());
+    }
   }
 
   // ─── Aggregation ────────────────────────────────────────────────────────────────

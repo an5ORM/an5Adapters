@@ -92,6 +92,7 @@
     "test:go": "cd golang && go test ./...",
     "test:rust": "node scripts/rust-compile-check.js",
     "test:java": "node scripts/java-compile-check.js && node scripts/java-sqlite-smoke.js",
+    "test:integration:live:java": "node scripts/java-sqlite-smoke.js --live-only",
     "test:kotlin": "node scripts/kotlin-compile-check.js",
     "test:gradle": "node scripts/kotlin-gradle-build.js",
     "test:swift": "node scripts/swift-test.js",

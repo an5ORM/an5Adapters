@@ -1,5 +1,8 @@
 package an5.adapters.base;
 
+import java.io.UnsupportedEncodingException;
+import java.net.URI;
+import java.net.URLDecoder;
 import java.util.Locale;
 import java.util.Properties;
 
@@ -68,19 +71,95 @@ public final class JdbcUrls {
 
   private static String postgresUrl(String value) {
     String lower = value.toLowerCase(Locale.ROOT);
-    if (lower.startsWith("postgres://")) {
-      return "jdbc:postgresql://" + value.substring("postgres://".length());
+    if (lower.startsWith("jdbc:postgresql:") || lower.startsWith("jdbc:")) {
+      return value;
     }
-    if (lower.startsWith("postgresql://")) {
-      return "jdbc:postgresql://" + value.substring("postgresql://".length());
+    if (!lower.startsWith("postgres://") && !lower.startsWith("postgresql://")) {
+      return null;
     }
-    return null;
+    String remainder =
+        lower.startsWith("postgres://")
+            ? value.substring("postgres://".length())
+            : value.substring("postgresql://".length());
+    try {
+      URI uri = URI.create("postgres://" + remainder);
+      if (uri.getHost() != null && !uri.getHost().isEmpty()) {
+        StringBuilder url = new StringBuilder("jdbc:postgresql://").append(uri.getHost());
+        if (uri.getPort() > 0) {
+          url.append(':').append(uri.getPort());
+        }
+        String rawPath = uri.getRawPath();
+        if (rawPath != null && !rawPath.isEmpty()) {
+          url.append(rawPath);
+        }
+        String query = rewritePostgresQuery(uri.getRawQuery());
+        if (query != null && !query.isEmpty()) {
+          url.append('?').append(query);
+        }
+        return url.toString();
+      }
+    } catch (IllegalArgumentException ignored) {
+      // Fall back to direct prefix rewrite when host formatting is non-standard.
+    }
+    return "jdbc:postgresql://" + remainder;
   }
 
   /**
-   * SQL Server is reached either through a {@code jdbc:sqlserver:} URL, which is passed
-   * through untouched, or through the ADO-style {@code Server=...;Database=...} string the
-   * other adapters take.
+   * Maps {@code options=-c search_path=<schema>} into pgjdbc's {@code currentSchema=<schema>}
+   * parameter when present while preserving standard query options verbatim.
+   */
+  private static String rewritePostgresQuery(String rawQuery) {
+    if (rawQuery == null || rawQuery.isEmpty()) {
+      return null;
+    }
+    StringBuilder out = new StringBuilder();
+    String[] pairs = rawQuery.split("&");
+    for (int i = 0; i < pairs.length; i++) {
+      String pair = pairs[i];
+      if (pair.isEmpty()) continue;
+      int eq = pair.indexOf('=');
+      String rawKey = eq >= 0 ? pair.substring(0, eq) : pair;
+      String rawVal = eq >= 0 ? pair.substring(eq + 1) : "";
+      String key = decodeUrl(rawKey.replace('+', ' '));
+      String val = decodeUrl(rawVal.replace('+', ' '));
+      if ("user".equalsIgnoreCase(key) || "password".equalsIgnoreCase(key)) {
+        // Credentials are passed via Properties so special characters never need URL re-encoding.
+        continue;
+      }
+      if ("options".equalsIgnoreCase(key)) {
+        String schema = extractSearchPath(val);
+        if (schema != null && !schema.isEmpty()) {
+          appendQueryParam(out, "currentSchema=" + schema);
+          continue;
+        }
+      }
+      appendQueryParam(out, pair);
+    }
+    return out.length() == 0 ? null : out.toString();
+  }
+
+  private static String extractSearchPath(String optionsValue) {
+    if (optionsValue == null) return null;
+    String lower = optionsValue.toLowerCase(Locale.ROOT);
+    String marker = "-c search_path=";
+    int idx = lower.indexOf(marker);
+    if (idx < 0) return null;
+    String rest = optionsValue.substring(idx + marker.length()).trim();
+    int space = rest.indexOf(' ');
+    return space >= 0 ? rest.substring(0, space) : rest;
+  }
+
+  private static void appendQueryParam(StringBuilder out, String param) {
+    if (out.length() > 0) {
+      out.append('&');
+    }
+    out.append(param);
+  }
+
+  /**
+   * SQL Server is reached through a {@code jdbc:sqlserver:} URL, an ADO-style
+   * {@code Server=...;Database=...} string, a semicolon {@code sqlserver://host:port;database=...}
+   * string, or an RFC {@code sqlserver://user:pass@host:port/db?...} URI.
    */
   private static String mssqlUrl(String value) {
     String lower = value.toLowerCase(Locale.ROOT);
@@ -89,14 +168,71 @@ public final class JdbcUrls {
     }
     if (lower.startsWith("sqlserver://")) {
       value = value.substring("sqlserver://".length());
-      lower = value.toLowerCase(Locale.ROOT);
+    } else if (lower.startsWith("mssql://")) {
+      value = value.substring("mssql://".length());
     }
 
-    String[] parts = value.split(";");
     String host = "";
     String port = "1433";
     String database = "";
-    for (int i = 0; i < parts.length; i++) {
+    String encrypt = "true";
+    String trustServerCertificate = "true";
+
+    String[] parts = value.split(";");
+    int kvStart = 0;
+    if (parts.length > 0 && isLeadingAuthority(parts[0])) {
+      String leading = parts[0].trim();
+      kvStart = 1;
+      if (!leading.isEmpty()) {
+        try {
+          URI uri = URI.create("http://" + leading);
+          if (uri.getHost() != null && !uri.getHost().isEmpty()) {
+            host = uri.getHost();
+            if (uri.getPort() > 0) {
+              port = String.valueOf(uri.getPort());
+            }
+            String path = uri.getRawPath();
+            if (path != null) {
+              String trimmedPath = path.replaceAll("^/+", "");
+              if (!trimmedPath.isEmpty()) {
+                database = decodeUrl(trimmedPath);
+              }
+            }
+            String q = uri.getRawQuery();
+            if (q != null && !q.isEmpty()) {
+              for (String pair : q.split("&")) {
+                int eq = pair.indexOf('=');
+                if (eq <= 0) continue;
+                String qk = decodeUrl(pair.substring(0, eq)).trim().toLowerCase(Locale.ROOT);
+                String qv = decodeUrl(pair.substring(eq + 1)).trim();
+                if ("database".equals(qk) || "databasename".equals(qk)) {
+                  database = qv;
+                } else if ("encrypt".equals(qk)) {
+                  encrypt = qv;
+                } else if ("trustservercertificate".equals(qk)) {
+                  trustServerCertificate = qv;
+                }
+              }
+            }
+          }
+        } catch (IllegalArgumentException ignored) {
+          // Handled by host/port splitting below.
+        }
+        if (host.isEmpty()) {
+          int atIdx = leading.indexOf('@');
+          String hostPort = atIdx >= 0 ? leading.substring(atIdx + 1) : leading;
+          int colon = hostPort.lastIndexOf(':');
+          if (colon > 0 && isNumeric(hostPort.substring(colon + 1))) {
+            host = hostPort.substring(0, colon);
+            port = hostPort.substring(colon + 1);
+          } else {
+            host = hostPort;
+          }
+        }
+      }
+    }
+
+    for (int i = kvStart; i < parts.length; i++) {
       String part = parts[i].trim();
       int at = part.indexOf('=');
       if (at < 0) {
@@ -118,8 +254,12 @@ public final class JdbcUrls {
         }
       } else if (key.equals("port")) {
         port = entry;
-      } else if (key.equals("database") || key.equals("initial catalog")) {
+      } else if (key.equals("database") || key.equals("databasename") || key.equals("initial catalog")) {
         database = entry;
+      } else if (key.equals("encrypt")) {
+        encrypt = entry;
+      } else if (key.equals("trustservercertificate")) {
+        trustServerCertificate = entry;
       }
     }
     if (host.isEmpty()) {
@@ -129,7 +269,7 @@ public final class JdbcUrls {
     if (!database.isEmpty()) {
       url += ";databaseName=" + database;
     }
-    return url + ";encrypt=true;trustServerCertificate=true";
+    return url + ";encrypt=" + encrypt + ";trustServerCertificate=" + trustServerCertificate;
   }
 
   /**
@@ -142,20 +282,68 @@ public final class JdbcUrls {
     }
     String user = null;
     String password = null;
-    for (String part : connectionString.split(";")) {
+
+    String trimmed = connectionString.trim();
+    String lower = trimmed.toLowerCase(Locale.ROOT);
+    if (lower.startsWith("postgres://")
+        || lower.startsWith("postgresql://")
+        || lower.startsWith("sqlserver://")
+        || lower.startsWith("mssql://")) {
+      int schemeEnd = trimmed.indexOf("://") + 3;
+      String authorityPlus = trimmed.substring(schemeEnd);
+      int semi = authorityPlus.indexOf(';');
+      String leading = semi >= 0 ? authorityPlus.substring(0, semi) : authorityPlus;
+      try {
+        URI uri = URI.create("http://" + leading);
+        String userInfo = uri.getRawUserInfo();
+        if (userInfo != null && !userInfo.isEmpty()) {
+          int colon = userInfo.indexOf(':');
+          if (colon >= 0) {
+            user = decodeUrl(userInfo.substring(0, colon));
+            password = decodeUrl(userInfo.substring(colon + 1));
+          } else {
+            user = decodeUrl(userInfo);
+          }
+        }
+        String rawQuery = uri.getRawQuery();
+        if (rawQuery != null && !rawQuery.isEmpty()) {
+          for (String pair : rawQuery.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String qk = decodeUrl(pair.substring(0, eq)).trim().toLowerCase(Locale.ROOT);
+            String qv = decodeUrl(pair.substring(eq + 1));
+            if ("user".equals(qk) || "username".equals(qk)) user = qv;
+            else if ("password".equals(qk)) password = qv;
+          }
+        }
+      } catch (IllegalArgumentException ignored) {
+        // Fall through to semicolon key/value parsing below.
+      }
+    }
+
+    for (String part : trimmed.split(";")) {
       int separator = part.indexOf('=');
       if (separator < 0) {
         continue;
       }
       String key = part.substring(0, separator).trim().toLowerCase(Locale.ROOT);
       String value = part.substring(separator + 1).trim();
-      if (key.equals("user") || key.equals("uid") || key.equals("user id")) {
+      if (key.equals("user") || key.equals("username") || key.equals("uid") || key.equals("user id")) {
         user = value;
       } else if (key.equals("password") || key.equals("pwd")) {
         password = value;
       }
     }
     return new String[] {user, password};
+  }
+
+  private static String decodeUrl(String raw) {
+    if (raw == null) return "";
+    try {
+      return URLDecoder.decode(raw, "UTF-8");
+    } catch (UnsupportedEncodingException error) {
+      throw new IllegalStateException(error);
+    }
   }
 
   /**
@@ -185,6 +373,17 @@ public final class JdbcUrls {
       properties.setProperty("password", password);
     }
     return properties;
+  }
+
+  private static boolean isLeadingAuthority(String part) {
+    int eq = part.indexOf('=');
+    if (eq < 0) {
+      return true;
+    }
+    int q = part.indexOf('?');
+    int slash = part.indexOf('/');
+    int at = part.indexOf('@');
+    return (q >= 0 && q < eq) || (slash >= 0 && slash < eq) || (at >= 0 && at < eq);
   }
 
   private static boolean isNumeric(String value) {

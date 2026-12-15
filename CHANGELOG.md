@@ -3,7 +3,11 @@
 ## [Unreleased]
 
 ### Added
+- **Java live PostgreSQL & SQL Server integration (`test:integration:live:java`)** — extended `java/src/test/java/An5AdaptersSmoke.java` and `scripts/java-sqlite-smoke.js` (`--live-only` + `POSTGRES_DATABASE_URL` / `MSSQL_DATABASE_URL` with Maven Central JDBC drivers) to verify `An5Adapter` and `An5TableClient` URI normalization, correlated `EXISTS` relation filters (`some`/`none`/`every`, `is`, nested multi-hop), eager `include` (`skip`/`take`/`select`/filtered `_count`), `mode: "insensitive"`, `groupBy` `having`, read-only views, and `transaction()` commit/rollback against live PostgreSQL and SQL Server databases in CI.
 - **.NET URI connection string normalization (`DialectDetector.NormalizePostgres` / `DialectDetector.NormalizeMssql`) and live PostgreSQL/SQL Server integration (`test:integration:live:dotnet`)** — normalized `postgres://`/`postgresql://` and `sqlserver://`/`mssql://` URIs in `dotnet/Base/Core.cs` (`PostgresEngine` and `MssqlEngine`) so `.NET` consumers can reuse a single `DATABASE_URL` across SQL Server, PostgreSQL, and SQLite; expanded `test/dotnet/Program.cs` with offline URI normalization checks plus a live PostgreSQL and SQL Server integration suite covering correlated `EXISTS` relation filters (`some`/`none`/`every`, `is`), eager `Include` (`Skip`/`Take`/filtered `_count`), `GroupBy` `Having`, `Mode = "insensitive"`, and transaction rollback.
+
+### Fixed
+- **Java/Kotlin JDBC URI authority & credential parsing (`JdbcUrls`)** — stripped URL userinfo from `postgres://`/`postgresql://` URLs (converting `-c search_path=` to `currentSchema`), added full support for both semicolon `sqlserver://host:port;database=...` strings and RFC `sqlserver://user:pass@host:port/db?...` URIs while respecting explicit `encrypt`/`trustServerCertificate` flags, and decoded `user:password@` / query credentials into `JdbcUrls.credentials()` so PostgreSQL and SQL Server URIs work directly with `pgjdbc` and `mssql-jdbc`.
 
 ## [0.3.2] - 2026-12-08
 

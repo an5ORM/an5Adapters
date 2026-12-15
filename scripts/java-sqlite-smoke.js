@@ -18,8 +18,15 @@ const path = require('path');
 const root = path.join(__dirname, '..');
 const javaDir = path.join(root, 'java');
 const libDir = process.env.AN5_JAVA_LIB_DIR || path.join(os.tmpdir(), 'an5-java-libs');
-const driverUrl =
+const liveOnly = process.argv.includes('--live-only');
+const requireLive = process.env.REQUIRE_LIVE_DB === '1';
+const hasLiveUrls = Boolean(process.env.POSTGRES_DATABASE_URL || process.env.MSSQL_DATABASE_URL);
+const sqliteDriverUrl =
   'https://repo1.maven.org/maven2/org/xerial/sqlite-jdbc/3.46.1.3/sqlite-jdbc-3.46.1.3.jar';
+const postgresDriverUrl =
+  'https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar';
+const mssqlDriverUrl =
+  'https://repo1.maven.org/maven2/com/microsoft/sqlserver/mssql-jdbc/12.8.1.jre11/mssql-jdbc-12.8.1.jre11.jar';
 
 function sources(dir) {
   return fs
@@ -49,6 +56,30 @@ function structuralCheck() {
   console.log('java-sqlite-smoke: structural check passed');
 }
 
+function ensureJar(url, required) {
+  const jarPath = path.join(libDir, path.basename(url));
+  if (fs.existsSync(jarPath)) {
+    return jarPath;
+  }
+  const tmpJar = `${jarPath}.tmp-${process.pid}`;
+  try {
+    console.log(`java-sqlite-smoke: fetching ${path.basename(jarPath)}`);
+    execFileSync('curl', ['-fsSL', '--retry', '3', '--retry-all-errors', '-o', tmpJar, url], {
+      stdio: 'inherit',
+    });
+    fs.renameSync(tmpJar, jarPath);
+    return jarPath;
+  } catch (err) {
+    try {
+      fs.rmSync(tmpJar, { force: true });
+    } catch {}
+    if (required) {
+      throw err;
+    }
+    return null;
+  }
+}
+
 let javac;
 try {
   execFileSync('javac', ['-version'], { stdio: 'ignore' });
@@ -60,6 +91,10 @@ try {
     javac = path.join(home, 'bin', 'javac');
     execFileSync(javac, ['-version'], { stdio: 'ignore' });
   } catch {
+    if (requireLive) {
+      console.error('java-sqlite-smoke: JDK is required when REQUIRE_LIVE_DB=1');
+      process.exit(1);
+    }
     console.log('java-sqlite-smoke: no JDK installed, skipping');
     process.exit(0);
   }
@@ -67,18 +102,24 @@ try {
 
 const javaBin = javac.replace(/javac$/, 'java');
 fs.mkdirSync(libDir, { recursive: true });
-const driverJar = path.join(libDir, path.basename(driverUrl));
+const classpathJars = [];
 
-if (!fs.existsSync(driverJar)) {
-  try {
-    console.log(`java-sqlite-smoke: fetching ${path.basename(driverJar)}`);
-    execFileSync('curl', ['-fsSL', '--retry', '3', '--retry-all-errors', '-o', driverJar, driverUrl], {
-      stdio: 'inherit',
-    });
-  } catch {
+if (!liveOnly) {
+  const sqliteJar = ensureJar(sqliteDriverUrl, false);
+  if (!sqliteJar) {
     console.log('java-sqlite-smoke: sqlite-jdbc unavailable, structural check only');
     structuralCheck();
     process.exit(0);
+  }
+  classpathJars.push(sqliteJar);
+}
+
+if (liveOnly || hasLiveUrls || requireLive) {
+  if (process.env.POSTGRES_DATABASE_URL || requireLive) {
+    classpathJars.push(ensureJar(postgresDriverUrl, true));
+  }
+  if (process.env.MSSQL_DATABASE_URL || requireLive) {
+    classpathJars.push(ensureJar(mssqlDriverUrl, true));
   }
 }
 
@@ -88,14 +129,17 @@ try {
   const files = [...sources(path.join(javaDir, 'src', 'main', 'java')), ...sources(path.join(javaDir, 'src', 'test', 'java'))];
   fs.writeFileSync(listFile, files.join('\n'), 'utf8');
   execFileSync(javac, ['-d', outDir, `@${listFile}`], { stdio: 'inherit' });
-  execFileSync(javaBin, ['-cp', `${outDir}${path.delimiter}${driverJar}`, 'An5AdaptersSmoke'], {
+  const cp = [outDir, ...classpathJars].join(path.delimiter);
+  execFileSync(javaBin, ['-cp', cp, 'An5AdaptersSmoke', ...(liveOnly ? ['--live-only'] : [])], {
     stdio: 'inherit',
   });
-  execFileSync(
-    javaBin,
-    ['-cp', `${outDir}${path.delimiter}${driverJar}`, 'QuerySemantics', path.join(root, 'test', 'fixtures', 'query-semantics.json')],
-    { stdio: 'inherit' }
-  );
+  if (!liveOnly) {
+    execFileSync(
+      javaBin,
+      ['-cp', cp, 'QuerySemantics', path.join(root, 'test', 'fixtures', 'query-semantics.json')],
+      { stdio: 'inherit' }
+    );
+  }
   console.log('an5Adapters Java runtime smoke passed');
 } finally {
   fs.rmSync(outDir, { recursive: true, force: true });
