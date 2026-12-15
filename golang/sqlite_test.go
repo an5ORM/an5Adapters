@@ -40,3 +40,39 @@ func TestSqliteQuoting(t *testing.T) {
 		t.Errorf("QuoteTable() = %v, want %v", tbl, `"users"`)
 	}
 }
+
+func TestNormalizeDsn(t *testing.T) {
+	if got := an5adapters.NormalizeSqliteDsn("sqlite:///:memory:"); got != ":memory:" {
+		t.Errorf("NormalizeSqliteDsn(sqlite:///:memory:) = %q, want :memory:", got)
+	}
+	if got := an5adapters.NormalizeSqliteDsn("sqlite::memory:"); got != ":memory:" {
+		t.Errorf("NormalizeSqliteDsn(sqlite::memory:) = %q, want :memory:", got)
+	}
+	if got := an5adapters.NormalizePostgresDsn("postgresql://alice:s%40cret@db.internal:5433/app?sslmode=require"); got != "postgres://alice:s%40cret@db.internal:5433/app?sslmode=require" {
+		t.Errorf("NormalizePostgresDsn(postgresql URI) = %q", got)
+	}
+	if got := an5adapters.NormalizePostgresDsn("Host=db.internal,5432;Database=app;Username=alice;Password=s@cret;SSL Mode=Require"); got != "postgres://alice:s%40cret@db.internal:5432/app?sslmode=require" {
+		t.Errorf("NormalizePostgresDsn(ADO) = %q", got)
+	}
+
+	mssqlSemicolon, dialect := an5adapters.NormalizeDsn("sqlserver://localhost:1433;database=tempdb;user=sa;password=An5_ci_Passw0rd!;encrypt=false;trustServerCertificate=true")
+	if dialect != base.DialectMssql {
+		t.Errorf("dialect = %v, want mssql", dialect)
+	}
+	wantSemicolon := "sqlserver://sa:An5_ci_Passw0rd%21@localhost:1433?TrustServerCertificate=true&database=tempdb&encrypt=disable"
+	if mssqlSemicolon != wantSemicolon {
+		t.Errorf("NormalizeDsn(mssql semicolon) = %q, want %q", mssqlSemicolon, wantSemicolon)
+	}
+
+	mssqlRfc := an5adapters.NormalizeMssqlDsn("mssql://sa:p%40ss@sql.internal:1435/app?encrypt=false")
+	wantRfc := "sqlserver://sa:p%40ss@sql.internal:1435?TrustServerCertificate=true&database=app&encrypt=disable"
+	if mssqlRfc != wantRfc {
+		t.Errorf("NormalizeMssqlDsn(RFC URI) = %q, want %q", mssqlRfc, wantRfc)
+	}
+
+	mssqlAdo := an5adapters.NormalizeMssqlDsn("Server=db.internal,1434;Database=app;User Id=sa;Password=pw")
+	wantAdo := "sqlserver://sa:pw@db.internal:1434?TrustServerCertificate=true&database=app&encrypt=true"
+	if mssqlAdo != wantAdo {
+		t.Errorf("NormalizeMssqlDsn(ADO) = %q, want %q", mssqlAdo, wantAdo)
+	}
+}

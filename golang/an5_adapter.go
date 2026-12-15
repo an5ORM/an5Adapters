@@ -30,6 +30,22 @@ func DetectDialect(connStr string) Dialect {
 	return base.DetectDialect(connStr)
 }
 
+func NormalizeDsn(connStr string) (string, Dialect) {
+	return base.NormalizeDsn(connStr)
+}
+
+func NormalizePostgresDsn(connStr string) string {
+	return base.NormalizePostgresDsn(connStr)
+}
+
+func NormalizeMssqlDsn(connStr string) string {
+	return base.NormalizeMssqlDsn(connStr)
+}
+
+func NormalizeSqliteDsn(connStr string) string {
+	return base.NormalizeSqliteDsn(connStr)
+}
+
 func QuoteIdentifier(name string, dialect Dialect) string {
 	return base.QuoteIdentifier(name, dialect)
 }

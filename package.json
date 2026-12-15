@@ -90,6 +90,7 @@
     "test:python": "node scripts/python-tests.js",
     "test:dotnet": "node scripts/dotnet-compile-check.js && node scripts/dotnet-sqlite-smoke.js",
     "test:go": "cd golang && go test ./...",
+    "test:integration:live:go": "cd test/golang-live && go test -mod=mod ./...",
     "test:rust": "node scripts/rust-compile-check.js",
     "test:java": "node scripts/java-compile-check.js && node scripts/java-sqlite-smoke.js",
     "test:integration:live:java": "node scripts/java-sqlite-smoke.js --live-only",
