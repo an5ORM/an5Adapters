@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- **.NET URI connection string normalization (`DialectDetector.NormalizePostgres` / `DialectDetector.NormalizeMssql`) and live PostgreSQL/SQL Server integration (`test:integration:live:dotnet`)** — normalized `postgres://`/`postgresql://` and `sqlserver://`/`mssql://` URIs in `dotnet/Base/Core.cs` (`PostgresEngine` and `MssqlEngine`) so `.NET` consumers can reuse a single `DATABASE_URL` across SQL Server, PostgreSQL, and SQLite; expanded `test/dotnet/Program.cs` with offline URI normalization checks plus a live PostgreSQL and SQL Server integration suite covering correlated `EXISTS` relation filters (`some`/`none`/`every`, `is`), eager `Include` (`Skip`/`Take`/filtered `_count`), `GroupBy` `Having`, `Mode = "insensitive"`, and transaction rollback.
+
 ## [0.3.2] - 2026-12-08
 
 ### Added

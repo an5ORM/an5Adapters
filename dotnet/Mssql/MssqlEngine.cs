@@ -22,7 +22,7 @@ namespace An5Orm
 
         public MssqlEngine(string connectionString, int commandTimeout)
         {
-            _connectionString = connectionString;
+            _connectionString = DialectDetector.NormalizeMssql(connectionString);
             _commandTimeout = commandTimeout;
         }
 

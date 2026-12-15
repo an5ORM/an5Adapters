@@ -104,6 +104,197 @@ public enum Dialect
                 return Dialect.Postgres;
             return Dialect.Mssql;
         }
+
+        private static string QuoteConnValue(string value)
+        {
+            if (value == null) return "";
+            if (value.Contains(";") || value.Contains("'") || value.Contains("\"") || value.StartsWith(" ") || value.EndsWith(" "))
+                return "\"" + value.Replace("\"", "\"\"") + "\"";
+            return value;
+        }
+
+        /// <summary>
+        /// Converts a <c>postgres://</c> or <c>postgresql://</c> URI into an Npgsql
+        /// keyword/value connection string while passing ADO.NET strings through.
+        /// </summary>
+        public static string NormalizePostgres(string connectionString)
+        {
+            var cs = (connectionString ?? "").Trim();
+            if (!(cs.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase)
+                || cs.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase)))
+                return cs;
+
+            var uri = new Uri(cs);
+            var parts = new List<string>();
+            if (!string.IsNullOrEmpty(uri.Host))
+                parts.Add($"Host={QuoteConnValue(uri.Host)}");
+            if (!uri.IsDefaultPort && uri.Port > 0)
+                parts.Add($"Port={uri.Port}");
+
+            var db = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/'));
+            if (!string.IsNullOrEmpty(db))
+                parts.Add($"Database={QuoteConnValue(db)}");
+
+            if (!string.IsNullOrEmpty(uri.UserInfo))
+            {
+                var colon = uri.UserInfo.IndexOf(':');
+                if (colon >= 0)
+                {
+                    var user = Uri.UnescapeDataString(uri.UserInfo.Substring(0, colon));
+                    var pass = Uri.UnescapeDataString(uri.UserInfo.Substring(colon + 1));
+                    if (!string.IsNullOrEmpty(user)) parts.Add($"Username={QuoteConnValue(user)}");
+                    parts.Add($"Password={QuoteConnValue(pass)}");
+                }
+                else
+                {
+                    var user = Uri.UnescapeDataString(uri.UserInfo);
+                    if (!string.IsNullOrEmpty(user)) parts.Add($"Username={QuoteConnValue(user)}");
+                }
+            }
+
+            if (!string.IsNullOrEmpty(uri.Query))
+            {
+                foreach (var pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var eq = pair.IndexOf('=');
+                    var rawKey = eq >= 0 ? pair.Substring(0, eq) : pair;
+                    var rawVal = eq >= 0 ? pair.Substring(eq + 1) : "";
+                    var key = Uri.UnescapeDataString(rawKey.Replace('+', ' ')).Trim().ToLowerInvariant();
+                    var val = Uri.UnescapeDataString(rawVal.Replace('+', ' ')).Trim();
+                    if (key == "sslmode" && val.Length > 0)
+                        parts.Add($"SSL Mode={QuoteConnValue(val)}");
+                    else if ((key == "schema" || key == "search_path") && val.Length > 0)
+                        parts.Add($"Search Path={QuoteConnValue(val)}");
+                    else if (key == "options")
+                    {
+                        var marker = "-c search_path=";
+                        var idx = val.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+                        if (idx >= 0)
+                        {
+                            var rest = val.Substring(idx + marker.Length).Trim();
+                            var end = rest.IndexOf(' ');
+                            var schema = end >= 0 ? rest.Substring(0, end) : rest;
+                            if (schema.Length > 0) parts.Add($"Search Path={QuoteConnValue(schema)}");
+                        }
+                    }
+                    else if ((key == "connect_timeout" || key == "timeout") && val.Length > 0)
+                        parts.Add($"Timeout={QuoteConnValue(val)}");
+                    else if (key == "application_name" && val.Length > 0)
+                        parts.Add($"Application Name={QuoteConnValue(val)}");
+                }
+            }
+
+            return string.Join(";", parts);
+        }
+
+        private static string MapMssqlKey(string rawKey)
+        {
+            switch ((rawKey ?? "").Trim().ToLowerInvariant())
+            {
+                case "database":
+                case "dbname":
+                    return "Database";
+                case "user":
+                case "username":
+                case "uid":
+                    return "User Id";
+                case "password":
+                case "pwd":
+                    return "Password";
+                case "encrypt":
+                    return "Encrypt";
+                case "trustservercertificate":
+                    return "TrustServerCertificate";
+                case "connecttimeout":
+                case "connectiontimeout":
+                case "connect_timeout":
+                    return "Connect Timeout";
+                default:
+                    return (rawKey ?? "").Trim();
+            }
+        }
+
+        private static string FormatMssqlServer(string host, int? port)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return "";
+            if (port.HasValue && port.Value > 0) return $"{host},{port.Value}";
+            var colon = host.LastIndexOf(':');
+            if (colon > 0 && !host.EndsWith("]") && int.TryParse(host.Substring(colon + 1), out var parsedPort))
+                return $"{host.Substring(0, colon)},{parsedPort}";
+            return host;
+        }
+
+        /// <summary>
+        /// Converts AN5 <c>sqlserver://</c> or <c>mssql://</c> connection URIs (both
+        /// semicolon-delimited <c>sqlserver://host:port;database=...</c> and RFC URI form)
+        /// into an ADO.NET SqlClient connection string.
+        /// </summary>
+        public static string NormalizeMssql(string connectionString)
+        {
+            var cs = (connectionString ?? "").Trim();
+            string rest;
+            if (cs.StartsWith("sqlserver://", StringComparison.OrdinalIgnoreCase))
+                rest = cs.Substring("sqlserver://".Length);
+            else if (cs.StartsWith("mssql://", StringComparison.OrdinalIgnoreCase))
+                rest = cs.Substring("mssql://".Length);
+            else
+                return cs;
+
+            var parts = new List<string>();
+            if (rest.Contains(";"))
+            {
+                var segments = rest.Split(';', StringSplitOptions.RemoveEmptyEntries);
+                if (segments.Length > 0 && !segments[0].Contains("="))
+                {
+                    var server = FormatMssqlServer(segments[0].Trim(), null);
+                    if (!string.IsNullOrEmpty(server)) parts.Add($"Server={QuoteConnValue(server)}");
+                    for (int i = 1; i < segments.Length; i++)
+                    {
+                        var seg = segments[i];
+                        var eq = seg.IndexOf('=');
+                        if (eq <= 0) continue;
+                        var key = MapMssqlKey(seg.Substring(0, eq));
+                        var val = seg.Substring(eq + 1).Trim();
+                        parts.Add($"{key}={QuoteConnValue(val)}");
+                    }
+                    return string.Join(";", parts);
+                }
+            }
+
+            var uri = new Uri("http://" + rest);
+            var uriServer = FormatMssqlServer(uri.Host, uri.Port > 0 && !uri.IsDefaultPort ? uri.Port : (int?)null);
+            if (!string.IsNullOrEmpty(uriServer)) parts.Add($"Server={QuoteConnValue(uriServer)}");
+            var uriDb = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/'));
+            if (!string.IsNullOrEmpty(uriDb)) parts.Add($"Database={QuoteConnValue(uriDb)}");
+            if (!string.IsNullOrEmpty(uri.UserInfo))
+            {
+                var colon = uri.UserInfo.IndexOf(':');
+                if (colon >= 0)
+                {
+                    var user = Uri.UnescapeDataString(uri.UserInfo.Substring(0, colon));
+                    var pass = Uri.UnescapeDataString(uri.UserInfo.Substring(colon + 1));
+                    if (!string.IsNullOrEmpty(user)) parts.Add($"User Id={QuoteConnValue(user)}");
+                    parts.Add($"Password={QuoteConnValue(pass)}");
+                }
+                else
+                {
+                    var user = Uri.UnescapeDataString(uri.UserInfo);
+                    if (!string.IsNullOrEmpty(user)) parts.Add($"User Id={QuoteConnValue(user)}");
+                }
+            }
+            if (!string.IsNullOrEmpty(uri.Query))
+            {
+                foreach (var pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var eq = pair.IndexOf('=');
+                    if (eq <= 0) continue;
+                    var rawKey = Uri.UnescapeDataString(pair.Substring(0, eq).Replace('+', ' '));
+                    var rawVal = Uri.UnescapeDataString(pair.Substring(eq + 1).Replace('+', ' '));
+                    parts.Add($"{MapMssqlKey(rawKey)}={QuoteConnValue(rawVal)}");
+                }
+            }
+            return string.Join(";", parts);
+        }
     }
 
 // ─── Quoting ───────────────────────────────────────────────────────────────

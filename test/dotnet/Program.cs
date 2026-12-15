@@ -106,6 +106,26 @@ internal static class Program
             SqliteConnectionString.Normalize("Data Source=x.db;Cache=Shared"),
             "Data Source=x.db;Cache=Shared"
         );
+        Check(
+            "postgres uri",
+            DialectDetector.NormalizePostgres("postgres://postgres:secret@db.local:5432/an5_ci?sslmode=require&options=-c%20search_path%3Dtenant_a"),
+            "Host=db.local;Port=5432;Database=an5_ci;Username=postgres;Password=secret;SSL Mode=require;Search Path=tenant_a"
+        );
+        Check(
+            "postgres ado passthrough",
+            DialectDetector.NormalizePostgres("Host=localhost;Database=an5_ci"),
+            "Host=localhost;Database=an5_ci"
+        );
+        Check(
+            "mssql semicolon uri",
+            DialectDetector.NormalizeMssql("sqlserver://localhost:1433;database=tempdb;user=sa;password=Pass123!;encrypt=false;trustServerCertificate=true"),
+            "Server=localhost,1433;Database=tempdb;User Id=sa;Password=Pass123!;Encrypt=false;TrustServerCertificate=true"
+        );
+        Check(
+            "mssql rfc uri",
+            DialectDetector.NormalizeMssql("sqlserver://sa:p%40ss@localhost:1433/app?encrypt=false"),
+            "Server=localhost,1433;Database=app;User Id=sa;Password=p@ss;Encrypt=false"
+        );
     }
 
     private static void Quoting()
@@ -796,24 +816,215 @@ INSERT INTO grp_orders VALUES
             grpTbl.FindMany(new FindManyArgs { Where = new Dictionary<string, object> { { "total", new Dictionary<string, object> { { "gt", new List<object> { 10 } } } } } }));
     }
 
-    private static int Main()
+    private static void RunLiveRelationAndTransactionSuite(string label, string connectionString, Dialect expectedDialect)
     {
+        Console.WriteLine($"\n[live {label} adapter + relation integration]");
+        var suffix = Guid.NewGuid().ToString("N").Substring(0, 8);
+        var usersTbl = $"an5_net_rel_u_{suffix}";
+        var profilesTbl = $"an5_net_rel_p_{suffix}";
+        var ordersTbl = $"an5_net_rel_o_{suffix}";
+        var itemsTbl = $"an5_net_rel_i_{suffix}";
+
+        string Q(string name) => SqlQuote.QuoteName(name, expectedDialect);
+        string DropSql(string tbl) => expectedDialect == Dialect.Mssql
+            ? $"IF OBJECT_ID('{tbl}', 'U') IS NOT NULL DROP TABLE {Q(tbl)}"
+            : $"DROP TABLE IF EXISTS {Q(tbl)}";
+
+        var adapter = new An5Adapter(connectionString);
+        Check($"live {label} dialect", adapter.Dialect, expectedDialect);
+
+        An5AdapterMetadata.Set(new AdapterMetadata
+        {
+            ModelToTable = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "User", usersTbl },
+                { "Profile", profilesTbl },
+                { "Order", ordersTbl },
+                { "OrderItem", itemsTbl },
+            },
+            ModelFields = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "User", new Dictionary<string, bool> { { "id", true }, { "email", true }, { "created_at", true } } },
+                { "Profile", new Dictionary<string, bool> { { "id", true }, { "user_id", true }, { "bio", true } } },
+                { "Order", new Dictionary<string, bool> { { "id", true }, { "user_id", true }, { "total", true }, { "status", true } } },
+                { "OrderItem", new Dictionary<string, bool> { { "id", true }, { "order_id", true }, { "sku", true } } },
+            },
+            RelationMap = new Dictionary<string, Dictionary<string, RelationDef>>(StringComparer.OrdinalIgnoreCase)
+            {
+                {
+                    "User", new Dictionary<string, RelationDef>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        { "orders", new RelationDef { ModelName = "Order", RelationType = "many", ForeignKey = "user_id", LocalKey = "id" } },
+                        { "profile", new RelationDef { ModelName = "Profile", RelationType = "one", ForeignKey = "user_id", LocalKey = "id" } },
+                    }
+                },
+                {
+                    "Order", new Dictionary<string, RelationDef>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        { "user", new RelationDef { ModelName = "User", RelationType = "one", ForeignKey = "user_id", LocalKey = "id" } },
+                        { "order_items", new RelationDef { ModelName = "OrderItem", RelationType = "many", ForeignKey = "order_id", LocalKey = "id" } },
+                    }
+                },
+            },
+        });
+
+        try
+        {
+            var strType = expectedDialect == Dialect.Mssql ? "NVARCHAR(255)" : "TEXT";
+            adapter.ExecuteRaw($"CREATE TABLE {Q(usersTbl)} ({Q("id")} INT PRIMARY KEY, {Q("email")} {strType}, {Q("created_at")} {strType})");
+            adapter.ExecuteRaw($"CREATE TABLE {Q(profilesTbl)} ({Q("id")} INT PRIMARY KEY, {Q("user_id")} INT, {Q("bio")} {strType})");
+            adapter.ExecuteRaw($"CREATE TABLE {Q(ordersTbl)} ({Q("id")} INT PRIMARY KEY, {Q("user_id")} INT, {Q("total")} INT, {Q("status")} {strType})");
+            adapter.ExecuteRaw($"CREATE TABLE {Q(itemsTbl)} ({Q("id")} INT PRIMARY KEY, {Q("order_id")} INT, {Q("sku")} {strType})");
+
+            adapter.ExecuteRaw($"INSERT INTO {Q(usersTbl)} ({Q("id")}, {Q("email")}, {Q("created_at")}) VALUES (1,'alice@example.com','2026-01-01'),(2,'bob@example.com','2026-01-02'),(3,'carol@example.com','2026-01-03')");
+            adapter.ExecuteRaw($"INSERT INTO {Q(profilesTbl)} ({Q("id")}, {Q("user_id")}, {Q("bio")}) VALUES (10,1,'VIP buyer'),(11,3,'New buyer')");
+            adapter.ExecuteRaw($"INSERT INTO {Q(ordersTbl)} ({Q("id")}, {Q("user_id")}, {Q("total")}, {Q("status")}) VALUES (100,1,150,'paid'),(101,1,60,'open'),(102,2,40,'cancelled'),(103,99,200,'paid')");
+            adapter.ExecuteRaw($"INSERT INTO {Q(itemsTbl)} ({Q("id")}, {Q("order_id")}, {Q("sku")}) VALUES (1000,100,'AN5-PRO'),(1001,102,'BASIC')");
+
+            var usersTblClient = adapter.Table<RelUser>("User");
+            var ordersTblClient = adapter.Table<RelOrder>("Order");
+
+            var someUsers = usersTblClient.FindMany(new FindManyArgs
+            {
+                Where = new Dictionary<string, object> { { "orders", new Dictionary<string, object> { { "some", new Dictionary<string, object> { { "status", "paid" }, { "total", new Dictionary<string, object> { { "gte", 100 } } } } } } } },
+                OrderBy = new Dictionary<string, object> { { "id", "asc" } },
+            });
+            Check($"live {label} some paid >= 100", string.Join(",", someUsers.Select(u => u.Id)), "1");
+
+            var noneCancelled = usersTblClient.FindMany(new FindManyArgs
+            {
+                Where = new Dictionary<string, object> { { "orders", new Dictionary<string, object> { { "none", new Dictionary<string, object> { { "status", "cancelled" } } } } } },
+                OrderBy = new Dictionary<string, object> { { "id", "asc" } },
+            });
+            Check($"live {label} none cancelled", string.Join(",", noneCancelled.Select(u => u.Id)), "1,3");
+
+            var everyBig = usersTblClient.FindMany(new FindManyArgs
+            {
+                Where = new Dictionary<string, object> { { "orders", new Dictionary<string, object> { { "every", new Dictionary<string, object> { { "total", new Dictionary<string, object> { { "gte", 50 } } } } } } } },
+                OrderBy = new Dictionary<string, object> { { "id", "asc" } },
+            });
+            Check($"live {label} every total >= 50", string.Join(",", everyBig.Select(u => u.Id)), "1,3");
+
+            var inverseIs = usersTblClient.FindMany(new FindManyArgs
+            {
+                Where = new Dictionary<string, object> { { "profile", new Dictionary<string, object> { { "is", new Dictionary<string, object> { { "bio", new Dictionary<string, object> { { "contains", "vip" }, { "mode", "insensitive" } } } } } } } },
+                Include = new Dictionary<string, object> { { "profile", true }, { "_count", true } },
+            });
+            Check($"live {label} inverse profile.is insensitive", string.Join(",", inverseIs.Select(u => u.Id)), "1");
+            Check($"live {label} Include profile bio", inverseIs.Count == 1 && inverseIs[0].Profile != null ? inverseIs[0].Profile["bio"] : null, "VIP buyer");
+            Check($"live {label} Include _count orders", inverseIs.Count == 1 && inverseIs[0]._count != null ? inverseIs[0]._count["orders"] : null, 2);
+
+            var includedOrders = usersTblClient.FindMany(new FindManyArgs
+            {
+                Where = new Dictionary<string, object> { { "id", 1 } },
+                Include = new Dictionary<string, object>
+                {
+                    {
+                        "orders", new Dictionary<string, object>
+                        {
+                            { "where", new Dictionary<string, object> { { "total", new Dictionary<string, object> { { "gte", 50 } } } } },
+                            { "orderBy", new Dictionary<string, object> { { "id", "desc" } } },
+                            { "take", 1 },
+                            { "skip", 1 },
+                        }
+                    },
+                    { "_count", new Dictionary<string, object> { { "select", new Dictionary<string, object> { { "orders", new Dictionary<string, object> { { "where", new Dictionary<string, object> { { "status", "paid" } } } } } } } } },
+                },
+            });
+            Check($"live {label} Include orders skip/take", includedOrders.Count == 1 && includedOrders[0].Orders != null && includedOrders[0].Orders.Count == 1 ? includedOrders[0].Orders[0]["id"] : null, 100);
+            Check($"live {label} filtered _count paid", includedOrders.Count == 1 && includedOrders[0]._count != null ? includedOrders[0]._count["orders"] : null, 1);
+
+            var orphanOrders = ordersTblClient.FindMany(new FindManyArgs
+            {
+                Where = new Dictionary<string, object> { { "user", new Dictionary<string, object> { { "is", null } } } },
+                OrderBy = new Dictionary<string, object> { { "id", "asc" } },
+            });
+            Check($"live {label} to-one user.is null", string.Join(",", orphanOrders.Select(o => o.Id)), "103");
+
+            var grouped = ordersTblClient.GroupBy(new GroupByArgs
+            {
+                By = new List<string> { "status" },
+                Sum = new List<string> { "total" },
+                Having = new Dictionary<string, object>
+                {
+                    { "_sum", new Dictionary<string, object> { { "total", new Dictionary<string, object> { { "gte", 100 } } } } },
+                },
+                OrderBy = new Dictionary<string, object> { { "status", "asc" } },
+            });
+            Check($"live {label} GroupBy Having status", string.Join(",", grouped.Select(g => g["status"])), "paid");
+
+            try
+            {
+                adapter.Transaction<int>(tx =>
+                {
+                    adapter.ExecuteRaw($"INSERT INTO {Q(usersTbl)} ({Q("id")}, {Q("email")}, {Q("created_at")}) VALUES (999,'rb@example.com','2026-01-09')");
+                    throw new InvalidOperationException("live rollback probe");
+                });
+                Console.WriteLine($"  FAIL live {label} rollback did not throw");
+                _failed++;
+            }
+            catch (InvalidOperationException)
+            {
+                Console.WriteLine($"  ok   live {label} rollback threw");
+            }
+            Check($"live {label} rollback took effect", usersTblClient.Count(), 3);
+        }
+        finally
+        {
+            foreach (var tbl in new[] { itemsTbl, ordersTbl, profilesTbl, usersTbl })
+            {
+                try { adapter.ExecuteRaw(DropSql(tbl)); } catch { }
+            }
+        }
+    }
+
+    private static int Main(string[] args)
+    {
+        bool liveOnly = args != null && args.Any(a => a == "--live-only");
         _dbPath = Path.Combine(Path.GetTempPath(), $"an5-sqlite-smoke-{Guid.NewGuid():N}.db");
 
         try
         {
-            SharedQueryContract();
             DialectDetection();
             Normalisation();
             Quoting();
-            RelationFiltersAndValidation(_dbPath);
 
-            var adapter = new An5Adapter($"sqlite:{_dbPath}");
-            Crud(adapter);
-            Transactions(adapter);
-            StoredProcedures(adapter);
-            VectorSearch(adapter);
-            SqliteVectorSearch();
+            if (!liveOnly)
+            {
+                SharedQueryContract();
+                RelationFiltersAndValidation(_dbPath);
+
+                var adapter = new An5Adapter($"sqlite:{_dbPath}");
+                Crud(adapter);
+                Transactions(adapter);
+                StoredProcedures(adapter);
+                VectorSearch(adapter);
+                SqliteVectorSearch();
+            }
+
+            var requireLive = string.Equals(Environment.GetEnvironmentVariable("REQUIRE_LIVE_DB"), "1", StringComparison.Ordinal);
+            var pgUrl = Environment.GetEnvironmentVariable("POSTGRES_DATABASE_URL");
+            var mssqlUrl = Environment.GetEnvironmentVariable("MSSQL_DATABASE_URL");
+
+            if (!string.IsNullOrWhiteSpace(pgUrl))
+            {
+                RunLiveRelationAndTransactionSuite("PostgreSQL", pgUrl, Dialect.Postgres);
+            }
+            else if (requireLive)
+            {
+                Console.WriteLine("  FAIL POSTGRES_DATABASE_URL is required when REQUIRE_LIVE_DB=1");
+                _failed++;
+            }
+
+            if (!string.IsNullOrWhiteSpace(mssqlUrl))
+            {
+                RunLiveRelationAndTransactionSuite("SQL Server", mssqlUrl, Dialect.Mssql);
+            }
+            else if (requireLive)
+            {
+                Console.WriteLine("  FAIL MSSQL_DATABASE_URL is required when REQUIRE_LIVE_DB=1");
+                _failed++;
+            }
         }
         finally
         {
@@ -827,7 +1038,7 @@ INSERT INTO grp_orders VALUES
             return 1;
         }
 
-        Console.WriteLine("TAT CA CHECK PASS");
+        Console.WriteLine("ALL CHECKS PASSED");
         return 0;
     }
 }

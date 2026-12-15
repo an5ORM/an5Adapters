@@ -23,7 +23,7 @@ namespace An5Orm
 
         public PostgresEngine(string connectionString, int commandTimeout)
         {
-            _connectionString = connectionString;
+            _connectionString = DialectDetector.NormalizePostgres(connectionString);
             _commandTimeout = commandTimeout;
         }
 

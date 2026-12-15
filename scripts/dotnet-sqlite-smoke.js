@@ -62,7 +62,7 @@ try {
     'utf8'
   );
 
-  execFileSync('dotnet', ['run', '--project', tmp, '--nologo'], { stdio: 'inherit' });
+  execFileSync('dotnet', ['run', '--project', tmp, '--nologo', '--', ...process.argv.slice(2)], { stdio: 'inherit' });
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
