@@ -410,7 +410,7 @@ func (a *An5Adapter) QueryProc(ctx context.Context, procName string, args ...int
 	} else {
 		placeholders := make([]string, len(args))
 		for i := range args {
-			placeholders[i] = "?"
+			placeholders[i] = placeholder(a.Dialect, i+1)
 		}
 		if len(placeholders) > 0 {
 			sql = "EXEC " + procName + " " + strings.Join(placeholders, ", ")
@@ -433,7 +433,7 @@ func (a *An5Adapter) ExecuteProc(ctx context.Context, procName string, args ...i
 	} else {
 		placeholders := make([]string, len(args))
 		for i := range args {
-			placeholders[i] = "?"
+			placeholders[i] = placeholder(a.Dialect, i+1)
 		}
 		if len(placeholders) > 0 {
 			sql = "EXEC " + procName + " " + strings.Join(placeholders, ", ")

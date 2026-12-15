@@ -276,6 +276,22 @@ func TestTableClientInverseOneToOneIncludeAndPostgresUpdateOffsets(t *testing.T)
 		t.Fatalf("unexpected Postgres placeholder numbering: %s", pgSQL)
 	}
 
+	// 2b. MSSQL UpdateMany placeholder offsets (@p1 in SET, @p2 in WHERE).
+	mssqlAdapter, mssqlState := openMockAdapter(t, "mssql-update", "sqlserver://localhost:1433;database=tempdb;user=sa;password=pw", nil)
+	if _, err := mssqlAdapter.Table("User").UpdateMany(ctx, &an5adapters.UpdateManyArgs{
+		Data:  map[string]interface{}{"name": "Updated"},
+		Where: map[string]interface{}{"email": "a@example.com"},
+	}); err != nil {
+		t.Fatalf("MSSQL UpdateMany failed: %v", err)
+	}
+	if len(mssqlState.execs) != 1 {
+		t.Fatalf("expected 1 mssql exec, got %d", len(mssqlState.execs))
+	}
+	mssqlSQL := mssqlState.execs[0].sql
+	if !strings.Contains(mssqlSQL, `SET [name] = @p1`) || !strings.Contains(mssqlSQL, `WHERE [email] = @p2`) {
+		t.Fatalf("unexpected MSSQL placeholder numbering: %s", mssqlSQL)
+	}
+
 	// 3. Base dialect helper smoke check.
 	if base.ToSnakeCase("UserID") != "user_id" {
 		t.Fatalf("ToSnakeCase(UserID) = %q, want user_id", base.ToSnakeCase("UserID"))

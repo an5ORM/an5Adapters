@@ -385,6 +385,9 @@ func runLiveAdapterSuite(t *testing.T, label, connStr string, expectedDialect ba
 		if dialect == base.DialectPostgres {
 			return fmt.Sprintf("$%d", n)
 		}
+		if dialect == base.DialectMssql {
+			return fmt.Sprintf("@p%d", n)
+		}
 		return "?"
 	}
 	insertSql := fmt.Sprintf("INSERT INTO %s (%s, %s, %s) VALUES (%s, %s, %s)", qUsers, q("id"), q("name"), q("score"), ph(1), ph(2), ph(3))

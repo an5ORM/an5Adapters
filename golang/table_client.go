@@ -1774,5 +1774,8 @@ func placeholder(dialect base.Dialect, index int) string {
 	if dialect == base.DialectPostgres {
 		return fmt.Sprintf("$%d", index)
 	}
+	if dialect == base.DialectMssql {
+		return fmt.Sprintf("@p%d", index)
+	}
 	return "?"
 }

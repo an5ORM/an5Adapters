@@ -19,7 +19,7 @@ func BuildVectorSearchQuery(table, field, metric string, dim, take int, where st
 	fieldSql := base.QuoteIdentifier(field, base.DialectMssql)
 
 	query := fmt.Sprintf(
-		"SELECT TOP (%d) *, VECTOR_DISTANCE('%s', CAST(%s AS VECTOR(%d, float32)), CAST(? AS VECTOR(%d, float32))) AS distance FROM %s WITH (NOLOCK)",
+		"SELECT TOP (%d) *, VECTOR_DISTANCE('%s', CAST(%s AS VECTOR(%d, float32)), CAST(@p1 AS VECTOR(%d, float32))) AS distance FROM %s WITH (NOLOCK)",
 		take, metric, fieldSql, dim, dim, tableSql,
 	)
 	if strings.TrimSpace(where) != "" {
