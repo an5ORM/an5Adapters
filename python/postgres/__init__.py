@@ -1,1 +1,1 @@
-from .provider import PSYCOPG2_AVAILABLE, connect, placeholder
+from .provider import PSYCOPG2_AVAILABLE, connect, normalize_connection_string, placeholder

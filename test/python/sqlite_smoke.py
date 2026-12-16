@@ -33,6 +33,8 @@ from an5_adapter import create_an5_adapter  # noqa: E402
 from base import DIALECT_MSSQL, DIALECT_POSTGRES, DIALECT_SQLITE, set_adapter_metadata  # noqa: E402
 from base.sql import _quote_table  # noqa: E402
 from sqlite.provider import is_memory, parse_connection_string  # noqa: E402
+from mssql.provider import parse_connection_string as parse_mssql_connection_string  # noqa: E402
+from postgres.provider import normalize_connection_string as normalize_postgres_connection_string  # noqa: E402
 
 DDL = [
     'CREATE TABLE "CatalogType" ('
@@ -94,6 +96,32 @@ def test_parsing():
     check("is_memory(:memory:)", is_memory("sqlite:///:memory:"), True)
     check("is_memory(file mem)", is_memory("sqlite:file::memory:?cache=shared"), True)
     check("is_memory(file)", is_memory("sqlite:///C:/db/catalog.db"), False)
+    check(
+        "postgres ado uri",
+        normalize_postgres_connection_string("Host=db.internal,5432;Database=app;Username=alice;Password=s@cret;SSL Mode=Require"),
+        "postgres://alice:s%40cret@db.internal:5432/app?sslmode=require",
+    )
+    check(
+        "postgres scheme normalize",
+        normalize_postgres_connection_string("postgresql://postgres:pw@localhost:5432/an5_ci"),
+        "postgres://postgres:pw@localhost:5432/an5_ci",
+    )
+    check(
+        "mssql semicolon uri",
+        parse_mssql_connection_string(
+            "sqlserver://localhost:1433;database=tempdb;user=sa;password=Str0ng!Pass;encrypt=false;trustServerCertificate=true",
+            driver="ODBC Driver 17 for SQL Server",
+        ),
+        "DRIVER={ODBC Driver 17 for SQL Server};SERVER=localhost,1433;DATABASE=tempdb;UID=sa;PWD=Str0ng!Pass;Encrypt=no;TrustServerCertificate=yes;",
+    )
+    check(
+        "mssql rfc uri",
+        parse_mssql_connection_string(
+            "mssql://sa:p%40ss@sql.internal:1435/app?encrypt=false",
+            driver="ODBC Driver 18 for SQL Server",
+        ),
+        "DRIVER={ODBC Driver 18 for SQL Server};SERVER=sql.internal,1435;DATABASE=app;UID=sa;PWD=p@ss;Encrypt=no;TrustServerCertificate=yes;",
+    )
 
 
 def test_quoting():

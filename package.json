@@ -88,6 +88,7 @@
     "test:integration:live": "node test/live-db.integration.test.js && node test/query-relations.integration.test.js",
     "test:integration:live:dotnet": "node scripts/dotnet-sqlite-smoke.js --live-only",
     "test:python": "node scripts/python-tests.js",
+    "test:integration:live:python": "node scripts/python-tests.js --live-only",
     "test:dotnet": "node scripts/dotnet-compile-check.js && node scripts/dotnet-sqlite-smoke.js",
     "test:go": "cd golang && go test ./...",
     "test:integration:live:go": "cd test/golang-live && go test -mod=mod ./...",

@@ -1,0 +1,221 @@
+"""Live PostgreSQL (and optional ODBC SQL Server) integration suite for an5Adapters Python."""
+import os
+import sys
+import uuid
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "python"))
+
+from an5_adapter import create_an5_adapter  # noqa: E402
+from base import DIALECT_MSSQL, DIALECT_POSTGRES, set_adapter_metadata  # noqa: E402
+from base.sql import _quote  # noqa: E402
+
+
+def _relational_metadata(users_tbl: str, posts_tbl: str, profiles_tbl: str):
+    return {
+        "model_to_table": {
+            "User": users_tbl,
+            "Post": posts_tbl,
+            "Profile": profiles_tbl,
+        },
+        "model_fields": {
+            "User": [
+                {"name": "id", "isId": True},
+                {"name": "name"},
+                {"name": "score"},
+            ],
+            "Post": [
+                {"name": "id", "isId": True},
+                {"name": "title"},
+                {"name": "published"},
+                {"name": "authorId"},
+            ],
+            "Profile": [
+                {"name": "id", "isId": True},
+                {"name": "bio"},
+                {"name": "userId"},
+            ],
+        },
+        "relation_map": {
+            "User": {
+                "posts": {"modelName": "Post", "relationType": "many", "foreignKey": "authorId", "localKey": "id"},
+                "profile": {"modelName": "Profile", "relationType": "one", "foreignKey": "userId", "localKey": "id"},
+            },
+            "Post": {
+                "author": {"modelName": "User", "relationType": "one", "foreignKey": "authorId", "localKey": "id"},
+            },
+            "Profile": {
+                "user": {"modelName": "User", "relationType": "one", "foreignKey": "userId", "localKey": "id"},
+            },
+        },
+    }
+
+
+def _assert_names(label: str, rows, key: str, expected):
+    got = sorted(str(r[key]) for r in rows if r.get(key) is not None)
+    want = sorted(expected)
+    if got != want:
+        raise AssertionError(f"{label}: got {got!r}, want {want!r}")
+
+
+def run_live_suite(label: str, conn_str: str, expected_dialect: str):
+    print(f"\n[live Python adapter: {label}]")
+    suffix = uuid.uuid4().hex[:12]
+    users_tbl = f"an5_py_adap_users_{suffix}"
+    posts_tbl = f"an5_py_adap_posts_{suffix}"
+    profiles_tbl = f"an5_py_adap_profiles_{suffix}"
+    active_view = f"an5_py_adap_active_{suffix}"
+
+    set_adapter_metadata(_relational_metadata(users_tbl, posts_tbl, profiles_tbl))
+    adapter = create_an5_adapter(conn_str)
+    if adapter._dialect != expected_dialect:
+        raise AssertionError(f"{label}: expected dialect {expected_dialect}, got {adapter._dialect}")
+
+    q = lambda ident: _quote(ident, expected_dialect)
+    q_users, q_posts, q_profiles, q_view = q(users_tbl), q(posts_tbl), q(profiles_tbl), q(active_view)
+    str_col = "NVARCHAR(255)" if expected_dialect == DIALECT_MSSQL else "TEXT"
+
+    try:
+        adapter.execute_raw(f"CREATE TABLE {q_users} ({q('id')} {str_col} PRIMARY KEY, {q('name')} {str_col}, {q('score')} INT)")
+        adapter.execute_raw(f"CREATE TABLE {q_posts} ({q('id')} {str_col} PRIMARY KEY, {q('title')} {str_col}, {q('published')} INT, {q('authorId')} {str_col})")
+        adapter.execute_raw(f"CREATE TABLE {q_profiles} ({q('id')} {str_col} PRIMARY KEY, {q('bio')} {str_col}, {q('userId')} {str_col})")
+        adapter.execute_raw(f"CREATE VIEW {q_view} AS SELECT {q('id')}, {q('name')}, {q('score')} FROM {q_users} WHERE {q('score')} >= 50")
+
+        users = adapter.table("User")
+        posts = adapter.table("Post")
+        profiles = adapter.table("Profile")
+
+        # Non-transactional writes must persist immediately (proves autocommit=True on PostgreSQL).
+        users.create({"id": "u1", "name": "Alice", "score": 100})
+        users.create({"id": "u2", "name": "Bob", "score": 50})
+        users.create({"id": "u3", "name": "Charlie", "score": 10})
+        profiles.create({"id": "pr1", "bio": "Systems engineer", "userId": "u1"})
+        profiles.create({"id": "pr2", "bio": "Draft writer", "userId": "u2"})
+        posts.create({"id": "p1", "title": "Published One", "published": 1, "authorId": "u1"})
+        posts.create({"id": "p2", "title": "Draft One", "published": 0, "authorId": "u1"})
+        posts.create({"id": "p3", "title": "All Published", "published": 1, "authorId": "u2"})
+        posts.create({"id": "p4", "title": "Orphan Post", "published": 1})
+
+        if users.count() != 3:
+            raise AssertionError(f"{label}: expected 3 persisted users outside tx, got {users.count()}")
+
+        # Skip-only pagination without take + take=0 edge case.
+        skipped = users.find_many(order_by={"name": "asc"}, skip=1)
+        if [r["name"] for r in skipped] != ["Bob", "Charlie"]:
+            raise AssertionError(f"{label}: skip=1 without take got {skipped!r}")
+        if users.find_many(take=0) != []:
+            raise AssertionError(f"{label}: expected take=0 to return []")
+
+        # 1. Relation EXISTS filters: some / every / none / is / is None / multi-hop.
+        _assert_names(f"{label} some", users.find_many(where={"posts": {"some": {"published": 1}}}), "name", ["Alice", "Bob"])
+        _assert_names(f"{label} every", users.find_many(where={"posts": {"every": {"published": 1}}}), "name", ["Bob", "Charlie"])
+        _assert_names(f"{label} none", users.find_many(where={"posts": {"none": {"published": 0}}}), "name", ["Bob", "Charlie"])
+        _assert_names(f"{label} to-one is", users.find_many(where={"profile": {"is": {"bio": "Systems engineer"}}}), "name", ["Alice"])
+        _assert_names(f"{label} to-one is None", posts.find_many(where={"author": {"is": None}}), "title", ["Orphan Post"])
+        _assert_names(
+            f"{label} multi-hop",
+            users.find_many(where={"posts": {"some": {"author": {"is": {"profile": {"is": {"bio": "Systems engineer"}}}}}}}),
+            "name",
+            ["Alice"],
+        )
+
+        # 2. Include pagination + filtered _count.
+        included = users.find_many(
+            where={"name": {"in": ["Alice", "Bob"]}},
+            order_by={"name": "asc"},
+            include={
+                "posts": {"order_by": {"id": "asc"}, "skip": 1, "take": 1, "select": ["id", "title"]},
+                "_count": {"select": {"posts": {"where": {"published": 1}}}},
+            },
+        )
+        if len(included) != 2 or len(included[0]["posts"]) != 1 or included[0]["posts"][0]["id"] != "p2":
+            raise AssertionError(f"{label}: unexpected include result {included!r}")
+        if included[0]["_count"]["posts"] != 1:
+            raise AssertionError(f"{label}: expected filtered _count.posts == 1, got {included[0]['_count']}")
+
+        # 3. Case-insensitive StringFilter + nested NOT inheritance.
+        _assert_names(f"{label} insensitive starts_with", users.find_many(where={"name": {"starts_with": "ali", "mode": "insensitive"}}), "name", ["Alice"])
+        _assert_names(f"{label} insensitive not", users.find_many(where={"name": {"not": {"equals": "ALICE"}, "mode": "insensitive"}}), "name", ["Bob", "Charlie"])
+
+        # 4. group_by + HAVING + view read.
+        grouped = posts.group_by(
+            by=["authorId"],
+            where={"authorId": {"not": None}},
+            _count=True,
+            _sum=["published"],
+            having={"_sum": {"published": {"gte": 1}}},
+            order_by={"authorId": "asc"},
+        )
+        if len(grouped) != 2 or grouped[0]["authorId"] != "u1":
+            raise AssertionError(f"{label}: unexpected group_by result {grouped!r}")
+
+        view_rows = adapter.view(active_view).find_many(order_by={"name": "asc"})
+        if [r["name"] for r in view_rows] != ["Alice", "Bob"]:
+            raise AssertionError(f"{label}: unexpected view rows {view_rows!r}")
+
+        # 5. Transaction commit & rollback.
+        adapter.transaction(lambda tx: tx.table("User").create({"id": "u_tx_ok", "name": "Committed", "score": 5}))
+        if users.count() != 4:
+            raise AssertionError(f"{label}: expected count 4 after tx commit, got {users.count()}")
+
+        def _failing_tx(tx):
+            tx.table("User").create({"id": "u_tx_rb", "name": "RolledBack", "score": 9})
+            raise RuntimeError("force rollback")
+
+        try:
+            adapter.transaction(_failing_tx)
+            raise AssertionError(f"{label}: transaction should have re-raised")
+        except RuntimeError:
+            pass
+        if users.count() != 4:
+            raise AssertionError(f"{label}: expected count 4 after tx rollback, got {users.count()}")
+        print(f"  ok   live {label} adapter checks passed")
+    finally:
+        for drop_sql in (
+            f"IF OBJECT_ID('{active_view}', 'V') IS NOT NULL DROP VIEW {q_view}" if expected_dialect == DIALECT_MSSQL else f"DROP VIEW IF EXISTS {q_view}",
+            f"IF OBJECT_ID('{posts_tbl}', 'U') IS NOT NULL DROP TABLE {q_posts}" if expected_dialect == DIALECT_MSSQL else f"DROP TABLE IF EXISTS {q_posts}",
+            f"IF OBJECT_ID('{profiles_tbl}', 'U') IS NOT NULL DROP TABLE {q_profiles}" if expected_dialect == DIALECT_MSSQL else f"DROP TABLE IF EXISTS {q_profiles}",
+            f"IF OBJECT_ID('{users_tbl}', 'U') IS NOT NULL DROP TABLE {q_users}" if expected_dialect == DIALECT_MSSQL else f"DROP TABLE IF EXISTS {q_users}",
+        ):
+            try:
+                adapter.execute_raw(drop_sql)
+            except Exception:
+                pass
+        adapter.close()
+        set_adapter_metadata(None)
+
+
+def main() -> int:
+    require_live = os.getenv("REQUIRE_LIVE_DB") == "1"
+    pg_url = (os.getenv("POSTGRES_DATABASE_URL") or "").strip()
+    mssql_url = (os.getenv("MSSQL_DATABASE_URL") or "").strip()
+
+    if not pg_url and not mssql_url:
+        if require_live:
+            print("FAIL POSTGRES_DATABASE_URL is required when REQUIRE_LIVE_DB=1", file=sys.stderr)
+            return 1
+        print("python live_db: no live database URLs set, skipping")
+        return 0
+
+    if pg_url:
+        run_live_suite("PostgreSQL", pg_url, DIALECT_POSTGRES)
+    elif require_live:
+        print("FAIL POSTGRES_DATABASE_URL is required when REQUIRE_LIVE_DB=1", file=sys.stderr)
+        return 1
+
+    if mssql_url:
+        try:
+            import pyodbc  # type: ignore
+
+            has_driver = any("SQL Server" in d or "FreeTDS" in d for d in pyodbc.drivers())
+        except Exception:
+            has_driver = False
+        if has_driver or os.getenv("REQUIRE_LIVE_PYTHON_MSSQL") == "1":
+            run_live_suite("SQL Server", mssql_url, DIALECT_MSSQL)
+        else:
+            print("python live_db: skipping MSSQL (pyodbc + SQL Server ODBC driver not installed)")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -12,7 +12,7 @@ try:
         is_vector_connection_string,
     )
     from .mssql import connect as connect_mssql
-    from .postgres import connect as connect_postgres
+    from .postgres import connect as connect_postgres, normalize_connection_string as _normalize_postgres_connection_string
     from .sqlite import connect as connect_sqlite, is_memory as is_sqlite_memory, register_vector_functions as register_sqlite_vector_functions
     from .table_client import AdapterTableClient, ViewClient
 except ImportError:
@@ -25,7 +25,7 @@ except ImportError:
         is_vector_connection_string,
     )
     from mssql import connect as connect_mssql
-    from postgres import connect as connect_postgres
+    from postgres import connect as connect_postgres, normalize_connection_string as _normalize_postgres_connection_string
     from sqlite import connect as connect_sqlite, is_memory as is_sqlite_memory, register_vector_functions as register_sqlite_vector_functions
     from table_client import AdapterTableClient, ViewClient
 
@@ -229,10 +229,10 @@ class An5Adapter:
             raise
         finally:
             self._txn_conn = None
-            if self._dialect == DIALECT_POSTGRES:
-                conn.autocommit = True
-            elif self._dialect == DIALECT_SQLITE:
+            if self._dialect == DIALECT_SQLITE:
                 conn.isolation_level = None
+            else:
+                conn.autocommit = True
             if owned:
                 conn.close()
 
@@ -252,5 +252,6 @@ __all__ = [
     "DIALECT_SQLITE",
     "_detect_dialect",
     "_parse_connection_string",
+    "_normalize_postgres_connection_string",
     "set_adapter_metadata",
 ]

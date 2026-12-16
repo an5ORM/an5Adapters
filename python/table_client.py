@@ -558,14 +558,19 @@ class AdapterTableClient(Generic[T]):
         return decoded
 
     def _pagination(self, take: Optional[int], skip: int, order_sql: str) -> str:
-        if take is None:
+        final_skip = _to_non_negative_int(skip)
+        if take is None and final_skip <= 0:
             return ""
         if self._dialect in (DIALECT_POSTGRES, DIALECT_SQLITE):
-            # SQLite has `LIMIT ... OFFSET` like PostgreSQL. Taking the
-            # `OFFSET ... FETCH NEXT` branch produces SQL SQLite does not understand.
-            return f" LIMIT {take} OFFSET {skip}"
+            if take is not None:
+                return f" LIMIT {_to_non_negative_int(take)} OFFSET {final_skip}"
+            if self._dialect == DIALECT_SQLITE:
+                return f" LIMIT -1 OFFSET {final_skip}"
+            return f" LIMIT ALL OFFSET {final_skip}"
         order_prefix = "" if order_sql else " ORDER BY (SELECT NULL)"
-        return f"{order_prefix} OFFSET {skip} ROWS FETCH NEXT {take} ROWS ONLY"
+        if take is not None:
+            return f"{order_prefix} OFFSET {final_skip} ROWS FETCH NEXT {_to_non_negative_int(take)} ROWS ONLY"
+        return f"{order_prefix} OFFSET {final_skip} ROWS"
 
     def _primary_key(self) -> str:
         fields = get_fields_for_model(self._model)
@@ -637,7 +642,10 @@ class AdapterTableClient(Generic[T]):
             query += f" {order_sql}"
         query += self._pagination(take, skip, order_sql)
 
-        rows = self._decode_vector_fields(self._adapter.exec(query, list(params.values())))
+        if take is not None and _to_non_negative_int(take) == 0:
+            rows = []
+        else:
+            rows = self._decode_vector_fields(self._adapter.exec(query, list(params.values())))
 
         if include:
             _resolve_includes(self._model, rows, include, self._adapter)
