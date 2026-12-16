@@ -14,16 +14,20 @@ object An5Smoke {
 
     @JvmStatic
     fun main(args: Array<String>) {
-        crud()
-        filters()
-        aggregates()
-        insensitiveGroupByHavingAndValidation()
-        relations()
-        relationFiltersAndValidation()
-        transactions()
-        vectorFallback()
-        sqliteVectorSearch()
-        nbaseIds()
+        val liveOnly = args.contains("--live-only")
+        if (!liveOnly) {
+            crud()
+            filters()
+            aggregates()
+            insensitiveGroupByHavingAndValidation()
+            relations()
+            relationFiltersAndValidation()
+            transactions()
+            vectorFallback()
+            sqliteVectorSearch()
+            nbaseIds()
+        }
+        liveDatabases(liveOnly)
 
         if (failures > 0) {
             println("kotlin smoke: $failures check(s) failed")
@@ -503,6 +507,226 @@ object An5Smoke {
             ),
         )
         return metadata
+    }
+
+    private fun liveDatabases(liveOnly: Boolean) {
+        val pgUrl = System.getenv("POSTGRES_DATABASE_URL")?.trim().orEmpty()
+        val mssqlUrl = System.getenv("MSSQL_DATABASE_URL")?.trim().orEmpty()
+        val requireLive = System.getenv("REQUIRE_LIVE_DB") == "1"
+
+        if (pgUrl.isEmpty() && mssqlUrl.isEmpty()) {
+            if (requireLive || liveOnly) {
+                if (requireLive) {
+                    throw IllegalStateException("REQUIRE_LIVE_DB=1 requires POSTGRES_DATABASE_URL or MSSQL_DATABASE_URL")
+                }
+                println("kotlin smoke: no live database URLs configured, skipping")
+            }
+            return
+        }
+
+        if (pgUrl.isNotEmpty()) {
+            runLiveAdapterSuite("PostgreSQL", pgUrl, Dialect.POSTGRES)
+        }
+        if (mssqlUrl.isNotEmpty()) {
+            runLiveAdapterSuite("SQL Server", mssqlUrl, Dialect.MSSQL)
+        }
+    }
+
+    private fun runLiveAdapterSuite(label: String, connectionString: String, expectedDialect: Dialect) {
+        val suffix = java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 12)
+        val usersTbl = "an5_kt_users_$suffix"
+        val postsTbl = "an5_kt_posts_$suffix"
+        val profilesTbl = "an5_kt_profiles_$suffix"
+        val viewName = "an5_kt_view_$suffix"
+
+        val strType = if (expectedDialect == Dialect.MSSQL) "NVARCHAR(255)" else "TEXT"
+        val q = { name: String ->
+            if (expectedDialect == Dialect.MSSQL) "[$name]" else "\"$name\""
+        }
+
+        val liveMeta = mutableMapOf<String, Any?>(
+            "modelToTable" to mutableMapOf(
+                "User" to usersTbl,
+                "Post" to postsTbl,
+                "Profile" to profilesTbl,
+                "UserView" to viewName,
+            ),
+            "modelFields" to mutableMapOf(
+                "User" to listOf(field("id", true), field("name", false), field("score", false), field("nickname", false)),
+                "Post" to listOf(field("id", true), field("title", false), field("published", false), field("authorId", false)),
+                "Profile" to listOf(field("id", true), field("bio", false), field("userId", false)),
+                "UserView" to listOf(field("id", true), field("name", false), field("score", false), field("nickname", false)),
+            ),
+            "relationMap" to mutableMapOf(
+                "User" to mutableMapOf(
+                    "posts" to mapOf("modelName" to "Post", "relationType" to "many", "foreignKey" to "authorId", "localKey" to "id"),
+                    "profile" to mapOf("modelName" to "Profile", "relationType" to "one", "foreignKey" to "userId", "localKey" to "id"),
+                ),
+                "Post" to mutableMapOf(
+                    "author" to mapOf("modelName" to "User", "relationType" to "one", "foreignKey" to "authorId", "localKey" to "id"),
+                ),
+                "Profile" to mutableMapOf(
+                    "user" to mapOf("modelName" to "User", "relationType" to "one", "foreignKey" to "userId", "localKey" to "id"),
+                ),
+            ),
+        )
+        an5.adapters.base.Metadata.setAdapterMetadata(liveMeta)
+
+        An5(connectionString).use { db ->
+            check("live $label dialect") { db.dialect == expectedDialect }
+            try {
+                db.executeRaw(
+                    "CREATE TABLE ${q(usersTbl)} (${q("id")} $strType PRIMARY KEY, ${q("name")} $strType, ${q("score")} INT NOT NULL DEFAULT 0, ${q("nickname")} $strType)",
+                )
+                db.executeRaw(
+                    "CREATE TABLE ${q(profilesTbl)} (${q("id")} $strType PRIMARY KEY, ${q("bio")} $strType, ${q("userId")} $strType NOT NULL UNIQUE)",
+                )
+                db.executeRaw(
+                    "CREATE TABLE ${q(postsTbl)} (${q("id")} $strType PRIMARY KEY, ${q("title")} $strType NOT NULL, ${q("published")} INT NOT NULL DEFAULT 0, ${q("authorId")} $strType)",
+                )
+                db.executeRaw(
+                    "CREATE VIEW ${q(viewName)} AS SELECT ${q("id")}, ${q("name")}, ${q("score")}, ${q("nickname")} FROM ${q(usersTbl)}",
+                )
+
+                val users = db.table("User")
+                val posts = db.table("Post")
+                val profiles = db.table("Profile")
+
+                val created = users.create(mapOf("id" to "u1", "name" to "Alice", "score" to 100, "nickname" to "ally"))
+                check("live $label create persists id") { created.string("id") == "u1" }
+                users.createMany(
+                    listOf(
+                        mapOf("id" to "u2", "name" to "Bob", "score" to 50, "nickname" to "bobby"),
+                        mapOf("id" to "u3", "name" to "charlie", "score" to 10, "nickname" to null),
+                    ),
+                )
+                check("live $label count == 3") { users.count() == 3L }
+
+                val updated = users.update(mapOf("id" to "u2"), mapOf("score" to mapOf("increment" to 5)))
+                check("live $label update increment") { updated?.int("score") == 55 }
+
+                val upserted = users.upsert(
+                    mapOf("id" to "u4"),
+                    mapOf("id" to "u4", "name" to "Diana", "score" to 40, "nickname" to "di"),
+                    mapOf("name" to "ShouldNotRun"),
+                )
+                check("live $label upsert creates u4") { upserted.string("name") == "Diana" }
+                check("live $label delete removes u4") { users.delete(mapOf("id" to "u4")) != null }
+
+                // Case-insensitive filters + offset-only pagination
+                check("live $label containsInsensitive") {
+                    users.findMany { where("name" containsInsensitive "LIC") }.size == 1
+                }
+                check("live $label inListInsensitive") {
+                    users.findMany { where("name" inListInsensitive listOf("ALICE", "BOB")) }.size == 2
+                }
+                check("live $label skip(1) returns remaining ordered rows") {
+                    users.findMany { orderBy("id", Sort.ASC); skip(1) }.map { it.string("id") } == listOf("u2", "u3")
+                }
+
+                // Relational filters + nested include pagination + filtered _count + select preservation
+                profiles.create(mapOf("id" to "pr1", "bio" to "Systems engineer", "userId" to "u1"))
+                posts.createMany(
+                    listOf(
+                        mapOf("id" to "p1", "title" to "Draft One", "published" to 0, "authorId" to "u1"),
+                        mapOf("id" to "p2", "title" to "Live One", "published" to 1, "authorId" to "u1"),
+                        mapOf("id" to "p3", "title" to "Live Two", "published" to 1, "authorId" to "u1"),
+                        mapOf("id" to "p4", "title" to "Bob Live", "published" to 1, "authorId" to "u2"),
+                    ),
+                )
+
+                check("live $label some published posts") {
+                    users.findMany { where("posts" some ("published" eq 1)); orderBy("id", Sort.ASC) }.size == 2
+                }
+                check("live $label none posts") {
+                    users.findMany { where("posts".none()) }.single().string("id") == "u3"
+                }
+                check("live $label every published post") {
+                    // u2 (all 1) and u3 (0 posts) satisfy every; u1 has Draft (0).
+                    users.findMany { where("posts" every ("published" eq 1)); orderBy("id", Sort.ASC) }.size == 2
+                }
+                check("live $label to-one isRelated author") {
+                    posts.findMany { where("author" isRelated ("name" eq "Alice")) }.size == 3
+                }
+
+                val incRows = users.findMany {
+                    where("id" eq "u1")
+                    select("name")
+                    include(
+                        mapOf(
+                            "profile" to true,
+                            "posts" to mapOf(
+                                "where" to mapOf("published" to 1),
+                                "orderBy" to mapOf("id" to "desc"),
+                                "skip" to 1,
+                                "take" to 1,
+                            ),
+                            "_count" to mapOf("select" to mapOf("posts" to mapOf("where" to mapOf("published" to 1)))),
+                        ),
+                    )
+                }
+                val u1Inc = incRows.single()
+                check("live $label include select preserves name") { u1Inc.string("name") == "Alice" }
+                check("live $label include paginated posts") { u1Inc.related("posts").single().string("id") == "p2" }
+                check("live $label include filtered _count") { u1Inc.relationCount("posts") == 2 }
+
+                // Aggregate + groupBy having + view reads
+                val agg = users.aggregate { count(); sum("score"); avg("score"); max("score") }
+                check("live $label aggregate _count") { (agg["_count"] as Number).toLong() == 3L }
+                check("live $label aggregate _sum_score") { (agg["_sum_score"] as Number).toInt() == 165 }
+
+                val grouped = users.groupBy("name") {
+                    count("_all", "nickname")
+                    sum("score")
+                    having(
+                        orOf(
+                            mapOf("_sum" to mapOf("score" to mapOf("gte" to 55))),
+                            mapOf("name" to mapOf("equals" to "charlie")),
+                        ),
+                    )
+                    orderBy("name", Sort.ASC)
+                }
+                check("live $label groupBy having rows") { grouped.size == 3 }
+                check("live $label per-field _count_nickname") {
+                    grouped.first { it.string("name") == "charlie" }.long("_count_nickname") == 0L
+                }
+
+                check("live $label ViewClient findMany") { db.view("UserView").findMany().size == 3 }
+                check("live $label ViewClient count") { db.view("UserView").count() == 3L }
+
+                // Transaction rollback + commit + nested rejection
+                var rolledBack = false
+                try {
+                    db.transaction<Unit> { tx ->
+                        tx.table("User").create(mapOf("id" to "u-rb", "name" to "Rollback", "score" to 1))
+                        throw IllegalStateException("force rollback")
+                    }
+                } catch (_: IllegalStateException) {
+                    rolledBack = true
+                }
+                check("live $label transaction rollback threw") { rolledBack }
+                check("live $label transaction rollback discarded row") { users.count("id" eq "u-rb") == 0L }
+
+                db.transaction { tx ->
+                    tx.table("User").create(mapOf("id" to "u-ok", "name" to "Committed", "score" to 77))
+                }
+                check("live $label transaction commit persisted row") { users.count("id" eq "u-ok") == 1L }
+
+                var nestedRejected = false
+                try {
+                    db.transaction<Unit> { tx -> tx.transaction<Unit> { } }
+                } catch (_: IllegalStateException) {
+                    nestedRejected = true
+                }
+                check("live $label nested transaction rejected") { nestedRejected }
+            } finally {
+                runCatching { db.executeRaw("DROP VIEW IF EXISTS ${q(viewName)}") }
+                for (tbl in listOf(postsTbl, profilesTbl, usersTbl)) {
+                    runCatching { db.executeRaw("DROP TABLE IF EXISTS ${q(tbl)}") }
+                }
+            }
+        }
+        println("kotlin live $label adapter suite passed")
     }
 
     // ─── Harness ──────────────────────────────────────────────────────────────────

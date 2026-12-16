@@ -20,8 +20,15 @@ const root = path.join(__dirname, '..');
 const javaDir = path.join(root, 'java');
 const kotlinDir = path.join(root, 'kotlin');
 const libDir = process.env.AN5_JAVA_LIB_DIR || path.join(os.tmpdir(), 'an5-java-libs');
+const liveOnly = process.argv.includes('--live-only');
+const requireLive = process.env.REQUIRE_LIVE_DB === '1';
+const hasLiveUrls = Boolean(process.env.POSTGRES_DATABASE_URL || process.env.MSSQL_DATABASE_URL);
 const driverUrl =
   'https://repo1.maven.org/maven2/org/xerial/sqlite-jdbc/3.46.1.3/sqlite-jdbc-3.46.1.3.jar';
+const postgresDriverUrl =
+  'https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar';
+const mssqlDriverUrl =
+  'https://repo1.maven.org/maven2/com/microsoft/sqlserver/mssql-jdbc/12.8.1.jre11/mssql-jdbc-12.8.1.jre11.jar';
 
 function sources(dir, extension) {
   return fs
@@ -67,6 +74,14 @@ function structuralCheck() {
 
 const kotlinc = toolchain();
 if (!kotlinc) {
+  if (liveOnly) {
+    if (requireLive) {
+      console.error('kotlin-compile-check: kotlinc is required when REQUIRE_LIVE_DB=1');
+      process.exit(1);
+    }
+    console.log('kotlin-compile-check: kotlinc not installed, skipping live DB run');
+    process.exit(0);
+  }
   structuralCheck();
   const gradleScript = path.join(__dirname, 'kotlin-gradle-build.js');
   if (fs.existsSync(gradleScript)) {
@@ -121,11 +136,32 @@ try {
 }
 const java = javac.replace(/javac$/, 'java');
 
-const driverJar = ensureMavenJar(libDir, driverUrl, { required: false, label: 'kotlin-compile-check' });
-if (!driverJar) {
-  console.log('kotlin-compile-check: sqlite-jdbc unavailable, structural check only');
-  structuralCheck();
+if (liveOnly && !hasLiveUrls) {
+  if (requireLive) {
+    console.error('kotlin-compile-check: POSTGRES_DATABASE_URL or MSSQL_DATABASE_URL is required when REQUIRE_LIVE_DB=1');
+    process.exit(1);
+  }
+  console.log('kotlin-compile-check: no live database URLs configured, skipping');
   process.exit(0);
+}
+
+const classpathJars = [];
+if (!liveOnly) {
+  const driverJar = ensureMavenJar(libDir, driverUrl, { required: false, label: 'kotlin-compile-check' });
+  if (!driverJar) {
+    console.log('kotlin-compile-check: sqlite-jdbc unavailable, structural check only');
+    structuralCheck();
+    process.exit(0);
+  }
+  classpathJars.push(driverJar);
+}
+if (liveOnly || hasLiveUrls || requireLive) {
+  if (process.env.POSTGRES_DATABASE_URL || requireLive) {
+    classpathJars.push(ensureMavenJar(libDir, postgresDriverUrl, { required: true, label: 'kotlin-compile-check' }));
+  }
+  if (process.env.MSSQL_DATABASE_URL || requireLive) {
+    classpathJars.push(ensureMavenJar(libDir, mssqlDriverUrl, { required: true, label: 'kotlin-compile-check' }));
+  }
 }
 
 const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'an5-kotlin-'));
@@ -143,12 +179,15 @@ try {
   // The stdlib travels with the compiler, so it is both on the compile classpath and the
   // runtime one; without it the class files load and then fail on the first null check.
   const stdlib = kotlinStdlib(kotlinc);
-  const runtimeClasspath = [outDir, classes, stdlib, driverJar]
-    .filter((entry) => fs.existsSync(entry))
+  const compileClasspath = [classes, stdlib, ...classpathJars]
+    .filter((entry) => entry && fs.existsSync(entry))
+    .join(path.delimiter);
+  const runtimeClasspath = [outDir, classes, stdlib, ...classpathJars]
+    .filter((entry) => entry && fs.existsSync(entry))
     .join(path.delimiter);
   execFileSync(
     kotlinc,
-    ['-classpath', [classes, stdlib, driverJar].filter((entry) => fs.existsSync(entry)).join(path.delimiter), '-d', outDir, ...kotlinFiles],
+    ['-classpath', compileClasspath, '-d', outDir, ...kotlinFiles],
     { stdio: 'inherit' }
   );
 
@@ -178,10 +217,14 @@ try {
   }
   execFileSync(
     java,
-    ['-cp', runtimeClasspath, mainClass],
+    ['-cp', runtimeClasspath, mainClass, ...(liveOnly ? ['--live-only'] : [])],
     { stdio: 'inherit' }
   );
-  console.log('an5Adapters Kotlin compile and runtime smoke passed');
+  console.log(
+    liveOnly
+      ? 'an5Adapters Kotlin live DB integration passed'
+      : 'an5Adapters Kotlin compile and runtime smoke passed',
+  );
 } finally {
   fs.rmSync(outDir, { recursive: true, force: true });
 }
