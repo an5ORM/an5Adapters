@@ -181,7 +181,7 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
             except Exception:
                 pass
         adapter.close()
-        set_adapter_metadata(None)
+        set_adapter_metadata({})
 
 
 def main() -> int:

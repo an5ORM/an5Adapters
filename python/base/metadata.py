@@ -30,7 +30,8 @@ def _model_key_candidates(model_name: str) -> List[str]:
     return seen
 
 
-def set_adapter_metadata(metadata: Dict[str, Any]) -> None:
+def set_adapter_metadata(metadata: Optional[Dict[str, Any]]) -> None:
+    metadata = metadata or {}
     model_to_table.clear()
     model_to_table.update(metadata.get("model_to_table") or metadata.get("modelToTable") or {})
     model_fields.clear()
