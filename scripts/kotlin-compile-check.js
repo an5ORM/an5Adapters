@@ -14,6 +14,7 @@ const { execFileSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { ensureMavenJar } = require('./maven-jar');
 
 const root = path.join(__dirname, '..');
 const javaDir = path.join(root, 'java');
@@ -120,19 +121,11 @@ try {
 }
 const java = javac.replace(/javac$/, 'java');
 
-fs.mkdirSync(libDir, { recursive: true });
-const driverJar = path.join(libDir, path.basename(driverUrl));
-if (!fs.existsSync(driverJar)) {
-  try {
-    console.log(`kotlin-compile-check: fetching ${path.basename(driverJar)}`);
-    execFileSync('curl', ['-fsSL', '--retry', '3', '--retry-all-errors', '-o', driverJar, driverUrl], {
-      stdio: 'inherit',
-    });
-  } catch {
-    console.log('kotlin-compile-check: sqlite-jdbc unavailable, structural check only');
-    structuralCheck();
-    process.exit(0);
-  }
+const driverJar = ensureMavenJar(libDir, driverUrl, { required: false, label: 'kotlin-compile-check' });
+if (!driverJar) {
+  console.log('kotlin-compile-check: sqlite-jdbc unavailable, structural check only');
+  structuralCheck();
+  process.exit(0);
 }
 
 const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'an5-kotlin-'));

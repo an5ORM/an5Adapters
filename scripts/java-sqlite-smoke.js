@@ -14,6 +14,7 @@ const { execFileSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { ensureMavenJar } = require('./maven-jar');
 
 const root = path.join(__dirname, '..');
 const javaDir = path.join(root, 'java');
@@ -57,27 +58,7 @@ function structuralCheck() {
 }
 
 function ensureJar(url, required) {
-  const jarPath = path.join(libDir, path.basename(url));
-  if (fs.existsSync(jarPath)) {
-    return jarPath;
-  }
-  const tmpJar = `${jarPath}.tmp-${process.pid}`;
-  try {
-    console.log(`java-sqlite-smoke: fetching ${path.basename(jarPath)}`);
-    execFileSync('curl', ['-fsSL', '--retry', '3', '--retry-all-errors', '-o', tmpJar, url], {
-      stdio: 'inherit',
-    });
-    fs.renameSync(tmpJar, jarPath);
-    return jarPath;
-  } catch (err) {
-    try {
-      fs.rmSync(tmpJar, { force: true });
-    } catch {}
-    if (required) {
-      throw err;
-    }
-    return null;
-  }
+  return ensureMavenJar(libDir, url, { required, label: 'java-sqlite-smoke' });
 }
 
 let javac;
