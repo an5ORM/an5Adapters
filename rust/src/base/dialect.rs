@@ -17,6 +17,11 @@ impl Dialect {
         if l.starts_with("postgres://")
             || l.starts_with("postgresql://")
             || l.contains("port=5432")
+            || (l.contains("host=")
+                && (l.contains("username=")
+                    || l.contains("user id=")
+                    || l.contains("sslmode=")
+                    || l.contains("ssl mode=")))
         {
             return Dialect::Postgres;
         }
@@ -107,6 +112,112 @@ fn strip_wrapping<'a>(name: &'a str, left: &str, right: &str) -> &'a str {
     }
 }
 
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+/// Normalize PostgreSQL URIs (`postgres://` / `postgresql://`) and ADO-style
+/// semicolon strings (`Host=...;Port=5432;Database=...;Username=...;Password=...`)
+/// into a `postgres://` URI accepted by `sqlx`.
+pub fn normalize_postgres_connection_string(conn_str: &str) -> String {
+    let trimmed = conn_str.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("postgresql://") {
+        return format!("postgres://{}", &trimmed["postgresql://".len()..]);
+    }
+    if lower.starts_with("postgres://") {
+        return format!("postgres://{}", &trimmed["postgres://".len()..]);
+    }
+    if !trimmed.contains('=') {
+        return trimmed.to_string();
+    }
+
+    let mut host = String::new();
+    let mut port = String::from("5432");
+    let mut database = String::new();
+    let mut username = String::new();
+    let mut password = String::new();
+    let mut query_params: Vec<(String, String)> = Vec::new();
+
+    for segment in trimmed.split(';') {
+        let part = segment.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "host" | "server" => host = val.to_string(),
+            "port" if !val.is_empty() => port = val.to_string(),
+            "database" | "initial catalog" => database = val.to_string(),
+            "username" | "user" | "uid" | "user id" => username = val.to_string(),
+            "password" | "pwd" => password = val.to_string(),
+            "ssl mode" | "sslmode" if !val.is_empty() => {
+                query_params.push(("sslmode".to_string(), val.to_ascii_lowercase()));
+            }
+            "search path" | "searchpath" | "search_path" if !val.is_empty() => {
+                query_params.push(("options".to_string(), format!("-c search_path={}", val)));
+            }
+            _ => {}
+        }
+    }
+
+    if host.is_empty() {
+        return trimmed.to_string();
+    }
+
+    let mut uri = String::from("postgres://");
+    if !username.is_empty() {
+        uri.push_str(&percent_encode_component(&username));
+        if !password.is_empty() {
+            uri.push(':');
+            uri.push_str(&percent_encode_component(&password));
+        }
+        uri.push('@');
+    }
+    uri.push_str(&host);
+    if !port.is_empty() {
+        uri.push(':');
+        uri.push_str(&port);
+    }
+    if !database.is_empty() {
+        uri.push('/');
+        uri.push_str(&percent_encode_component(&database));
+    }
+    if !query_params.is_empty() {
+        uri.push('?');
+        let encoded: Vec<String> = query_params
+            .into_iter()
+            .map(|(k, v)| format!("{}={}", percent_encode_component(&k), percent_encode_component(&v)))
+            .collect();
+        uri.push_str(&encoded.join("&"));
+    }
+    uri
+}
+
+/// Normalize a database connection string according to its detected dialect.
+pub fn normalize_connection_string(conn_str: &str) -> String {
+    let trimmed = conn_str.trim();
+    if Dialect::detect(trimmed) == Dialect::Postgres {
+        return normalize_postgres_connection_string(trimmed);
+    }
+    trimmed.to_string()
+}
+
 /// Cosine similarity between two vectors (1.0 = identical direction).
 pub fn cosine_similarity(a: &[f64], b: &[f64]) -> f64 {
     if a.len() != b.len() || a.is_empty() {
@@ -168,10 +279,28 @@ mod tests {
             Dialect::detect("postgres://localhost/db"),
             Dialect::Postgres
         );
+        assert_eq!(
+            Dialect::detect("Host=db.internal;Database=app;Username=alice;Password=secret"),
+            Dialect::Postgres
+        );
         assert_eq!(Dialect::detect("app.db"), Dialect::Sqlite);
         assert_eq!(
             Dialect::detect("Server=localhost;Database=master;"),
             Dialect::Mssql
+        );
+    }
+
+    #[test]
+    fn normalizes_postgres_connection_strings() {
+        assert_eq!(
+            normalize_connection_string("postgresql://postgres:pw@localhost:5432/an5_ci"),
+            "postgres://postgres:pw@localhost:5432/an5_ci"
+        );
+        assert_eq!(
+            normalize_postgres_connection_string(
+                "Host=db.internal;Port=5432;Database=app;Username=alice;Password=s@cret;SSL Mode=Require;"
+            ),
+            "postgres://alice:s%40cret@db.internal:5432/app?sslmode=require"
         );
     }
 

@@ -11,9 +11,10 @@ use std::collections::HashMap;
 
 use crate::base::{
     build_order_by, decode_vector, encode_vector, get_fields_for_model, get_relations_for_model,
-    is_vector_field, needs_vector_encoding, resolve_relation_for_model, resolve_relation_keys,
-    resolve_table, set_adapter_metadata, try_build_having_with_model, try_build_where_with_model,
-    vector_distance, AdapterMetadata, Dialect, Where,
+    is_vector_field, needs_vector_encoding, normalize_connection_string,
+    resolve_relation_for_model, resolve_relation_keys, resolve_table, set_adapter_metadata,
+    try_build_having_with_model, try_build_where_with_model, vector_distance, AdapterMetadata,
+    Dialect, Where,
 };
 use crate::base::vectors::{
     distance_function, normalize_metric, plan_vector_strategies, STRATEGY_SQLITE_VEC, STRATEGY_UDF,
@@ -226,17 +227,20 @@ pub struct An5Adapter {
 }
 
 impl An5Adapter {
-    /// Build an adapter from a connection string using the given driver.
+    /// Build an adapter from a connection string using the registered driver.
     ///
-    /// The driver must be registered beforehand (for example
-    /// `sqlx::any::install_postgres()`), which lets one binary speak several
-    /// dialects while the SQL itself is generated per dialect.
+    /// Normalizes PostgreSQL URIs and ADO-style strings (`Host=...;Port=5432;...`)
+    /// before connecting. The matching `sqlx::any` driver must be registered
+    /// beforehand (for example `sqlx::any::install_default_drivers()`), which
+    /// lets one binary speak several dialects while SQL is generated per dialect.
     pub async fn connect(connection_string: &str) -> Result<Self> {
-        let pool = AnyPool::connect(connection_string).await?;
+        let normalized = normalize_connection_string(connection_string);
+        let dialect = Dialect::detect(&normalized);
+        let pool = AnyPool::connect(&normalized).await?;
         Ok(Self {
-            dialect: Dialect::detect(connection_string),
+            dialect,
             pool,
-            connection_string: connection_string.to_string(),
+            connection_string: normalized,
             vector_strategy: None,
         })
     }
@@ -535,12 +539,16 @@ impl TableClient {
     }
 
     fn build_where(&self, where_value: &Option<Value>) -> Result<Where> {
+        self.build_where_with_offset(where_value, 0)
+    }
+
+    fn build_where_with_offset(&self, where_value: &Option<Value>, offset: usize) -> Result<Where> {
         match where_value {
             Some(v) => try_build_where_with_model(
                 v,
                 &self.table_name,
                 self.adapter.dialect,
-                &|n| self.ph(n),
+                &|n| self.ph(n + offset),
             )
             .map_err(|e| e.into()),
             None => Ok(Where::default()),
@@ -738,20 +746,28 @@ impl TableClient {
         Ok(count)
     }
 
-    /// Update rows matching `where` with `data`.
-    pub async fn update(&self, args: &UpdateArgs) -> Result<u64> {
-        let w = self.build_where(&args.r#where)?;
-        let (sets, bind) = build_set_clause(&args.data, &|n| self.ph(n))?;
+    fn build_update_sql(&self, args: &UpdateArgs) -> Result<(String, Vec<Value>)> {
+        let (sets, mut bind) =
+            build_set_clause(self.adapter.dialect, &args.data, &|n| self.ph(n))?;
         if sets.is_empty() {
-            return Ok(0);
+            return Ok((String::new(), Vec::new()));
         }
+        let w = self.build_where_with_offset(&args.r#where, bind.len())?;
         let mut sql = format!("UPDATE {} SET {}", self.quoted_table(), sets);
         if !w.is_empty() {
             sql.push_str(&format!(" WHERE {}", w.clause));
         }
-        let mut all = bind;
-        all.extend(w.args);
-        self.adapter.execute_raw(&sql, &all).await
+        bind.extend(w.args);
+        Ok((sql, bind))
+    }
+
+    /// Update rows matching `where` with `data`.
+    pub async fn update(&self, args: &UpdateArgs) -> Result<u64> {
+        let (sql, bind) = self.build_update_sql(args)?;
+        if sql.is_empty() {
+            return Ok(0);
+        }
+        self.adapter.execute_raw(&sql, &bind).await
     }
 
     /// Alias of `update` kept for API parity with the other adapters.
@@ -838,13 +854,14 @@ impl TableClient {
     /// Aggregations over matching rows.
     pub async fn aggregate(&self, args: &AggregateArgs) -> Result<RowMap> {
         let w = self.build_where(&args.r#where)?;
-        let mut select = String::from("COUNT(*) AS _count");
+        let d = self.adapter.dialect;
+        let mut select = format!("COUNT(*) AS {}", d.quote_identifier("_count"));
         for name in selected_aggregate_fields(&args.count) {
             if name != "_all" {
                 select.push_str(&format!(
-                    ", COUNT({}) AS _count_{}",
-                    self.adapter.dialect.quote_identifier(&name),
-                    name
+                    ", COUNT({}) AS {}",
+                    d.quote_identifier(&name),
+                    d.quote_identifier(&format!("_count_{}", name))
                 ));
             }
         }
@@ -855,12 +872,11 @@ impl TableClient {
             ("MAX", &args.max),
         ] {
             for name in selected_aggregate_fields(values) {
+                let agg_expr = format_aggregate_expr(d, agg, &name);
                 select.push_str(&format!(
-                    ", {}({}) AS _{}_{}",
-                    agg,
-                    self.adapter.dialect.quote_identifier(&name),
-                    agg.to_lowercase(),
-                    name
+                    ", {} AS {}",
+                    agg_expr,
+                    d.quote_identifier(&format!("_{}_{}", agg.to_lowercase(), name))
                 ));
             }
         }
@@ -892,18 +908,19 @@ impl TableClient {
             return Err("group_by requires at least one column".into());
         }
 
+        let d = self.adapter.dialect;
         let by_cols: Vec<String> = cols
             .iter()
-            .map(|c| self.adapter.dialect.quote_identifier(c))
+            .map(|c| d.quote_identifier(c))
             .collect();
         let mut select = by_cols.clone();
-        select.push("COUNT(*) AS _count".to_string());
+        select.push(format!("COUNT(*) AS {}", d.quote_identifier("_count")));
         for name in selected_aggregate_fields(&args.count) {
             if name != "_all" {
                 select.push(format!(
-                    "COUNT({}) AS _count_{}",
-                    self.adapter.dialect.quote_identifier(&name),
-                    name
+                    "COUNT({}) AS {}",
+                    d.quote_identifier(&name),
+                    d.quote_identifier(&format!("_count_{}", name))
                 ));
             }
         }
@@ -914,12 +931,11 @@ impl TableClient {
             ("MAX", &args.max),
         ] {
             for name in selected_aggregate_fields(values) {
+                let agg_expr = format_aggregate_expr(d, agg, &name);
                 select.push(format!(
-                    "{}({}) AS {}_{}",
-                    agg,
-                    self.adapter.dialect.quote_identifier(&name),
-                    agg.to_lowercase(),
-                    name
+                    "{} AS {}",
+                    agg_expr,
+                    d.quote_identifier(&format!("{}_{}", agg.to_lowercase(), name))
                 ));
             }
         }
@@ -1813,8 +1829,23 @@ fn split_relation_writes(model: &str, data: &RowMap) -> (RowMap, RowMap) {
     (scalars, rels)
 }
 
+/// Format an aggregate projection, casting PostgreSQL `AVG` from `NUMERIC` to `DOUBLE PRECISION`
+/// so `sqlx::any` decodes it as `f64` instead of dropping it as an unsupported numeric type.
+fn format_aggregate_expr(dialect: Dialect, agg: &str, column: &str) -> String {
+    let quoted = dialect.quote_identifier(column);
+    if dialect == Dialect::Postgres && agg == "AVG" {
+        format!("CAST(AVG({}) AS DOUBLE PRECISION)", quoted)
+    } else {
+        format!("{}({})", agg, quoted)
+    }
+}
+
 /// Builds `col = ph` pairs, expanding field operations such as `increment`.
-fn build_set_clause(data: &Value, ph: &dyn Fn(usize) -> String) -> Result<(String, Vec<Value>)> {
+fn build_set_clause(
+    dialect: Dialect,
+    data: &Value,
+    ph: &dyn Fn(usize) -> String,
+) -> Result<(String, Vec<Value>)> {
     let obj = match data {
         Value::Object(m) => m,
         Value::Null => return Ok((String::new(), Vec::new())),
@@ -1825,7 +1856,7 @@ fn build_set_clause(data: &Value, ph: &dyn Fn(usize) -> String) -> Result<(Strin
     let mut args: Vec<Value> = Vec::new();
 
     for (col, val) in obj {
-        let quoted = format!("[{}]", col);
+        let quoted = dialect.quote_identifier(col);
         match val {
             Value::Object(op) if op.contains_key("set") => {
                 args.push(op["set"].clone());
@@ -1950,12 +1981,37 @@ mod tests {
         // serde_json orders object keys, so the clause is deterministic
         // regardless of how the caller built the update payload.
         let (sets, args) = build_set_clause(
+            Dialect::Mssql,
             &json!({ "total": { "increment": 5 }, "name": { "set": "x" } }),
             &|n| format!("?{}", n),
         )
         .expect("set clause");
         assert_eq!(sets, "[name] = ?1, [total] = [total] + ?2");
         assert_eq!(args, vec![json!("x"), json!(5)]);
+
+        let (pg_sets, pg_args) = build_set_clause(
+            Dialect::Postgres,
+            &json!({ "total": { "increment": 5 }, "name": "Alice" }),
+            &|n| format!("${}", n),
+        )
+        .expect("postgres set clause");
+        assert_eq!(pg_sets, "\"name\" = $1, \"total\" = \"total\" + $2");
+        assert_eq!(pg_args, vec![json!("Alice"), json!(5)]);
+    }
+
+    #[tokio::test]
+    async fn postgres_update_numbers_where_after_set() {
+        let pool = AnyPool::connect_lazy("postgres://postgres:pw@localhost:5432/app")
+            .expect("lazy pg pool");
+        let client = An5Adapter::from_pool(pool, "postgres://postgres:pw@localhost:5432/app").table("User");
+        let (sql, bind) = client
+            .build_update_sql(&UpdateArgs {
+                data: json!({ "name": "Alice" }),
+                r#where: Some(json!({ "id": "u1" })),
+            })
+            .expect("update sql");
+        assert_eq!(sql, "UPDATE \"User\" SET \"name\" = $1 WHERE \"id\" = $2");
+        assert_eq!(bind, vec![json!("Alice"), json!("u1")]);
     }
 
     #[test]
