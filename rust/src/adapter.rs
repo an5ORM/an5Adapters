@@ -2001,16 +2001,18 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_update_numbers_where_after_set() {
+        let _guard = crate::base::metadata::TEST_METADATA_LOCK.lock().unwrap();
+        crate::base::set_adapter_metadata(AdapterMetadata::default());
         let pool = AnyPool::connect_lazy("postgres://postgres:pw@localhost:5432/app")
             .expect("lazy pg pool");
-        let client = An5Adapter::from_pool(pool, "postgres://postgres:pw@localhost:5432/app").table("User");
+        let client = An5Adapter::from_pool(pool, "postgres://postgres:pw@localhost:5432/app").table("Widget");
         let (sql, bind) = client
             .build_update_sql(&UpdateArgs {
                 data: json!({ "name": "Alice" }),
                 r#where: Some(json!({ "id": "u1" })),
             })
             .expect("update sql");
-        assert_eq!(sql, "UPDATE \"User\" SET \"name\" = $1 WHERE \"id\" = $2");
+        assert_eq!(sql, "UPDATE \"Widget\" SET \"name\" = $1 WHERE \"id\" = $2");
         assert_eq!(bind, vec![json!("Alice"), json!("u1")]);
     }
 
