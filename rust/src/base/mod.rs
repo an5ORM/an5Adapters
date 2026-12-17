@@ -10,7 +10,8 @@ pub mod where_builder;
 
 pub use dialect::{
     cosine_similarity, dot_product, euclidean_distance, normalize_connection_string,
-    normalize_postgres_connection_string, vector_distance, Dialect,
+    normalize_mysql_connection_string, normalize_postgres_connection_string, vector_distance,
+    Dialect,
 };
 pub use metadata::{
     add_table_override, get_fields_for_model, get_model_to_table, get_relations_for_model,

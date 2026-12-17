@@ -7,6 +7,7 @@
 pub enum Dialect {
     Mssql,
     Postgres,
+    Mysql,
     Sqlite,
 }
 
@@ -14,6 +15,13 @@ impl Dialect {
     /// Detect the dialect from a connection string.
     pub fn detect(conn_str: &str) -> Self {
         let l = conn_str.trim().to_lowercase();
+        if l.starts_with("mysql://")
+            || l.starts_with("mysql2://")
+            || l.starts_with("mariadb://")
+            || l.contains("port=3306")
+        {
+            return Dialect::Mysql;
+        }
         if l.starts_with("postgres://")
             || l.starts_with("postgresql://")
             || l.contains("port=5432")
@@ -44,11 +52,16 @@ impl Dialect {
             strip_wrapping(name, "[", "]").replace("]]", "]")
         } else if name.starts_with('"') && name.ends_with('"') {
             strip_wrapping(name, "\"", "\"").replace("\"\"", "\"")
-        } else { name.to_string() };
+        } else if name.starts_with('`') && name.ends_with('`') {
+            strip_wrapping(name, "`", "`").replace("``", "`")
+        } else {
+            name.to_string()
+        };
         match self {
             Dialect::Postgres | Dialect::Sqlite => {
                 format!("\"{}\"", raw.replace('"', "\"\""))
             }
+            Dialect::Mysql => format!("`{}`", raw.replace('`', "``")),
             Dialect::Mssql => format!("[{}]", raw.replace(']', "]]")),
         }
     }
@@ -65,21 +78,35 @@ impl Dialect {
                 if ch == close {
                     if chars.peek() == Some(&close) {
                         part.push(chars.next().unwrap());
-                    } else { closing = None; }
+                    } else {
+                        closing = None;
+                    }
                 }
-            } else if ch == '[' || ch == '"' {
-                closing = Some(if ch == '[' { ']' } else { '"' });
+            } else if ch == '[' || ch == '"' || ch == '`' {
+                closing = Some(if ch == '[' { ']' } else { ch });
                 part.push(ch);
             } else if ch == '.' {
                 parts.push(std::mem::take(&mut part));
-            } else { part.push(ch); }
+            } else {
+                part.push(ch);
+            }
         }
         parts.push(part);
-        if *self == Dialect::Sqlite && parts.len() == 2 {
-            let schema = strip_wrapping(strip_wrapping(parts[0].trim(), "[", "]"), "\"", "\"");
-            if schema.eq_ignore_ascii_case("dbo") { parts.remove(0); }
+        if matches!(self, Dialect::Sqlite | Dialect::Mysql) && parts.len() == 2 {
+            let schema = strip_wrapping(
+                strip_wrapping(strip_wrapping(parts[0].trim(), "[", "]"), "\"", "\""),
+                "`",
+                "`",
+            );
+            if schema.eq_ignore_ascii_case("dbo") {
+                parts.remove(0);
+            }
         }
-        parts.iter().map(|p| self.quote_identifier(p.trim())).collect::<Vec<_>>().join(".")
+        parts
+            .iter()
+            .map(|p| self.quote_identifier(p.trim()))
+            .collect::<Vec<_>>()
+            .join(".")
     }
 
     /// Positional placeholder: `$N` for Postgres, `?` otherwise.
@@ -100,7 +127,7 @@ impl Dialect {
 
     /// Dialects that use `LIMIT` / `OFFSET` instead of `TOP` / `FETCH NEXT`.
     pub fn supports_limit_offset(&self) -> bool {
-        matches!(self, Dialect::Postgres | Dialect::Sqlite)
+        matches!(self, Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite)
     }
 }
 
@@ -209,13 +236,30 @@ pub fn normalize_postgres_connection_string(conn_str: &str) -> String {
     uri
 }
 
+/// Normalize MySQL URIs (`mysql://`, `mysql2://`, `mariadb://`) into `mysql://`.
+pub fn normalize_mysql_connection_string(conn_str: &str) -> String {
+    let trimmed = conn_str.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("mysql2://") {
+        return format!("mysql://{}", &trimmed["mysql2://".len()..]);
+    }
+    if lower.starts_with("mariadb://") {
+        return format!("mysql://{}", &trimmed["mariadb://".len()..]);
+    }
+    trimmed.to_string()
+}
+
 /// Normalize a database connection string according to its detected dialect.
 pub fn normalize_connection_string(conn_str: &str) -> String {
     let trimmed = conn_str.trim();
-    if Dialect::detect(trimmed) == Dialect::Postgres {
-        return normalize_postgres_connection_string(trimmed);
+    match Dialect::detect(trimmed) {
+        Dialect::Postgres => normalize_postgres_connection_string(trimmed),
+        Dialect::Mysql => normalize_mysql_connection_string(trimmed),
+        _ => trimmed.to_string(),
     }
-    trimmed.to_string()
 }
 
 /// Cosine similarity between two vectors (1.0 = identical direction).
@@ -265,10 +309,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn converts_generated_table_names_for_sqlite() {
+    fn converts_generated_table_names_for_sqlite_and_mysql() {
         assert_eq!(Dialect::Sqlite.quote_table("[dbo].[users]"), "\"users\"");
         assert_eq!(Dialect::Sqlite.quote_table("[main].[users]"), "\"main\".\"users\"");
         assert_eq!(Dialect::Sqlite.quote_table("[dot.name]"), "\"dot.name\"");
+        assert_eq!(Dialect::Mysql.quote_table("[dbo].[users]"), "`users`");
+        assert_eq!(Dialect::Mysql.quote_table("app.users"), "`app`.`users`");
+        assert_eq!(Dialect::Mysql.quote_table("`a``b`"), "`a``b`");
         assert_eq!(Dialect::Postgres.quote_table("[dbo].[a]]b]"), "\"dbo\".\"a]b\"");
         assert_eq!(Dialect::Mssql.quote_table("[dbo].[a]]b]"), "[dbo].[a]]b]");
     }
@@ -278,6 +325,14 @@ mod tests {
         assert_eq!(
             Dialect::detect("postgres://localhost/db"),
             Dialect::Postgres
+        );
+        assert_eq!(
+            Dialect::detect("mysql://root:pw@localhost:3306/app"),
+            Dialect::Mysql
+        );
+        assert_eq!(
+            Dialect::detect("mysql2://localhost/app"),
+            Dialect::Mysql
         );
         assert_eq!(
             Dialect::detect("Host=db.internal;Database=app;Username=alice;Password=secret"),
@@ -291,10 +346,14 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_postgres_connection_strings() {
+    fn normalizes_connection_strings() {
         assert_eq!(
             normalize_connection_string("postgresql://postgres:pw@localhost:5432/an5_ci"),
             "postgres://postgres:pw@localhost:5432/an5_ci"
+        );
+        assert_eq!(
+            normalize_connection_string("mysql2://root:pw@localhost:3306/an5_ci"),
+            "mysql://root:pw@localhost:3306/an5_ci"
         );
         assert_eq!(
             normalize_postgres_connection_string(
@@ -308,17 +367,21 @@ mod tests {
     fn quotes_identifiers_per_dialect() {
         assert_eq!(Dialect::Mssql.quote_identifier("id"), "[id]");
         assert_eq!(Dialect::Postgres.quote_identifier("id"), "\"id\"");
+        assert_eq!(Dialect::Mysql.quote_identifier("id"), "`id`");
+        assert_eq!(Dialect::Mysql.quote_identifier("a`b"), "`a``b`");
     }
 
     #[test]
     fn keeps_generator_quoted_table() {
         assert_eq!(Dialect::Mssql.quote_table("[dbo].[User]"), "[dbo].[User]");
         assert_eq!(Dialect::Postgres.quote_table("dbo.users"), "\"dbo\".\"users\"");
+        assert_eq!(Dialect::Mysql.quote_table("`dbo`.`users`"), "`users`");
     }
 
     #[test]
     fn placeholders_per_dialect() {
         assert_eq!(Dialect::Postgres.placeholder(2), "$2");
+        assert_eq!(Dialect::Mysql.placeholder(2), "?");
         assert_eq!(Dialect::Mssql.placeholder(2), "?");
     }
 

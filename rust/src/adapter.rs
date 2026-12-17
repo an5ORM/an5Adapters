@@ -604,10 +604,8 @@ impl TableClient {
                 push_clauses(&mut sql, &w, &order, "");
                 if args.take > 0 {
                     sql.push_str(&format!(" LIMIT {}", args.take));
-                } else if d == Dialect::Sqlite {
-                    sql.push_str(" LIMIT -1");
                 } else {
-                    sql.push_str(" LIMIT ALL");
+                    sql.push_str(skip_only_limit_clause(d));
                 }
                 sql.push_str(&format!(" OFFSET {}", args.skip));
             }
@@ -701,9 +699,33 @@ impl TableClient {
             args.push(v.clone());
         }
 
+        if self.adapter.dialect == Dialect::Mysql {
+            let sql = format!(
+                "INSERT INTO {} ({}) VALUES ({})",
+                self.quoted_table(),
+                cols.join(", "),
+                placeholders.join(", ")
+            );
+            self.adapter.execute_raw(&sql, &args).await?;
+            if let Some(pk_where) = primary_key_filter(&self.table_name, &scalars) {
+                if let Ok(Some(row)) = self
+                    .find_first(&FindManyArgs {
+                        r#where: Some(pk_where),
+                        take: 1,
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    return Ok(row);
+                }
+            }
+            return Ok(scalars);
+        }
+
         let returning = match self.adapter.dialect {
             Dialect::Mssql => " OUTPUT INSERTED.*",
             Dialect::Postgres | Dialect::Sqlite => " RETURNING *",
+            Dialect::Mysql => "",
         };
         let sql = format!(
             "INSERT INTO {} ({}) VALUES ({}){}",
@@ -891,7 +913,12 @@ impl TableClient {
             sql.push_str(&format!(" WHERE {}", w.clause));
         }
         let rows = self.adapter.query_raw(&sql, &w.args).await?;
-        Ok(rows.into_iter().next().unwrap_or_default())
+        let mut row = rows.into_iter().next().unwrap_or_default();
+        if d == Dialect::Mysql {
+            let sum_fields = selected_aggregate_fields(&args.sum);
+            normalize_mysql_sum_fields(&mut row, &sum_fields, "_sum_");
+        }
+        Ok(row)
     }
 
     /// Group rows by one or more columns.
@@ -976,11 +1003,7 @@ impl TableClient {
                 if args.take > 0 {
                     sql.push_str(&format!(" LIMIT {}", args.take));
                 } else if skip > 0 {
-                    sql.push_str(if d == Dialect::Sqlite {
-                        " LIMIT -1"
-                    } else {
-                        " LIMIT ALL"
-                    });
+                    sql.push_str(skip_only_limit_clause(d));
                 }
                 if skip > 0 {
                     sql.push_str(&format!(" OFFSET {}", skip));
@@ -993,7 +1016,14 @@ impl TableClient {
             }
         }
 
-        self.adapter.query_raw(&sql, &w.args).await
+        let mut rows = self.adapter.query_raw(&sql, &w.args).await?;
+        if self.adapter.dialect == Dialect::Mysql {
+            let sum_fields = selected_aggregate_fields(&args.sum);
+            for row in &mut rows {
+                normalize_mysql_sum_fields(row, &sum_fields, "sum_");
+            }
+        }
+        Ok(rows)
     }
 
     /// The `VECTOR(n)` columns of this model, from the generated metadata.
@@ -1230,7 +1260,7 @@ impl TableClient {
                     self.nolock()
                 ))
             }
-            Dialect::Sqlite => None,
+            Dialect::Sqlite | Dialect::Mysql => None,
         };
 
         // SQLite has no vector operator, so the ranking is built from the
@@ -1829,12 +1859,54 @@ fn split_relation_writes(model: &str, data: &RowMap) -> (RowMap, RowMap) {
     (scalars, rels)
 }
 
-/// Format an aggregate projection, casting PostgreSQL `AVG` from `NUMERIC` to `DOUBLE PRECISION`
-/// so `sqlx::any` decodes it as `f64` instead of dropping it as an unsupported numeric type.
+fn skip_only_limit_clause(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Sqlite => " LIMIT -1",
+        Dialect::Mysql => " LIMIT 18446744073709551615",
+        _ => " LIMIT ALL",
+    }
+}
+
+fn primary_key_filter(model: &str, scalars: &RowMap) -> Option<Value> {
+    if let Some(Value::Object(fields)) = get_fields_for_model(model) {
+        for (name, def) in fields {
+            if def.get("isId").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if let Some(v) = scalars.get(&name).filter(|v| !v.is_null()) {
+                    return Some(serde_json::json!({ name: v }));
+                }
+            }
+        }
+    }
+    scalars
+        .get("id")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::json!({ "id": v }))
+}
+
+fn normalize_mysql_sum_fields(row: &mut RowMap, sum_fields: &[String], prefix: &str) {
+    const MAX_SAFE_INT: f64 = 9_007_199_254_740_992.0;
+    for field in sum_fields {
+        let key = format!("{}{}", prefix, field);
+        if let Some(Value::Number(num)) = row.get(&key) {
+            if num.as_i64().is_none() {
+                if let Some(f) = num.as_f64() {
+                    if f.is_finite() && f.fract() == 0.0 && f.abs() <= MAX_SAFE_INT {
+                        row.insert(key, Value::Number((f as i64).into()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Format an aggregate projection, casting PostgreSQL `AVG` and MySQL `AVG`/`SUM`
+/// from DECIMAL/NUMERIC to DOUBLE PRECISION / DOUBLE so `sqlx::any` decodes them cleanly.
 fn format_aggregate_expr(dialect: Dialect, agg: &str, column: &str) -> String {
     let quoted = dialect.quote_identifier(column);
     if dialect == Dialect::Postgres && agg == "AVG" {
         format!("CAST(AVG({}) AS DOUBLE PRECISION)", quoted)
+    } else if dialect == Dialect::Mysql && (agg == "AVG" || agg == "SUM") {
+        format!("CAST({}({}) AS DOUBLE)", agg, quoted)
     } else {
         format!("{}({})", agg, quoted)
     }
@@ -2014,6 +2086,39 @@ mod tests {
             .expect("update sql");
         assert_eq!(sql, "UPDATE \"Widget\" SET \"name\" = $1 WHERE \"id\" = $2");
         assert_eq!(bind, vec![json!("Alice"), json!("u1")]);
+    }
+
+    #[tokio::test]
+    async fn mysql_update_and_aggregate_sql() {
+        let _guard = crate::base::metadata::TEST_METADATA_LOCK.lock().unwrap();
+        crate::base::set_adapter_metadata(AdapterMetadata::default());
+        let pool = AnyPool::connect_lazy("mysql://root:pw@localhost:3306/app")
+            .expect("lazy mysql pool");
+        let client = An5Adapter::from_pool(pool, "mysql://root:pw@localhost:3306/app").table("Widget");
+        let (sql, bind) = client
+            .build_update_sql(&UpdateArgs {
+                data: json!({ "name": "Alice" }),
+                r#where: Some(json!({ "id": "u1" })),
+            })
+            .expect("update sql");
+        assert_eq!(sql, "UPDATE `Widget` SET `name` = ? WHERE `id` = ?");
+        assert_eq!(bind, vec![json!("Alice"), json!("u1")]);
+        assert_eq!(skip_only_limit_clause(Dialect::Mysql), " LIMIT 18446744073709551615");
+        assert_eq!(
+            format_aggregate_expr(Dialect::Mysql, "AVG", "total"),
+            "CAST(AVG(`total`) AS DOUBLE)"
+        );
+        assert_eq!(
+            format_aggregate_expr(Dialect::Mysql, "SUM", "total"),
+            "CAST(SUM(`total`) AS DOUBLE)"
+        );
+        let mut agg_row = json!({ "_sum_total": 390.0, "_avg_total": 97.5 })
+            .as_object()
+            .unwrap()
+            .clone();
+        normalize_mysql_sum_fields(&mut agg_row, &["total".to_string()], "_sum_");
+        assert_eq!(agg_row["_sum_total"].as_i64(), Some(390));
+        assert!((agg_row["_avg_total"].as_f64().unwrap() - 97.5).abs() < 1e-6);
     }
 
     #[test]

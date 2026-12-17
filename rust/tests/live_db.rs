@@ -1,10 +1,10 @@
-//! Live PostgreSQL integration test suite for the Rust adapter.
+//! Live PostgreSQL and MySQL integration test suite for the Rust adapter.
 //!
-//! Runs against `POSTGRES_DATABASE_URL` when set (or fails when `REQUIRE_LIVE_DB=1`
-//! without a connection string). Exercises real PostgreSQL 16 SQL execution across
-//! CRUD, multi-param UPDATE/UPSERT, mode="insensitive", aggregates/AVG casting,
-//! group_by + having, correlated EXISTS relation filters, eager includes, views,
-//! and transactions.
+//! Runs against `POSTGRES_DATABASE_URL` and `MYSQL_DATABASE_URL` when set (or fails
+//! when `REQUIRE_LIVE_DB=1` without a connection string). Exercises real PostgreSQL 16
+//! and MySQL 8.4 SQL execution across CRUD, multi-param UPDATE/UPSERT, mode="insensitive",
+//! aggregates/AVG/SUM casting, group_by + having, correlated EXISTS relation filters,
+//! eager includes, views, and transactions.
 
 use an5_adapters::{
     normalize_connection_string, AdapterMetadata, AggregateArgs, An5Adapter, CountArgs,
@@ -25,31 +25,26 @@ fn ensure_drivers() {
     });
 }
 
-fn live_postgres_url() -> Option<String> {
-    let url = std::env::var("POSTGRES_DATABASE_URL").unwrap_or_default();
+fn live_db_url(env_key: &str) -> Option<String> {
+    let url = std::env::var(env_key).unwrap_or_default();
     let trimmed = url.trim().to_string();
     if trimmed.is_empty() {
         if std::env::var("REQUIRE_LIVE_DB").as_deref() == Ok("1") {
-            panic!("REQUIRE_LIVE_DB=1 requires POSTGRES_DATABASE_URL to be set");
+            panic!("REQUIRE_LIVE_DB=1 requires {env_key} to be set");
         }
         return None;
     }
     Some(trimmed)
 }
 
-#[tokio::test]
-async fn live_postgres_adapter_integration() {
-    let Some(pg_url) = live_postgres_url() else {
-        eprintln!("live_db(rust): skipping (POSTGRES_DATABASE_URL not set)");
-        return;
-    };
+async fn run_live_adapter_suite(expected_dialect: Dialect, db_url: &str, label: &str) {
     ensure_drivers();
     let _guard = METADATA_GUARD.lock().await;
 
-    let adapter = An5Adapter::connect(&pg_url)
+    let adapter = An5Adapter::connect(db_url)
         .await
-        .expect("connect to live PostgreSQL");
-    assert_eq!(adapter.dialect(), Dialect::Postgres);
+        .unwrap_or_else(|e| panic!("connect to live {label}: {e}"));
+    assert_eq!(adapter.dialect(), expected_dialect);
     adapter.connect_check().await.expect("connect_check");
 
     let nanos = SystemTime::now()
@@ -63,41 +58,27 @@ async fn live_postgres_adapter_integration() {
     let orders_tbl = format!("an5_rust_orders_{suffix}");
     let published_view = format!("an5_rust_published_{suffix}");
 
-    adapter
-        .execute_raw(
-            &format!("CREATE TABLE \"{users_tbl}\" (\"id\" TEXT PRIMARY KEY, \"email\" TEXT NOT NULL UNIQUE, \"name\" TEXT, \"age\" INTEGER NOT NULL DEFAULT 0)"),
-            &[],
-        )
-        .await
-        .expect("create users");
-    adapter
-        .execute_raw(
-            &format!("CREATE TABLE \"{profiles_tbl}\" (\"id\" TEXT PRIMARY KEY, \"userId\" TEXT NOT NULL UNIQUE, \"bio\" TEXT)"),
-            &[],
-        )
-        .await
-        .expect("create profiles");
-    adapter
-        .execute_raw(
-            &format!("CREATE TABLE \"{posts_tbl}\" (\"id\" TEXT PRIMARY KEY, \"authorId\" TEXT NOT NULL, \"title\" TEXT NOT NULL, \"published\" BOOLEAN NOT NULL DEFAULT FALSE, \"likes\" INTEGER NOT NULL DEFAULT 0)"),
-            &[],
-        )
-        .await
-        .expect("create posts");
-    adapter
-        .execute_raw(
-            &format!("CREATE TABLE \"{orders_tbl}\" (\"id\" TEXT PRIMARY KEY, \"userId\" TEXT NOT NULL, \"total\" INTEGER NOT NULL, \"createdAt\" TEXT)"),
-            &[],
-        )
-        .await
-        .expect("create orders");
-    adapter
-        .execute_raw(
-            &format!("CREATE VIEW \"{published_view}\" AS SELECT \"id\", \"title\", \"authorId\" FROM \"{posts_tbl}\" WHERE \"published\" = TRUE"),
-            &[],
-        )
-        .await
-        .expect("create view");
+    let q = |ident: &str| expected_dialect.quote_identifier(ident);
+    let ddl = if expected_dialect == Dialect::Mysql {
+        vec![
+            format!("CREATE TABLE {} ({} VARCHAR(191) PRIMARY KEY, {} VARCHAR(191) NOT NULL UNIQUE, {} VARCHAR(191), {} INT NOT NULL DEFAULT 0)", q(&users_tbl), q("id"), q("email"), q("name"), q("age")),
+            format!("CREATE TABLE {} ({} VARCHAR(191) PRIMARY KEY, {} VARCHAR(191) NOT NULL UNIQUE, {} TEXT)", q(&profiles_tbl), q("id"), q("userId"), q("bio")),
+            format!("CREATE TABLE {} ({} VARCHAR(191) PRIMARY KEY, {} VARCHAR(191) NOT NULL, {} VARCHAR(191) NOT NULL, {} BOOLEAN NOT NULL DEFAULT FALSE, {} INT NOT NULL DEFAULT 0)", q(&posts_tbl), q("id"), q("authorId"), q("title"), q("published"), q("likes")),
+            format!("CREATE TABLE {} ({} VARCHAR(191) PRIMARY KEY, {} VARCHAR(191) NOT NULL, {} INT NOT NULL, {} VARCHAR(64))", q(&orders_tbl), q("id"), q("userId"), q("total"), q("createdAt")),
+            format!("CREATE VIEW {} AS SELECT {}, {}, {} FROM {} WHERE {} = TRUE", q(&published_view), q("id"), q("title"), q("authorId"), q(&posts_tbl), q("published")),
+        ]
+    } else {
+        vec![
+            format!("CREATE TABLE {} ({} TEXT PRIMARY KEY, {} TEXT NOT NULL UNIQUE, {} TEXT, {} INTEGER NOT NULL DEFAULT 0)", q(&users_tbl), q("id"), q("email"), q("name"), q("age")),
+            format!("CREATE TABLE {} ({} TEXT PRIMARY KEY, {} TEXT NOT NULL UNIQUE, {} TEXT)", q(&profiles_tbl), q("id"), q("userId"), q("bio")),
+            format!("CREATE TABLE {} ({} TEXT PRIMARY KEY, {} TEXT NOT NULL, {} TEXT NOT NULL, {} BOOLEAN NOT NULL DEFAULT FALSE, {} INTEGER NOT NULL DEFAULT 0)", q(&posts_tbl), q("id"), q("authorId"), q("title"), q("published"), q("likes")),
+            format!("CREATE TABLE {} ({} TEXT PRIMARY KEY, {} TEXT NOT NULL, {} INTEGER NOT NULL, {} TEXT)", q(&orders_tbl), q("id"), q("userId"), q("total"), q("createdAt")),
+            format!("CREATE VIEW {} AS SELECT {}, {}, {} FROM {} WHERE {} = TRUE", q(&published_view), q("id"), q("title"), q("authorId"), q(&posts_tbl), q("published")),
+        ]
+    };
+    for stmt in ddl {
+        adapter.execute_raw(&stmt, &[]).await.expect("create test schema object");
+    }
 
     adapter.set_metadata(AdapterMetadata {
         model_to_table: HashMap::from([
@@ -213,9 +194,13 @@ async fn live_postgres_adapter_integration() {
         .await
         .expect("create_many users");
 
-    // Verify ADO-style PostgreSQL normalization + connection reuse
-    let normalized_uri = normalize_connection_string(&pg_url);
-    assert!(normalized_uri.starts_with("postgres://"));
+    // Verify connection string normalization
+    let normalized_uri = normalize_connection_string(db_url);
+    if expected_dialect == Dialect::Postgres {
+        assert!(normalized_uri.starts_with("postgres://"));
+    } else if expected_dialect == Dialect::Mysql {
+        assert!(normalized_uri.starts_with("mysql://"));
+    }
     let ado_example = "Host=db.internal;Port=5432;Database=app;Username=alice;Password=s@cret;SSL Mode=Require";
     assert_eq!(
         normalize_connection_string(ado_example),
@@ -517,16 +502,19 @@ async fn live_postgres_adapter_integration() {
     );
 
     // Transaction rollback + commit
-    let users_tbl_rb = users_tbl.clone();
+    let rb_sql = format!(
+        "INSERT INTO {} ({}, {}, {}, {}) VALUES ('u-rb', 'rb@example.com', 'Rollback', 1)",
+        q(&users_tbl),
+        q("id"),
+        q("email"),
+        q("name"),
+        q("age")
+    );
     let rb_res: Result<(), Box<dyn std::error::Error + Send + Sync>> = adapter
         .transaction(move |conn| {
-            let tbl = users_tbl_rb.clone();
+            let sql = rb_sql.clone();
             Box::pin(async move {
-                sqlx::query(&format!(
-                    "INSERT INTO \"{tbl}\" (\"id\", \"email\", \"name\", \"age\") VALUES ('u-rb', 'rb@example.com', 'Rollback', 1)"
-                ))
-                .execute(&mut *conn)
-                .await?;
+                sqlx::query(&sql).execute(&mut *conn).await?;
                 Err("intentional rollback".into())
             })
         })
@@ -542,16 +530,19 @@ async fn live_postgres_adapter_integration() {
         0
     );
 
-    let users_tbl_ok = users_tbl.clone();
+    let ok_sql = format!(
+        "INSERT INTO {} ({}, {}, {}, {}) VALUES ('u-tx', 'tx@example.com', 'Committed', 99)",
+        q(&users_tbl),
+        q("id"),
+        q("email"),
+        q("name"),
+        q("age")
+    );
     adapter
         .transaction(move |conn| {
-            let tbl = users_tbl_ok.clone();
+            let sql = ok_sql.clone();
             Box::pin(async move {
-                sqlx::query(&format!(
-                    "INSERT INTO \"{tbl}\" (\"id\", \"email\", \"name\", \"age\") VALUES ('u-tx', 'tx@example.com', 'Committed', 99)"
-                ))
-                .execute(&mut *conn)
-                .await?;
+                sqlx::query(&sql).execute(&mut *conn).await?;
                 Ok(())
             })
         })
@@ -569,13 +560,31 @@ async fn live_postgres_adapter_integration() {
 
     // Clean up temporary database objects
     let _ = adapter
-        .execute_raw(&format!("DROP VIEW IF EXISTS \"{published_view}\""), &[])
+        .execute_raw(&format!("DROP VIEW IF EXISTS {}", q(&published_view)), &[])
         .await;
     for tbl in [&orders_tbl, &posts_tbl, &profiles_tbl, &users_tbl] {
         let _ = adapter
-            .execute_raw(&format!("DROP TABLE IF EXISTS \"{tbl}\""), &[])
+            .execute_raw(&format!("DROP TABLE IF EXISTS {}", q(tbl)), &[])
             .await;
     }
     let _ = adapter.disconnect().await;
-    eprintln!("live_db(rust): live PostgreSQL adapter checks passed");
+    eprintln!("live_db(rust): live {label} adapter checks passed");
+}
+
+#[tokio::test]
+async fn live_postgres_adapter_integration() {
+    let Some(pg_url) = live_db_url("POSTGRES_DATABASE_URL") else {
+        eprintln!("live_db(rust): skipping PostgreSQL (POSTGRES_DATABASE_URL not set)");
+        return;
+    };
+    run_live_adapter_suite(Dialect::Postgres, &pg_url, "PostgreSQL").await;
+}
+
+#[tokio::test]
+async fn live_mysql_adapter_integration() {
+    let Some(mysql_url) = live_db_url("MYSQL_DATABASE_URL") else {
+        eprintln!("live_db(rust): skipping MySQL (MYSQL_DATABASE_URL not set)");
+        return;
+    };
+    run_live_adapter_suite(Dialect::Mysql, &mysql_url, "MySQL").await;
 }

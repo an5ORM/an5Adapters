@@ -17,7 +17,7 @@ const root = path.join(__dirname, '..');
 const rustDir = path.join(root, 'rust');
 const liveOnly = process.argv.includes('--live-only');
 const requireLive = process.env.REQUIRE_LIVE_DB === '1';
-const hasLiveUrl = Boolean(process.env.POSTGRES_DATABASE_URL);
+const hasLiveUrl = Boolean(process.env.POSTGRES_DATABASE_URL || process.env.MYSQL_DATABASE_URL);
 
 function structuralCheck() {
   const lib = fs.readFileSync(path.join(rustDir, 'src', 'lib.rs'), 'utf8');
