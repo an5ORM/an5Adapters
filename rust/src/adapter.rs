@@ -384,14 +384,14 @@ impl An5Adapter {
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'c>>,
     {
         let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN").execute(&mut *conn).await?;
+        sqlx::raw_sql("BEGIN").execute(&mut *conn).await?;
         match f(&mut conn).await {
             Ok(v) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                sqlx::raw_sql("COMMIT").execute(&mut *conn).await?;
                 Ok(v)
             }
             Err(e) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
                 Err(e)
             }
         }
