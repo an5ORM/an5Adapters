@@ -571,18 +571,11 @@ impl TableClient {
             .unwrap_or_default();
 
         let (cols, has_rel_select) = selected_fields(&self.table_name, args.select.as_ref());
-        let cols = if !cols.is_empty() && !has_rel_select && args.include.is_none() {
-            cols
-                .iter()
-                .map(|c| self.adapter.dialect.quote_identifier(c))
-                .collect::<Vec<_>>()
-                .join(", ")
-        } else {
-            "*".to_string()
-        };
+        let explicit_select = !cols.is_empty() && !has_rel_select && args.include.is_none();
+        let d = self.adapter.dialect;
+        let cols = build_select_projection(&self.table_name, d, &cols, !explicit_select);
 
         let mut sql;
-        let d = self.adapter.dialect;
         match (args.take > 0, args.skip > 0) {
             (true, false) if d.supports_limit_offset() => {
                 sql = format!("SELECT {} FROM {}", cols, self.quoted_table());
@@ -627,6 +620,9 @@ impl TableClient {
         }
 
         let mut rows = self.adapter.query_raw(&sql, &w.args).await?;
+        if d == Dialect::Mysql {
+            normalize_mysql_boolean_rows(&self.table_name, &mut rows);
+        }
 
         if let Some(sel) = &args.select {
             if has_rel_select {
@@ -940,7 +936,10 @@ impl TableClient {
             .iter()
             .map(|c| d.quote_identifier(c))
             .collect();
-        let mut select = by_cols.clone();
+        let mut select: Vec<String> = cols
+            .iter()
+            .map(|c| format_select_expr(&self.table_name, d, c))
+            .collect();
         select.push(format!("COUNT(*) AS {}", d.quote_identifier("_count")));
         for name in selected_aggregate_fields(&args.count) {
             if name != "_all" {
@@ -1017,11 +1016,15 @@ impl TableClient {
         }
 
         let mut rows = self.adapter.query_raw(&sql, &w.args).await?;
+        if d == Dialect::Mysql {
+            normalize_mysql_boolean_rows(&self.table_name, &mut rows);
+        }
         if self.adapter.dialect == Dialect::Mysql {
             let sum_fields = selected_aggregate_fields(&args.sum);
             for row in &mut rows {
                 normalize_mysql_sum_fields(row, &sum_fields, "sum_");
             }
+            normalize_mysql_boolean_rows(&self.table_name, &mut rows);
         }
         Ok(rows)
     }
@@ -1859,6 +1862,101 @@ fn split_relation_writes(model: &str, data: &RowMap) -> (RowMap, RowMap) {
     (scalars, rels)
 }
 
+fn is_boolean_field_def(def: &Value) -> bool {
+    let ts = def
+        .get("ts")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('?')
+        .to_ascii_lowercase();
+    if matches!(ts.as_str(), "boolean" | "bool") {
+        return true;
+    }
+    let sql = def
+        .get("sql")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(sql.as_str(), "boolean" | "bool" | "bit" | "tinyint")
+}
+
+fn is_boolean_column(model: &str, column: &str) -> bool {
+    let Some(Value::Object(fields)) = get_fields_for_model(model) else {
+        return false;
+    };
+    fields
+        .get(column)
+        .map(is_boolean_field_def)
+        .unwrap_or(false)
+}
+
+fn format_select_expr(model: &str, dialect: Dialect, column: &str) -> String {
+    let quoted = dialect.quote_identifier(column);
+    if dialect == Dialect::Mysql && is_boolean_column(model, column) {
+        format!("CAST({} AS SIGNED) AS {}", quoted, quoted)
+    } else {
+        quoted
+    }
+}
+
+fn build_select_projection(
+    model: &str,
+    dialect: Dialect,
+    cols: &[String],
+    keep_all: bool,
+) -> String {
+    if !cols.is_empty() && !keep_all {
+        return cols
+            .iter()
+            .map(|c| format_select_expr(model, dialect, c))
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    if dialect == Dialect::Mysql {
+        if let Some(Value::Object(fields)) = get_fields_for_model(model) {
+            if !fields.is_empty() && fields.values().any(is_boolean_field_def) {
+                return fields
+                    .keys()
+                    .map(|c| format_select_expr(model, dialect, c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+            }
+        }
+    }
+    "*".to_string()
+}
+
+fn normalize_mysql_boolean_rows(model: &str, rows: &mut [RowMap]) {
+    if rows.is_empty() {
+        return;
+    }
+    let Some(Value::Object(fields)) = get_fields_for_model(model) else {
+        return;
+    };
+    let bool_cols: Vec<String> = fields
+        .iter()
+        .filter(|(_, def)| is_boolean_field_def(def))
+        .map(|(name, _)| name.clone())
+        .collect();
+    if bool_cols.is_empty() {
+        return;
+    }
+    for row in rows {
+        for col in &bool_cols {
+            if let Some(Value::Number(num)) = row.get(col) {
+                if let Some(i) = num.as_i64() {
+                    row.insert(col.clone(), Value::Bool(i != 0));
+                }
+            }
+        }
+    }
+}
+
 fn skip_only_limit_clause(dialect: Dialect) -> &'static str {
     match dialect {
         Dialect::Sqlite => " LIMIT -1",
@@ -2119,6 +2217,29 @@ mod tests {
         normalize_mysql_sum_fields(&mut agg_row, &["total".to_string()], "_sum_");
         assert_eq!(agg_row["_sum_total"].as_i64(), Some(390));
         assert!((agg_row["_avg_total"].as_f64().unwrap() - 97.5).abs() < 1e-6);
+
+        crate::base::set_adapter_metadata(AdapterMetadata {
+            model_fields: HashMap::from([(
+                "Post".to_string(),
+                json!({
+                    "id": { "ts": "string", "isId": true },
+                    "published": { "ts": "boolean" },
+                    "title": { "ts": "string" }
+                }),
+            )]),
+            ..Default::default()
+        });
+        assert_eq!(
+            build_select_projection("Post", Dialect::Mysql, &[], true),
+            "`id`, CAST(`published` AS SIGNED) AS `published`, `title`"
+        );
+        assert_eq!(
+            build_select_projection("NoSuchModel", Dialect::Mysql, &[], true),
+            "*"
+        );
+        let mut rows = vec![json!({ "id": "p1", "published": 1 }).as_object().unwrap().clone()];
+        normalize_mysql_boolean_rows("Post", &mut rows);
+        assert_eq!(rows[0]["published"], Value::Bool(true));
     }
 
     #[test]

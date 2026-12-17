@@ -385,6 +385,7 @@ async fn run_live_adapter_suite(expected_dialect: Dialect, db_url: &str, label: 
         .await
         .expect("to-one author.is + include");
     assert_eq!(alice_posts.len(), 3);
+    assert_eq!(alice_posts[0]["published"].as_bool(), Some(true));
     assert_eq!(
         alice_posts[0]["author"]["name"].as_str(),
         Some("Alice")
