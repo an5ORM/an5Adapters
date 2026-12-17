@@ -621,7 +621,7 @@ impl TableClient {
 
         let mut rows = self.adapter.query_raw(&sql, &w.args).await?;
         if d == Dialect::Mysql {
-            normalize_mysql_boolean_rows(&self.table_name, &mut rows);
+            normalize_mysql_rows(&self.table_name, &mut rows);
         }
 
         if let Some(sel) = &args.select {
@@ -1017,14 +1017,14 @@ impl TableClient {
 
         let mut rows = self.adapter.query_raw(&sql, &w.args).await?;
         if d == Dialect::Mysql {
-            normalize_mysql_boolean_rows(&self.table_name, &mut rows);
+            normalize_mysql_rows(&self.table_name, &mut rows);
         }
         if self.adapter.dialect == Dialect::Mysql {
             let sum_fields = selected_aggregate_fields(&args.sum);
             for row in &mut rows {
                 normalize_mysql_sum_fields(row, &sum_fields, "sum_");
             }
-            normalize_mysql_boolean_rows(&self.table_name, &mut rows);
+            normalize_mysql_rows(&self.table_name, &mut rows);
         }
         Ok(rows)
     }
@@ -1931,7 +1931,33 @@ fn build_select_projection(
     "*".to_string()
 }
 
-fn normalize_mysql_boolean_rows(model: &str, rows: &mut [RowMap]) {
+fn is_string_field_def(def: &Value) -> bool {
+    let ts = def
+        .get("ts")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('?')
+        .to_ascii_lowercase();
+    if ts == "string" {
+        return true;
+    }
+    let sql = def
+        .get("sql")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        sql.as_str(),
+        "text" | "tinytext" | "mediumtext" | "longtext" | "varchar" | "nvarchar" | "char" | "nchar"
+    )
+}
+
+fn normalize_mysql_rows(model: &str, rows: &mut [RowMap]) {
     if rows.is_empty() {
         return;
     }
@@ -1943,7 +1969,12 @@ fn normalize_mysql_boolean_rows(model: &str, rows: &mut [RowMap]) {
         .filter(|(_, def)| is_boolean_field_def(def))
         .map(|(name, _)| name.clone())
         .collect();
-    if bool_cols.is_empty() {
+    let string_cols: Vec<String> = fields
+        .iter()
+        .filter(|(_, def)| is_string_field_def(def))
+        .map(|(name, _)| name.clone())
+        .collect();
+    if bool_cols.is_empty() && string_cols.is_empty() {
         return;
     }
     for row in rows {
@@ -1951,6 +1982,15 @@ fn normalize_mysql_boolean_rows(model: &str, rows: &mut [RowMap]) {
             if let Some(Value::Number(num)) = row.get(col) {
                 if let Some(i) = num.as_i64() {
                     row.insert(col.clone(), Value::Bool(i != 0));
+                }
+            }
+        }
+        for col in &string_cols {
+            if let Some(raw) = row.get(col) {
+                if let Some(bytes) = blob_bytes(raw) {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        row.insert(col.clone(), Value::String(text));
+                    }
                 }
             }
         }
@@ -2237,9 +2277,13 @@ mod tests {
             build_select_projection("NoSuchModel", Dialect::Mysql, &[], true),
             "*"
         );
-        let mut rows = vec![json!({ "id": "p1", "published": 1 }).as_object().unwrap().clone()];
-        normalize_mysql_boolean_rows("Post", &mut rows);
+        let mut rows = vec![json!({ "id": "p1", "published": 1, "title": blob_value(b"Author bio") })
+            .as_object()
+            .unwrap()
+            .clone()];
+        normalize_mysql_rows("Post", &mut rows);
         assert_eq!(rows[0]["published"], Value::Bool(true));
+        assert_eq!(rows[0]["title"], Value::String("Author bio".to_string()));
     }
 
     #[test]
