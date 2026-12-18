@@ -511,13 +511,14 @@ object An5Smoke {
 
     private fun liveDatabases(liveOnly: Boolean) {
         val pgUrl = System.getenv("POSTGRES_DATABASE_URL")?.trim().orEmpty()
+        val mysqlUrl = System.getenv("MYSQL_DATABASE_URL")?.trim().orEmpty()
         val mssqlUrl = System.getenv("MSSQL_DATABASE_URL")?.trim().orEmpty()
         val requireLive = System.getenv("REQUIRE_LIVE_DB") == "1"
 
-        if (pgUrl.isEmpty() && mssqlUrl.isEmpty()) {
+        if (pgUrl.isEmpty() && mysqlUrl.isEmpty() && mssqlUrl.isEmpty()) {
             if (requireLive || liveOnly) {
                 if (requireLive) {
-                    throw IllegalStateException("REQUIRE_LIVE_DB=1 requires POSTGRES_DATABASE_URL or MSSQL_DATABASE_URL")
+                    throw IllegalStateException("REQUIRE_LIVE_DB=1 requires POSTGRES_DATABASE_URL, MYSQL_DATABASE_URL, or MSSQL_DATABASE_URL")
                 }
                 println("kotlin smoke: no live database URLs configured, skipping")
             }
@@ -526,9 +527,18 @@ object An5Smoke {
 
         if (pgUrl.isNotEmpty()) {
             runLiveAdapterSuite("PostgreSQL", pgUrl, Dialect.POSTGRES)
+        } else if (requireLive) {
+            throw IllegalStateException("REQUIRE_LIVE_DB=1 requires POSTGRES_DATABASE_URL")
+        }
+        if (mysqlUrl.isNotEmpty()) {
+            runLiveAdapterSuite("MySQL", mysqlUrl, Dialect.MYSQL)
+        } else if (requireLive) {
+            throw IllegalStateException("REQUIRE_LIVE_DB=1 requires MYSQL_DATABASE_URL")
         }
         if (mssqlUrl.isNotEmpty()) {
             runLiveAdapterSuite("SQL Server", mssqlUrl, Dialect.MSSQL)
+        } else if (requireLive) {
+            throw IllegalStateException("REQUIRE_LIVE_DB=1 requires MSSQL_DATABASE_URL")
         }
     }
 
@@ -539,10 +549,12 @@ object An5Smoke {
         val profilesTbl = "an5_kt_profiles_$suffix"
         val viewName = "an5_kt_view_$suffix"
 
-        val strType = if (expectedDialect == Dialect.MSSQL) "NVARCHAR(255)" else "TEXT"
-        val q = { name: String ->
-            if (expectedDialect == Dialect.MSSQL) "[$name]" else "\"$name\""
+        val strType = when (expectedDialect) {
+            Dialect.MSSQL -> "NVARCHAR(255)"
+            Dialect.MYSQL -> "VARCHAR(191)"
+            else -> "TEXT"
         }
+        val q = { name: String -> expectedDialect.quoteIdentifier(name) }
 
         val liveMeta = mutableMapOf<String, Any?>(
             "modelToTable" to mutableMapOf(

@@ -21,11 +21,13 @@ const javaDir = path.join(root, 'java');
 const libDir = process.env.AN5_JAVA_LIB_DIR || path.join(os.tmpdir(), 'an5-java-libs');
 const liveOnly = process.argv.includes('--live-only');
 const requireLive = process.env.REQUIRE_LIVE_DB === '1';
-const hasLiveUrls = Boolean(process.env.POSTGRES_DATABASE_URL || process.env.MSSQL_DATABASE_URL);
+const hasLiveUrls = Boolean(process.env.POSTGRES_DATABASE_URL || process.env.MYSQL_DATABASE_URL || process.env.MSSQL_DATABASE_URL);
 const sqliteDriverUrl =
   'https://repo1.maven.org/maven2/org/xerial/sqlite-jdbc/3.46.1.3/sqlite-jdbc-3.46.1.3.jar';
 const postgresDriverUrl =
   'https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar';
+const mysqlDriverUrl =
+  'https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/9.2.0/mysql-connector-j-9.2.0.jar';
 const mssqlDriverUrl =
   'https://repo1.maven.org/maven2/com/microsoft/sqlserver/mssql-jdbc/12.8.1.jre11/mssql-jdbc-12.8.1.jre11.jar';
 
@@ -98,6 +100,9 @@ if (!liveOnly) {
 if (liveOnly || hasLiveUrls || requireLive) {
   if (process.env.POSTGRES_DATABASE_URL || requireLive) {
     classpathJars.push(ensureJar(postgresDriverUrl, true));
+  }
+  if (process.env.MYSQL_DATABASE_URL || requireLive) {
+    classpathJars.push(ensureJar(mysqlDriverUrl, true));
   }
   if (process.env.MSSQL_DATABASE_URL || requireLive) {
     classpathJars.push(ensureJar(mssqlDriverUrl, true));

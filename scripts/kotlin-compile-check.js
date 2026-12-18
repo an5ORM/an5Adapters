@@ -22,11 +22,13 @@ const kotlinDir = path.join(root, 'kotlin');
 const libDir = process.env.AN5_JAVA_LIB_DIR || path.join(os.tmpdir(), 'an5-java-libs');
 const liveOnly = process.argv.includes('--live-only');
 const requireLive = process.env.REQUIRE_LIVE_DB === '1';
-const hasLiveUrls = Boolean(process.env.POSTGRES_DATABASE_URL || process.env.MSSQL_DATABASE_URL);
+const hasLiveUrls = Boolean(process.env.POSTGRES_DATABASE_URL || process.env.MYSQL_DATABASE_URL || process.env.MSSQL_DATABASE_URL);
 const driverUrl =
   'https://repo1.maven.org/maven2/org/xerial/sqlite-jdbc/3.46.1.3/sqlite-jdbc-3.46.1.3.jar';
 const postgresDriverUrl =
   'https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.5/postgresql-42.7.5.jar';
+const mysqlDriverUrl =
+  'https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/9.2.0/mysql-connector-j-9.2.0.jar';
 const mssqlDriverUrl =
   'https://repo1.maven.org/maven2/com/microsoft/sqlserver/mssql-jdbc/12.8.1.jre11/mssql-jdbc-12.8.1.jre11.jar';
 
@@ -138,7 +140,7 @@ const java = javac.replace(/javac$/, 'java');
 
 if (liveOnly && !hasLiveUrls) {
   if (requireLive) {
-    console.error('kotlin-compile-check: POSTGRES_DATABASE_URL or MSSQL_DATABASE_URL is required when REQUIRE_LIVE_DB=1');
+    console.error('kotlin-compile-check: POSTGRES_DATABASE_URL, MYSQL_DATABASE_URL, or MSSQL_DATABASE_URL is required when REQUIRE_LIVE_DB=1');
     process.exit(1);
   }
   console.log('kotlin-compile-check: no live database URLs configured, skipping');
@@ -158,6 +160,9 @@ if (!liveOnly) {
 if (liveOnly || hasLiveUrls || requireLive) {
   if (process.env.POSTGRES_DATABASE_URL || requireLive) {
     classpathJars.push(ensureMavenJar(libDir, postgresDriverUrl, { required: true, label: 'kotlin-compile-check' }));
+  }
+  if (process.env.MYSQL_DATABASE_URL || requireLive) {
+    classpathJars.push(ensureMavenJar(libDir, mysqlDriverUrl, { required: true, label: 'kotlin-compile-check' }));
   }
   if (process.env.MSSQL_DATABASE_URL || requireLive) {
     classpathJars.push(ensureMavenJar(libDir, mssqlDriverUrl, { required: true, label: 'kotlin-compile-check' }));

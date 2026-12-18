@@ -39,6 +39,9 @@ public final class JdbcUrls {
     if (dialect == Dialect.POSTGRES) {
       return postgresUrl(value);
     }
+    if (dialect == Dialect.MYSQL) {
+      return mysqlUrl(value);
+    }
     return mssqlUrl(value);
   }
 
@@ -154,6 +157,121 @@ public final class JdbcUrls {
       out.append('&');
     }
     out.append(param);
+  }
+
+  /**
+   * MySQL and MariaDB URIs ({@code mysql://}, {@code mysql2://}, {@code mariadb://}) or
+   * keyword/value strings become {@code jdbc:mysql://...}, defaulting
+   * {@code allowPublicKeyRetrieval=true} when TLS or public-key options are not specified so
+   * MySQL 8+ {@code caching_sha2_password} connections succeed over non-TLS localhost sockets.
+   */
+  private static String mysqlUrl(String value) {
+    String lower = value.toLowerCase(Locale.ROOT);
+    if (lower.startsWith("jdbc:mysql:") || lower.startsWith("jdbc:mariadb:") || lower.startsWith("jdbc:")) {
+      return value;
+    }
+    String remainder = null;
+    if (lower.startsWith("mysql://")) {
+      remainder = value.substring("mysql://".length());
+    } else if (lower.startsWith("mysql2://")) {
+      remainder = value.substring("mysql2://".length());
+    } else if (lower.startsWith("mariadb://")) {
+      remainder = value.substring("mariadb://".length());
+    }
+    if (remainder != null) {
+      try {
+        URI uri = URI.create("http://" + remainder);
+        if (uri.getHost() != null && !uri.getHost().isEmpty()) {
+          StringBuilder url = new StringBuilder("jdbc:mysql://").append(uri.getHost());
+          if (uri.getPort() > 0) {
+            url.append(':').append(uri.getPort());
+          }
+          String rawPath = uri.getRawPath();
+          if (rawPath != null && !rawPath.isEmpty()) {
+            url.append(rawPath);
+          } else {
+            url.append('/');
+          }
+          String query = rewriteMysqlQuery(uri.getRawQuery());
+          if (query != null && !query.isEmpty()) {
+            url.append('?').append(query);
+          }
+          return url.toString();
+        }
+      } catch (IllegalArgumentException ignored) {
+        // Fall through to keyword/value or prefix fallback below.
+      }
+      return "jdbc:mysql://" + remainder;
+    }
+
+    String host = "localhost";
+    String port = "3306";
+    String database = "";
+    StringBuilder query = new StringBuilder();
+    boolean hasPublicKeyOrSsl = false;
+    for (String rawPart : value.split(";")) {
+      String part = rawPart.trim();
+      int at = part.indexOf('=');
+      if (at < 0) continue;
+      String key = part.substring(0, at).trim().toLowerCase(Locale.ROOT);
+      String entry = part.substring(at + 1).trim();
+      if (key.equals("server") || key.equals("host") || key.equals("data source") || key.equals("address")) {
+        int colon = entry.lastIndexOf(':');
+        int comma = entry.lastIndexOf(',');
+        int sep = Math.max(colon, comma);
+        if (sep > 0 && isNumeric(entry.substring(sep + 1))) {
+          host = entry.substring(0, sep);
+          port = entry.substring(sep + 1);
+        } else if (!entry.isEmpty()) {
+          host = entry;
+        }
+      } else if (key.equals("port") && !entry.isEmpty()) {
+        port = entry;
+      } else if ((key.equals("database") || key.equals("databasename") || key.equals("initial catalog")) && !entry.isEmpty()) {
+        database = entry;
+      } else if (key.equals("user") || key.equals("username") || key.equals("uid") || key.equals("user id") || key.equals("password") || key.equals("pwd")) {
+        // Handled via credentials(connectionString) -> Properties.
+      } else if (!key.isEmpty() && !entry.isEmpty()) {
+        if (key.equals("allowpublickeyretrieval") || key.equals("sslmode") || key.equals("usessl")) {
+          hasPublicKeyOrSsl = true;
+        }
+        appendQueryParam(query, part.substring(0, at).trim() + "=" + entry);
+      }
+    }
+    if (!hasPublicKeyOrSsl) {
+      appendQueryParam(query, "allowPublicKeyRetrieval=true");
+    }
+    StringBuilder out = new StringBuilder("jdbc:mysql://").append(host).append(':').append(port).append('/').append(database);
+    if (query.length() > 0) {
+      out.append('?').append(query);
+    }
+    return out.toString();
+  }
+
+  private static String rewriteMysqlQuery(String rawQuery) {
+    StringBuilder out = new StringBuilder();
+    boolean hasPublicKeyOrSsl = false;
+    if (rawQuery != null && !rawQuery.isEmpty()) {
+      for (String pair : rawQuery.split("&")) {
+        if (pair.isEmpty()) continue;
+        int eq = pair.indexOf('=');
+        String rawKey = eq >= 0 ? pair.substring(0, eq) : pair;
+        String key = decodeUrl(rawKey.replace('+', ' ')).trim();
+        if ("user".equalsIgnoreCase(key) || "password".equalsIgnoreCase(key)) {
+          continue;
+        }
+        if ("allowPublicKeyRetrieval".equalsIgnoreCase(key)
+            || "sslMode".equalsIgnoreCase(key)
+            || "useSSL".equalsIgnoreCase(key)) {
+          hasPublicKeyOrSsl = true;
+        }
+        appendQueryParam(out, pair);
+      }
+    }
+    if (!hasPublicKeyOrSsl) {
+      appendQueryParam(out, "allowPublicKeyRetrieval=true");
+    }
+    return out.length() == 0 ? null : out.toString();
   }
 
   /**
@@ -287,6 +405,9 @@ public final class JdbcUrls {
     String lower = trimmed.toLowerCase(Locale.ROOT);
     if (lower.startsWith("postgres://")
         || lower.startsWith("postgresql://")
+        || lower.startsWith("mysql://")
+        || lower.startsWith("mysql2://")
+        || lower.startsWith("mariadb://")
         || lower.startsWith("sqlserver://")
         || lower.startsWith("mssql://")) {
       int schemeEnd = trimmed.indexOf("://") + 3;

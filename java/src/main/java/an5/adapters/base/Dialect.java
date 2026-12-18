@@ -12,6 +12,7 @@ import java.util.Locale;
 public enum Dialect {
   MSSQL("mssql"),
   POSTGRES("postgres"),
+  MYSQL("mysql"),
   SQLITE("sqlite");
 
   private final String id;
@@ -33,8 +34,18 @@ public enum Dialect {
    */
   public static Dialect detect(String connectionString) {
     String cs = connectionString == null ? "" : connectionString.trim().toLowerCase(Locale.ROOT);
-    if (cs.startsWith("postgres://") || cs.startsWith("postgresql://")) {
+    if (cs.startsWith("postgres://")
+        || cs.startsWith("postgresql://")
+        || cs.startsWith("jdbc:postgresql:")) {
       return POSTGRES;
+    }
+    if (cs.startsWith("mysql://")
+        || cs.startsWith("mysql2://")
+        || cs.startsWith("mariadb://")
+        || cs.startsWith("jdbc:mysql:")
+        || cs.startsWith("jdbc:mariadb:")
+        || cs.contains("port=3306")) {
+      return MYSQL;
     }
     if (cs.startsWith("sqlite://")
         || cs.startsWith("sqlite:")
@@ -63,6 +74,10 @@ public enum Dialect {
     String raw = stripWrapping(name, "[", "]");
     if (this == MSSQL) {
       return "[" + raw.replace("]", "]]") + "]";
+    }
+    if (this == MYSQL) {
+      String unwrapped = stripWrapping(stripWrapping(raw, "\"", "\""), "`", "`");
+      return "`" + unwrapped.replace("`", "``") + "`";
     }
     String unwrapped = stripWrapping(raw, "\"", "\"");
     return "\"" + unwrapped.replace("\"", "\"\"") + "\"";
@@ -93,7 +108,13 @@ public enum Dialect {
       return prefix + " OFFSET " + safeSkip + " ROWS FETCH NEXT " + take + " ROWS ONLY";
     }
     if (take == null) {
-      return (this == POSTGRES ? " LIMIT ALL OFFSET " : " LIMIT -1 OFFSET ") + safeSkip;
+      if (this == POSTGRES) {
+        return " LIMIT ALL OFFSET " + safeSkip;
+      }
+      if (this == MYSQL) {
+        return " LIMIT 18446744073709551615 OFFSET " + safeSkip;
+      }
+      return " LIMIT -1 OFFSET " + safeSkip;
     }
     return " LIMIT " + take + " OFFSET " + safeSkip;
   }

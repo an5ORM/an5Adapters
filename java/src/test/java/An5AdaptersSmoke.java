@@ -70,6 +70,7 @@ public final class An5AdaptersSmoke {
 
     boolean requireLive = "1".equals(System.getenv("REQUIRE_LIVE_DB"));
     String pgUrl = System.getenv("POSTGRES_DATABASE_URL");
+    String mysqlUrl = System.getenv("MYSQL_DATABASE_URL");
     String mssqlUrl = System.getenv("MSSQL_DATABASE_URL");
 
     if (pgUrl != null && !pgUrl.trim().isEmpty()) {
@@ -77,6 +78,13 @@ public final class An5AdaptersSmoke {
     } else if (requireLive) {
       failures++;
       System.out.println("FAIL POSTGRES_DATABASE_URL is required when REQUIRE_LIVE_DB=1");
+    }
+
+    if (mysqlUrl != null && !mysqlUrl.trim().isEmpty()) {
+      runLiveJavaAdapterSuite("MySQL", mysqlUrl.trim(), Dialect.MYSQL);
+    } else if (requireLive) {
+      failures++;
+      System.out.println("FAIL MYSQL_DATABASE_URL is required when REQUIRE_LIVE_DB=1");
     }
 
     if (mssqlUrl != null && !mssqlUrl.trim().isEmpty()) {
@@ -129,6 +137,9 @@ public final class An5AdaptersSmoke {
   private static void checkDialectDetection() {
     equals("mssql adoc", Dialect.MSSQL, Dialect.detect("Server=db;Database=app"));
     equals("postgres scheme", Dialect.POSTGRES, Dialect.detect("postgresql://localhost/app"));
+    equals("mysql scheme", Dialect.MYSQL, Dialect.detect("mysql://root:pw@localhost:3306/app"));
+    equals("mariadb scheme", Dialect.MYSQL, Dialect.detect("mariadb://root:pw@localhost/app"));
+    equals("jdbc mysql scheme", Dialect.MYSQL, Dialect.detect("jdbc:mysql://localhost:3306/app"));
     equals("sqlite scheme", Dialect.SQLITE, Dialect.detect("sqlite:///tmp/app.db"));
     equals("sqlite suffix", Dialect.SQLITE, Dialect.detect("/tmp/app.sqlite3"));
     equals("sqlite memory", Dialect.SQLITE, Dialect.detect(":memory:"));
@@ -151,7 +162,25 @@ public final class An5AdaptersSmoke {
     String[] pgCreds =
         JdbcUrls.credentials("postgres://alice:s%40cret@db.internal:5433/app?sslmode=require");
     equals("postgres uri decodes user", "alice", pgCreds[0]);
-    equals("postgres uri decodes password", "s@cret", pgCreds[1]);
+    equals(
+        "postgres uri decodes password",
+        "s@cret",
+        pgCreds[1]);
+    equals(
+        "mysql uri becomes jdbc url with public key retrieval default",
+        "jdbc:mysql://db.internal:3307/app?allowPublicKeyRetrieval=true",
+        JdbcUrls.url("mysql://alice:s%40cret@db.internal:3307/app"));
+    equals(
+        "mariadb uri respects explicit useSSL",
+        "jdbc:mysql://localhost:3306/app?useSSL=false",
+        JdbcUrls.url("mariadb://root:pw@localhost:3306/app?useSSL=false"));
+    equals(
+        "mysql ado becomes jdbc url",
+        "jdbc:mysql://db.internal:3306/app?allowPublicKeyRetrieval=true",
+        JdbcUrls.url("Server=db.internal;Port=3306;Database=app;Uid=root;Pwd=pw;"));
+    String[] mysqlCreds = JdbcUrls.credentials("mysql://alice:s%40cret@db.internal:3307/app");
+    equals("mysql uri decodes user", "alice", mysqlCreds[0]);
+    equals("mysql uri decodes password", "s@cret", mysqlCreds[1]);
     equals(
         "mssql adoc becomes a jdbc url",
         "jdbc:sqlserver://db.internal:1434;databaseName=app;encrypt=true;trustServerCertificate=true",
@@ -183,10 +212,16 @@ public final class An5AdaptersSmoke {
     equals("mssql escapes bracket", "[we]]ird]", Dialect.MSSQL.quoteIdentifier("we]ird"));
     equals("sqlite identifier", "\"name\"", Dialect.SQLITE.quoteIdentifier("[name]"));
     equals("postgres escapes quote", "\"we\"\"ird\"", Dialect.POSTGRES.quoteIdentifier("we\"ird"));
+    equals("mysql identifier", "`name`", Dialect.MYSQL.quoteIdentifier("name"));
+    equals("mysql escapes backtick", "`we``ird`", Dialect.MYSQL.quoteIdentifier("we`ird"));
     equals(
         "sqlite drops the dbo schema",
         "\"users\"",
         an5.adapters.base.SqlBuilder.quoteTable("dbo.users", Dialect.SQLITE));
+    equals(
+        "mysql drops the dbo schema",
+        "`users`",
+        an5.adapters.base.SqlBuilder.quoteTable("dbo.users", Dialect.MYSQL));
     equals(
         "mssql keeps the dbo schema",
         "[dbo].[users]",
@@ -211,6 +246,10 @@ public final class An5AdaptersSmoke {
         "postgres offset-only limit",
         " LIMIT ALL OFFSET 2",
         Dialect.POSTGRES.pagination(null, 2, "ORDER BY id"));
+    equals(
+        "mysql offset-only limit",
+        " LIMIT 18446744073709551615 OFFSET 2",
+        Dialect.MYSQL.pagination(null, 2, "ORDER BY id"));
     equals(
         "mssql offset-only without order",
         " ORDER BY (SELECT NULL) OFFSET 2 ROWS",
@@ -705,7 +744,10 @@ public final class An5AdaptersSmoke {
     An5Adapter adapter = new An5Adapter(connectionString);
     equals("live " + label + " dialect detected", expectedDialect, adapter.dialect());
 
-    String strCol = expectedDialect == Dialect.MSSQL ? "NVARCHAR(255)" : "TEXT";
+    String strCol =
+        expectedDialect == Dialect.MSSQL
+            ? "NVARCHAR(255)"
+            : expectedDialect == Dialect.MYSQL ? "VARCHAR(191)" : "TEXT";
     String qUsers = expectedDialect.quoteIdentifier(usersTbl);
     String qPosts = expectedDialect.quoteIdentifier(postsTbl);
     String qProfiles = expectedDialect.quoteIdentifier(profilesTbl);

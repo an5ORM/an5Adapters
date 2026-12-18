@@ -310,7 +310,7 @@ public class An5Adapter implements AutoCloseable {
       placeholders.add(dialect.placeholder());
     }
     String joined = placeholders.isEmpty() ? "" : join(placeholders, ", ");
-    if (dialect == Dialect.POSTGRES) {
+    if (dialect == Dialect.POSTGRES || dialect == Dialect.MYSQL) {
       return joined.isEmpty()
           ? "CALL " + procName + "()"
           : "CALL " + procName + "(" + joined + ")";

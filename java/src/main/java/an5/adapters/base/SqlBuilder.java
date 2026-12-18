@@ -870,7 +870,7 @@ public final class SqlBuilder {
    */
   public static String quoteTable(String table, Dialect dialect) {
     List<String> parts = splitQualified(table);
-    if (dialect == Dialect.SQLITE
+    if ((dialect == Dialect.SQLITE || dialect == Dialect.MYSQL)
         && parts.size() == 2
         && unquote(parts.get(0)).toLowerCase(Locale.ROOT).equals("dbo")) {
       parts = parts.subList(1, parts.size());
@@ -907,9 +907,9 @@ public final class SqlBuilder {
         }
         continue;
       }
-      if (ch == '[' || ch == '"') {
+      if (ch == '[' || ch == '"' || ch == '`') {
         open = ch;
-        close = ch == '[' ? ']' : '"';
+        close = ch == '[' ? ']' : ch;
         buffer.append(ch);
         continue;
       }
@@ -937,6 +937,9 @@ public final class SqlBuilder {
       value = value.substring(1, value.length() - 1);
     }
     if (value.length() >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+      value = value.substring(1, value.length() - 1);
+    }
+    if (value.length() >= 2 && value.startsWith("`") && value.endsWith("`")) {
       value = value.substring(1, value.length() - 1);
     }
     return value;

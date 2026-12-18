@@ -550,6 +550,10 @@ public class An5TableClient {
       return scoreVectorsInMemory(vector, limit, field, distanceMetric, where);
     }
 
+    if (dialect != Dialect.POSTGRES && dialect != Dialect.MSSQL) {
+      return scoreVectorsInMemory(vector, limit, field, distanceMetric, where);
+    }
+
     try {
       return nativeVectorSearch(vector, limit, field, distanceMetric, clause);
     } catch (SQLException ignored) {
