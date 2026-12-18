@@ -18,6 +18,11 @@ func TestSqliteDialectDetection(t *testing.T) {
 		{"app.db", base.DialectSqlite},
 		{":memory:", base.DialectSqlite},
 		{"postgres://user:pass@localhost:5432/db", base.DialectPostgres},
+		{"mysql://root:pass@localhost:3306/app", base.DialectMysql},
+		{"mysql2://root:pass@localhost:3306/app", base.DialectMysql},
+		{"mariadb://root:pass@localhost:3306/app", base.DialectMysql},
+		{"root:pass@tcp(localhost:3306)/app", base.DialectMysql},
+		{"Server=localhost;Port=3306;Database=app;Uid=root;Pwd=pass;", base.DialectMysql},
 		{"Server=localhost;Database=master;", base.DialectMssql},
 	}
 
@@ -39,6 +44,16 @@ func TestSqliteQuoting(t *testing.T) {
 	if tbl != `"users"` {
 		t.Errorf("QuoteTable() = %v, want %v", tbl, `"users"`)
 	}
+
+	mysqlId := an5adapters.QuoteIdentifier("user`name", base.DialectMysql)
+	if mysqlId != "`user``name`" {
+		t.Errorf("QuoteIdentifier(mysql) = %v, want %v", mysqlId, "`user``name`")
+	}
+
+	mysqlTbl := an5adapters.QuoteTable("dbo.users", base.DialectMysql)
+	if mysqlTbl != "`users`" {
+		t.Errorf("QuoteTable(mysql dbo.users) = %v, want %v", mysqlTbl, "`users`")
+	}
 }
 
 func TestNormalizeDsn(t *testing.T) {
@@ -53,6 +68,22 @@ func TestNormalizeDsn(t *testing.T) {
 	}
 	if got := an5adapters.NormalizePostgresDsn("Host=db.internal,5432;Database=app;Username=alice;Password=s@cret;SSL Mode=Require"); got != "postgres://alice:s%40cret@db.internal:5432/app?sslmode=require" {
 		t.Errorf("NormalizePostgresDsn(ADO) = %q", got)
+	}
+	mysqlDsn, mysqlDialect := an5adapters.NormalizeDsn("mysql://root:an5_ci_mysql@localhost:3306/an5_ci")
+	if mysqlDialect != base.DialectMysql {
+		t.Errorf("mysql dialect = %v, want mysql", mysqlDialect)
+	}
+	if mysqlDsn != "root:an5_ci_mysql@tcp(localhost:3306)/an5_ci?parseTime=true" {
+		t.Errorf("NormalizeDsn(mysql) = %q", mysqlDsn)
+	}
+	if got := an5adapters.NormalizeMysqlDsn("mariadb://alice:s%40cret@db.internal:3307/app?charset=utf8mb4"); got != "alice:s@cret@tcp(db.internal:3307)/app?charset=utf8mb4&parseTime=true" {
+		t.Errorf("NormalizeMysqlDsn(mariadb) = %q", got)
+	}
+	if got := an5adapters.NormalizeMysqlDsn("root:pw@tcp(localhost:3306)/app"); got != "root:pw@tcp(localhost:3306)/app?parseTime=true" {
+		t.Errorf("NormalizeMysqlDsn(native) = %q", got)
+	}
+	if got := an5adapters.NormalizeMysqlDsn("Server=db.internal;Port=3306;Database=app;Uid=root;Pwd=pw;"); got != "root:pw@tcp(db.internal:3306)/app?parseTime=true" {
+		t.Errorf("NormalizeMysqlDsn(ADO) = %q", got)
 	}
 
 	mssqlSemicolon, dialect := an5adapters.NormalizeDsn("sqlserver://localhost:1433;database=tempdb;user=sa;password=An5_ci_Passw0rd!;encrypt=false;trustServerCertificate=true")

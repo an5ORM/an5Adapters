@@ -24,6 +24,7 @@ const (
 	DialectMssql    = base.DialectMssql
 	DialectPostgres = base.DialectPostgres
 	DialectSqlite   = base.DialectSqlite
+	DialectMysql    = base.DialectMysql
 )
 
 func DetectDialect(connStr string) Dialect {
@@ -36,6 +37,10 @@ func NormalizeDsn(connStr string) (string, Dialect) {
 
 func NormalizePostgresDsn(connStr string) string {
 	return base.NormalizePostgresDsn(connStr)
+}
+
+func NormalizeMysqlDsn(connStr string) string {
+	return base.NormalizeMysqlDsn(connStr)
 }
 
 func NormalizeMssqlDsn(connStr string) string {
@@ -401,7 +406,7 @@ func VectorSearchFallback(rows []map[string]interface{}, targetVector []float64,
 // QueryProc executes a stored procedure and returns the result rows.
 func (a *An5Adapter) QueryProc(ctx context.Context, procName string, args ...interface{}) ([]map[string]interface{}, error) {
 	var sql string
-	if a.Dialect == base.DialectPostgres {
+	if a.Dialect == base.DialectPostgres || a.Dialect == base.DialectMysql {
 		placeholders := make([]string, len(args))
 		for i := range args {
 			placeholders[i] = placeholder(a.Dialect, i+1)
@@ -424,7 +429,7 @@ func (a *An5Adapter) QueryProc(ctx context.Context, procName string, args ...int
 // ExecuteProc executes a stored procedure and returns affected rows.
 func (a *An5Adapter) ExecuteProc(ctx context.Context, procName string, args ...interface{}) (int64, error) {
 	var sql string
-	if a.Dialect == base.DialectPostgres {
+	if a.Dialect == base.DialectPostgres || a.Dialect == base.DialectMysql {
 		placeholders := make([]string, len(args))
 		for i := range args {
 			placeholders[i] = placeholder(a.Dialect, i+1)

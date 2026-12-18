@@ -292,6 +292,22 @@ func TestTableClientInverseOneToOneIncludeAndPostgresUpdateOffsets(t *testing.T)
 		t.Fatalf("unexpected MSSQL placeholder numbering: %s", mssqlSQL)
 	}
 
+	// 2c. MySQL UpdateMany placeholder offsets (? in SET and WHERE) and backtick quoting with dbo stripped.
+	mysqlAdapter, mysqlState := openMockAdapter(t, "mysql-update", "mysql://root:pass@localhost:3306/app", nil)
+	if _, err := mysqlAdapter.Table("User").UpdateMany(ctx, &an5adapters.UpdateManyArgs{
+		Data:  map[string]interface{}{"name": "Updated"},
+		Where: map[string]interface{}{"email": "a@example.com"},
+	}); err != nil {
+		t.Fatalf("MySQL UpdateMany failed: %v", err)
+	}
+	if len(mysqlState.execs) != 1 {
+		t.Fatalf("expected 1 mysql exec, got %d", len(mysqlState.execs))
+	}
+	mysqlSQL := mysqlState.execs[0].sql
+	if !strings.Contains(mysqlSQL, "UPDATE `users` SET `name` = ? WHERE `email` = ?") {
+		t.Fatalf("unexpected MySQL UpdateMany SQL: %s", mysqlSQL)
+	}
+
 	// 3. Base dialect helper smoke check.
 	if base.ToSnakeCase("UserID") != "user_id" {
 		t.Fatalf("ToSnakeCase(UserID) = %q, want user_id", base.ToSnakeCase("UserID"))
@@ -355,6 +371,21 @@ func TestTableClientGroupByHavingPerFieldCountAndPagination(t *testing.T) {
 	}
 	if !strings.Contains(sqliteState.queries[1].sql, "LIMIT -1 OFFSET 1") {
 		t.Fatalf("SQLite GroupBy must emit LIMIT -1 OFFSET 1, got: %s", sqliteState.queries[1].sql)
+	}
+
+	// 2b. MySQL offset-only pagination emits LIMIT 18446744073709551615 OFFSET N in FindMany and GroupBy.
+	mysqlAdapter, mysqlState := openMockAdapter(t, "mysql-offset", "mysql://root:pass@localhost:3306/app", nil)
+	if _, err := mysqlAdapter.Table("Order").FindMany(ctx, &an5adapters.FindManyArgs{Skip: 2}); err != nil {
+		t.Fatalf("MySQL FindMany offset-only failed: %v", err)
+	}
+	if _, err := mysqlAdapter.Table("Order").GroupBy(ctx, &an5adapters.GroupByArgs{By: []string{"status"}, Skip: 1}); err != nil {
+		t.Fatalf("MySQL GroupBy offset-only failed: %v", err)
+	}
+	if !strings.Contains(mysqlState.queries[0].sql, "LIMIT 18446744073709551615 OFFSET 2") {
+		t.Fatalf("MySQL FindMany must emit LIMIT 18446744073709551615 OFFSET 2, got: %s", mysqlState.queries[0].sql)
+	}
+	if !strings.Contains(mysqlState.queries[1].sql, "LIMIT 18446744073709551615 OFFSET 1") {
+		t.Fatalf("MySQL GroupBy must emit LIMIT 18446744073709551615 OFFSET 1, got: %s", mysqlState.queries[1].sql)
 	}
 
 	// 3. Invalid HAVING clause must fail before querying DB.

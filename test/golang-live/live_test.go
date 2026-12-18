@@ -14,6 +14,7 @@ import (
 
 	an5adapters "an5adapters"
 	"an5adapters/base"
+	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "github.com/microsoft/go-mssqldb"
 )
@@ -85,10 +86,11 @@ func assertNames(t *testing.T, label string, rows []map[string]interface{}, key 
 func TestLivePostgresAndMssqlAdapter(t *testing.T) {
 	requireLive := os.Getenv("REQUIRE_LIVE_DB") == "1"
 	pgUrl := strings.TrimSpace(os.Getenv("POSTGRES_DATABASE_URL"))
+	mysqlUrl := strings.TrimSpace(os.Getenv("MYSQL_DATABASE_URL"))
 	mssqlUrl := strings.TrimSpace(os.Getenv("MSSQL_DATABASE_URL"))
 
-	if pgUrl == "" && mssqlUrl == "" && !requireLive {
-		t.Skip("POSTGRES_DATABASE_URL / MSSQL_DATABASE_URL not set")
+	if pgUrl == "" && mysqlUrl == "" && mssqlUrl == "" && !requireLive {
+		t.Skip("POSTGRES_DATABASE_URL / MYSQL_DATABASE_URL / MSSQL_DATABASE_URL not set")
 	}
 
 	if pgUrl != "" {
@@ -97,6 +99,14 @@ func TestLivePostgresAndMssqlAdapter(t *testing.T) {
 		})
 	} else if requireLive {
 		t.Fatal("POSTGRES_DATABASE_URL is required when REQUIRE_LIVE_DB=1")
+	}
+
+	if mysqlUrl != "" {
+		t.Run("MySQL", func(t *testing.T) {
+			runLiveAdapterSuite(t, "MySQL", mysqlUrl, base.DialectMysql, "mysql")
+		})
+	} else if requireLive {
+		t.Fatal("MYSQL_DATABASE_URL is required when REQUIRE_LIVE_DB=1")
 	}
 
 	if mssqlUrl != "" {
@@ -191,6 +201,8 @@ func runLiveAdapterSuite(t *testing.T, label, connStr string, expectedDialect ba
 	strCol := "TEXT"
 	if dialect == base.DialectMssql {
 		strCol = "NVARCHAR(255)"
+	} else if dialect == base.DialectMysql {
+		strCol = "VARCHAR(191)"
 	}
 
 	if _, err := db.ExecContext(ctx, fmt.Sprintf("CREATE TABLE %s (%s %s PRIMARY KEY, %s %s, %s INT)", qUsers, q("id"), strCol, q("name"), strCol, q("score"))); err != nil {

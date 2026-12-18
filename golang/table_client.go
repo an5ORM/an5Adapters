@@ -438,7 +438,7 @@ func (t *TableClient) FindMany(ctx context.Context, args *FindManyArgs) ([]map[s
 	var query string
 	switch {
 	case take > 0 && !hasSkip:
-		if t.Adapter.Dialect == base.DialectPostgres || t.Adapter.Dialect == base.DialectSqlite {
+		if t.Adapter.Dialect == base.DialectPostgres || t.Adapter.Dialect == base.DialectSqlite || t.Adapter.Dialect == base.DialectMysql {
 			query = fmt.Sprintf("SELECT %s FROM %s", cols, t.quotedTable())
 			if whereCond != "" {
 				query += " WHERE " + whereCond
@@ -457,7 +457,7 @@ func (t *TableClient) FindMany(ctx context.Context, args *FindManyArgs) ([]map[s
 			}
 		}
 	case hasSkip:
-		if t.Adapter.Dialect == base.DialectPostgres || t.Adapter.Dialect == base.DialectSqlite {
+		if t.Adapter.Dialect == base.DialectPostgres || t.Adapter.Dialect == base.DialectSqlite || t.Adapter.Dialect == base.DialectMysql {
 			query = fmt.Sprintf("SELECT %s FROM %s", cols, t.quotedTable())
 			if whereCond != "" {
 				query += " WHERE " + whereCond
@@ -469,6 +469,8 @@ func (t *TableClient) FindMany(ctx context.Context, args *FindManyArgs) ([]map[s
 				query += fmt.Sprintf(" LIMIT %d", take)
 			} else if t.Adapter.Dialect == base.DialectSqlite {
 				query += " LIMIT -1"
+			} else if t.Adapter.Dialect == base.DialectMysql {
+				query += " LIMIT 18446744073709551615"
 			} else {
 				query += " LIMIT ALL"
 			}
@@ -563,10 +565,7 @@ func (t *TableClient) Count(ctx context.Context, args *CountArgs) (int64, error)
 	if cnt, ok := rows[0]["cnt"].(int64); ok {
 		return cnt, nil
 	}
-	if f, ok := rows[0]["cnt"].(float64); ok {
-		return int64(f), nil
-	}
-	return 0, nil
+	return int64(numberOrZero(rows[0]["cnt"])), nil
 }
 
 // generateUUID returns a random UUID v4 string.
@@ -1165,11 +1164,13 @@ func (t *TableClient) GroupBy(ctx context.Context, args *GroupByArgs) ([]map[str
 			skip = 0
 		}
 		take := args.Take
-		if t.Adapter.Dialect == base.DialectPostgres || t.Adapter.Dialect == base.DialectSqlite {
+		if t.Adapter.Dialect == base.DialectPostgres || t.Adapter.Dialect == base.DialectSqlite || t.Adapter.Dialect == base.DialectMysql {
 			if hasTake {
 				query += fmt.Sprintf(" LIMIT %d", take)
 			} else if t.Adapter.Dialect == base.DialectSqlite {
 				query += " LIMIT -1"
+			} else if t.Adapter.Dialect == base.DialectMysql {
+				query += " LIMIT 18446744073709551615"
 			} else {
 				query += " LIMIT ALL"
 			}
