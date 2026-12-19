@@ -427,15 +427,19 @@ test('.NET adapter has VectorSearch', () => {
   assertNotIncludes(content, 'SqlQuote(vectorField)');
 });
 
-test('.NET adapter supports PostgreSQL dialect', () => {
+test('.NET adapter supports PostgreSQL and MySQL dialects', () => {
   const content = readSourceTree(path.join(__dirname, '..', 'dotnet'), '.cs');
   assertIncludes(content, 'enum Dialect');
   assertIncludes(content, 'Postgres');
+  assertIncludes(content, 'Mysql');
   assertIncludes(content, 'Mssql');
   assertIncludes(content, 'class PostgresEngine');
+  assertIncludes(content, 'class MysqlEngine');
   assertIncludes(content, 'class MssqlEngine');
   assertIncludes(content, 'Npgsql');
+  assertIncludes(content, 'MySqlConnector');
   assertIncludes(content, "StartsWith(\"postgres://\")");
+  assertIncludes(content, "StartsWith(\"mysql://\")");
 });
 
 test('.NET adapter has SqlQuote with dialect-aware quoting', () => {
@@ -452,6 +456,7 @@ test('.NET providers are split by provider folder', () => {
   assertExists(path.join(__dirname, '..', 'dotnet', 'Base', 'Core.cs'));
   assertExists(path.join(__dirname, '..', 'dotnet', 'Mssql', 'MssqlEngine.cs'));
   assertExists(path.join(__dirname, '..', 'dotnet', 'Postgres', 'PostgresEngine.cs'));
+  assertExists(path.join(__dirname, '..', 'dotnet', 'Mysql', 'MysqlEngine.cs'));
 });
 
 test('.NET MSSQL provider uses Microsoft.Data.SqlClient', () => {

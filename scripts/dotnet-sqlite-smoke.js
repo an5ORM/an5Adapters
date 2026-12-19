@@ -35,6 +35,7 @@ try {
   copy('dotnet/Base/Core.cs', 'Base/Core.cs');
   copy('dotnet/Mssql/MssqlEngine.cs', 'Mssql/MssqlEngine.cs');
   copy('dotnet/Postgres/PostgresEngine.cs', 'Postgres/PostgresEngine.cs');
+  copy('dotnet/Mysql/MysqlEngine.cs', 'Mysql/MysqlEngine.cs');
   copy('dotnet/Sqlite/SqliteEngine.cs', 'Sqlite/SqliteEngine.cs');
   copy('dotnet/Sqlite/SqliteVectors.cs', 'Sqlite/SqliteVectors.cs');
   copy('test/dotnet/Program.cs', 'Program.cs');
@@ -53,6 +54,7 @@ try {
       '  <ItemGroup>',
       '    <None Update="query-semantics.json" CopyToOutputDirectory="PreserveNewest" />',
       '    <PackageReference Include="Npgsql" Version="8.0.6" />',
+    '    <PackageReference Include="MySqlConnector" Version="2.6.2" />',
       '    <PackageReference Include="Microsoft.Data.SqlClient" Version="5.2.2" />',
       '    <PackageReference Include="Microsoft.Data.Sqlite" Version="9.0.0" />',
       '  </ItemGroup>',

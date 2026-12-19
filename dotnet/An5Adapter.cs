@@ -28,6 +28,7 @@ namespace An5Orm
             _engine = DialectDetector.Detect(connectionString) switch
             {
                 Dialect.Postgres => new PostgresEngine(connectionString, commandTimeout),
+                Dialect.Mysql => new MysqlEngine(connectionString, commandTimeout),
                 Dialect.Sqlite => new SqliteEngine(connectionString, commandTimeout, vectorSupport),
                 _ => new MssqlEngine(connectionString, commandTimeout)
             };
@@ -69,14 +70,15 @@ namespace An5Orm
         {
             ThrowIfNoStoredProcedures();
             var paramList = new List<string>();
+            var useCallProc = Dialect == Dialect.Postgres || Dialect == Dialect.Mysql;
             if (parameters != null)
             {
                 foreach (var k in parameters.Keys)
                 {
-                    paramList.Add(Dialect == Dialect.Postgres ? "@" + k : "@" + k + " = @" + k);
+                    paramList.Add(useCallProc ? "@" + k : "@" + k + " = @" + k);
                 }
             }
-            var sql = Dialect == Dialect.Postgres
+            var sql = useCallProc
                 ? $"CALL {procName}({string.Join(", ", paramList)})"
                 : (paramList.Count > 0 ? $"EXEC {procName} {string.Join(", ", paramList)}" : $"EXEC {procName}");
             return QueryRaw<T>(sql, parameters);
@@ -86,14 +88,15 @@ namespace An5Orm
         {
             ThrowIfNoStoredProcedures();
             var paramList = new List<string>();
+            var useCallProc = Dialect == Dialect.Postgres || Dialect == Dialect.Mysql;
             if (parameters != null)
             {
                 foreach (var k in parameters.Keys)
                 {
-                    paramList.Add(Dialect == Dialect.Postgres ? "@" + k : "@" + k + " = @" + k);
+                    paramList.Add(useCallProc ? "@" + k : "@" + k + " = @" + k);
                 }
             }
-            var sql = Dialect == Dialect.Postgres
+            var sql = useCallProc
                 ? $"CALL {procName}({string.Join(", ", paramList)})"
                 : (paramList.Count > 0 ? $"EXEC {procName} {string.Join(", ", paramList)}" : $"EXEC {procName}");
             return ExecuteRaw(sql, parameters);
@@ -486,7 +489,11 @@ namespace An5Orm
         /// True for the dialects that paginate with LIMIT/OFFSET rather than
         /// OFFSET ... FETCH NEXT, and have no SELECT TOP.
         /// </summary>
-        private bool UsesLimitOffset => _dialect == Dialect.Postgres || _dialect == Dialect.Sqlite;
+        private bool UsesLimitOffset => _dialect == Dialect.Postgres || _dialect == Dialect.Sqlite || _dialect == Dialect.Mysql;
+
+        private string UnboundedSkipLimit =>
+            _dialect == Dialect.Sqlite ? " LIMIT -1"
+            : (_dialect == Dialect.Mysql ? " LIMIT 18446744073709551615" : " LIMIT ALL");
 
         private string BuildPagination(string orderBy, int? skip, int? take)
         {
@@ -573,7 +580,7 @@ namespace An5Orm
                     if (!string.IsNullOrEmpty(whereSql)) query += $" WHERE {whereSql}";
                     if (!string.IsNullOrEmpty(orderSql)) query += $" {orderSql}";
                     if (take != null) query += $" LIMIT {take.Value}";
-                    else query += _dialect == Dialect.Sqlite ? " LIMIT -1" : " LIMIT ALL";
+                    else query += UnboundedSkipLimit;
                     query += $" OFFSET {skip.Value}";
                 }
             }
@@ -1208,7 +1215,7 @@ namespace An5Orm
                 if (UsesLimitOffset)
                 {
                     if (hasTake) query += $" LIMIT {args.Take.Value}";
-                    else if (hasSkip) query += _dialect == Dialect.Sqlite ? " LIMIT -1" : " LIMIT ALL";
+                    else if (hasSkip) query += UnboundedSkipLimit;
                     if (hasSkip) query += $" OFFSET {skip}";
                 }
                 else
@@ -1663,7 +1670,7 @@ namespace An5Orm
             }
 
             // 2. Primary path: Native database SQL vector query execution (MSSQL VECTOR_DISTANCE / Postgres pgvector)
-            if (_dialect != Dialect.Sqlite)
+            if (_dialect == Dialect.Postgres || _dialect == Dialect.Mssql)
             try
             {
                 var dim = vector.Count;

@@ -91,6 +91,10 @@ internal static class Program
         Check(":memory:", DialectDetector.Detect(":memory:"), Dialect.Sqlite);
         Check("postgres://u:p@h/db", DialectDetector.Detect("postgres://u:p@h/db"), Dialect.Postgres);
         Check("Host=h;Database=d", DialectDetector.Detect("Host=h;Database=d"), Dialect.Postgres);
+        Check("mysql://u:p@h/db", DialectDetector.Detect("mysql://u:p@h/db"), Dialect.Mysql);
+        Check("mysql2://u:p@h/db", DialectDetector.Detect("mysql2://u:p@h/db"), Dialect.Mysql);
+        Check("mariadb://u:p@h/db", DialectDetector.Detect("mariadb://u:p@h/db"), Dialect.Mysql);
+        Check("Server=s;Port=3306;Database=d", DialectDetector.Detect("Server=s;Port=3306;Database=d"), Dialect.Mysql);
         Check("Server=s;Database=d", DialectDetector.Detect("Server=s;Database=d"), Dialect.Mssql);
     }
 
@@ -117,6 +121,16 @@ internal static class Program
             "Host=localhost;Database=an5_ci"
         );
         Check(
+            "mysql uri",
+            DialectDetector.NormalizeMysql("mysql://root:p%40ss@db.local:3306/an5_ci?sslmode=disable"),
+            "Server=db.local;Port=3306;Database=an5_ci;User Id=root;Password=p@ss;SslMode=None;AllowPublicKeyRetrieval=True"
+        );
+        Check(
+            "mysql ado passthrough",
+            DialectDetector.NormalizeMysql("Server=localhost;Port=3306;Database=an5_ci"),
+            "Server=localhost;Port=3306;Database=an5_ci"
+        );
+        Check(
             "mssql semicolon uri",
             DialectDetector.NormalizeMssql("sqlserver://localhost:1433;database=tempdb;user=sa;password=Pass123!;encrypt=false;trustServerCertificate=true"),
             "Server=localhost,1433;Database=tempdb;User Id=sa;Password=Pass123!;Encrypt=false;TrustServerCertificate=true"
@@ -133,6 +147,9 @@ internal static class Program
         Console.WriteLine("\n[quoting]");
         Check("sqlite column", SqlQuote.QuoteName("NameVi", Dialect.Sqlite), "\"NameVi\"");
         Check("sqlite embedded quote", SqlQuote.QuoteName("a\"b", Dialect.Sqlite), "\"a\"\"b\"");
+        Check("mysql column", SqlQuote.QuoteName("NameVi", Dialect.Mysql), "`NameVi`");
+        Check("mysql embedded backtick", SqlQuote.QuoteName("a`b", Dialect.Mysql), "`a``b`");
+        Check("mysql strips dbo table", SqlQuote.QuoteTable("dbo.users", Dialect.Mysql), "`users`");
         Check("mssql unchanged", SqlQuote.QuoteName("NameVi", Dialect.Mssql), "[NameVi]");
     }
 
@@ -870,7 +887,7 @@ INSERT INTO grp_orders VALUES
 
         try
         {
-            var strType = expectedDialect == Dialect.Mssql ? "NVARCHAR(255)" : "TEXT";
+            var strType = expectedDialect == Dialect.Mssql ? "NVARCHAR(255)" : (expectedDialect == Dialect.Mysql ? "VARCHAR(191)" : "TEXT");
             adapter.ExecuteRaw($"CREATE TABLE {Q(usersTbl)} ({Q("id")} INT PRIMARY KEY, {Q("email")} {strType}, {Q("created_at")} {strType})");
             adapter.ExecuteRaw($"CREATE TABLE {Q(profilesTbl)} ({Q("id")} INT PRIMARY KEY, {Q("user_id")} INT, {Q("bio")} {strType})");
             adapter.ExecuteRaw($"CREATE TABLE {Q(ordersTbl)} ({Q("id")} INT PRIMARY KEY, {Q("user_id")} INT, {Q("total")} INT, {Q("status")} {strType})");
@@ -1004,7 +1021,18 @@ INSERT INTO grp_orders VALUES
 
             var requireLive = string.Equals(Environment.GetEnvironmentVariable("REQUIRE_LIVE_DB"), "1", StringComparison.Ordinal);
             var pgUrl = Environment.GetEnvironmentVariable("POSTGRES_DATABASE_URL");
+            var mysqlUrl = Environment.GetEnvironmentVariable("MYSQL_DATABASE_URL");
             var mssqlUrl = Environment.GetEnvironmentVariable("MSSQL_DATABASE_URL");
+
+            if (!string.IsNullOrWhiteSpace(mysqlUrl))
+            {
+                RunLiveRelationAndTransactionSuite("MySQL", mysqlUrl, Dialect.Mysql);
+            }
+            else if (requireLive)
+            {
+                Console.WriteLine("  FAIL MYSQL_DATABASE_URL is required when REQUIRE_LIVE_DB=1");
+                _failed++;
+            }
 
             if (!string.IsNullOrWhiteSpace(pgUrl))
             {
