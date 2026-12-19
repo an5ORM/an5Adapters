@@ -5,12 +5,12 @@ import json
 import uuid
 from typing import Any, Dict, Generic, List, Optional, TypeVar
 try:
-    from .base import DIALECT_MSSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from .base.sql import _normalize_dataclass_dict
     from .base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, run_sqlite_vector_search, vector_distance
     from .base.vector_providers import VectorProviderError
 except ImportError:
-    from base import DIALECT_MSSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from base.sql import _normalize_dataclass_dict
     from base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, run_sqlite_vector_search, vector_distance
     from base.vector_providers import VectorProviderError
@@ -441,7 +441,7 @@ def _append_update_set(set_parts: List[str], values: List[Any], col: str, val: A
     # written as "is it Postgres" rather than "is it MSSQL" so a new dialect cannot
     # fall into the `%s` branch by default — which once made SQLite generate SQL it
     # could not parse.
-    placeholder = "%s" if dialect == DIALECT_POSTGRES else "?"
+    placeholder = "%s" if dialect in (DIALECT_POSTGRES, DIALECT_MYSQL) else "?"
     if isinstance(val, dict):
         if "increment" in val:
             set_parts.append(f"{quoted} = {quoted} + {placeholder}")
@@ -494,10 +494,10 @@ class AdapterTableClient(Generic[T]):
 
     @property
     def _nolock(self) -> str:
-        # `WITH (NOLOCK)` is an MSSQL table hint. PostgreSQL has none and SQLite
-        # has no equivalent concept at all — leaving it in makes every generated
+        # `WITH (NOLOCK)` is an MSSQL table hint. PostgreSQL, MySQL, and SQLite
+        # have no equivalent concept at all — leaving it in makes every generated
         # SELECT invalid SQL, failing on the first one.
-        return "" if self._dialect in (DIALECT_POSTGRES, DIALECT_SQLITE) else " WITH (NOLOCK)"
+        return "" if self._dialect in (DIALECT_POSTGRES, DIALECT_SQLITE, DIALECT_MYSQL) else " WITH (NOLOCK)"
 
     @property
     def _fields(self) -> List[Dict]:
@@ -561,11 +561,13 @@ class AdapterTableClient(Generic[T]):
         final_skip = _to_non_negative_int(skip)
         if take is None and final_skip <= 0:
             return ""
-        if self._dialect in (DIALECT_POSTGRES, DIALECT_SQLITE):
+        if self._dialect in (DIALECT_POSTGRES, DIALECT_SQLITE, DIALECT_MYSQL):
             if take is not None:
                 return f" LIMIT {_to_non_negative_int(take)} OFFSET {final_skip}"
             if self._dialect == DIALECT_SQLITE:
                 return f" LIMIT -1 OFFSET {final_skip}"
+            if self._dialect == DIALECT_MYSQL:
+                return f" LIMIT 18446744073709551615 OFFSET {final_skip}"
             return f" LIMIT ALL OFFSET {final_skip}"
         order_prefix = "" if order_sql else " ORDER BY (SELECT NULL)"
         if take is not None:
@@ -693,7 +695,7 @@ class AdapterTableClient(Generic[T]):
 
         cols = [k for k, v in data.items() if v is not None]
         values = [data[c] for c in cols]
-        placeholders = ", ".join(["%s" if self._dialect == DIALECT_POSTGRES else "?"] * len(cols))
+        placeholders = ", ".join(["%s" if self._dialect in (DIALECT_POSTGRES, DIALECT_MYSQL) else "?"] * len(cols))
         col_list = ", ".join(_quote(c, self._dialect) for c in cols)
         query = f"INSERT INTO {self._table_sql} ({col_list}) VALUES ({placeholders})"
         self._adapter.execute(query, values)
@@ -961,11 +963,15 @@ class AdapterTableClient(Generic[T]):
             query += f" ORDER BY {by_cols}"
         if has_take or has_skip:
             final_skip = _to_non_negative_int(skip)
-            if self._dialect in (DIALECT_POSTGRES, DIALECT_SQLITE):
+            if self._dialect in (DIALECT_POSTGRES, DIALECT_SQLITE, DIALECT_MYSQL):
                 if has_take:
                     query += f" LIMIT {_to_non_negative_int(take, 1)}"
                 elif self._dialect == DIALECT_SQLITE:
                     query += " LIMIT -1"
+                elif self._dialect == DIALECT_MYSQL:
+                    query += " LIMIT 18446744073709551615"
+                else:
+                    query += " LIMIT ALL"
                 query += f" OFFSET {final_skip}"
             else:
                 query += f" OFFSET {final_skip} ROWS"
@@ -1093,7 +1099,7 @@ class AdapterTableClient(Generic[T]):
                 if not ids:
                     return []
                 pk = self._primary_key()
-                ph = "%s" if self._dialect == DIALECT_POSTGRES else "?"
+                ph = "%s" if self._dialect in (DIALECT_POSTGRES, DIALECT_MYSQL) else "?"
                 in_list = ", ".join([ph] * len(ids))
                 pk_sql = _quote(pk, self._dialect)
                 rows = self._adapter.exec(f"SELECT * FROM {self._table_sql} WHERE {pk_sql} IN ({in_list})", ids)
@@ -1138,29 +1144,30 @@ class AdapterTableClient(Generic[T]):
             return self._score_vectors_in_memory(vector, take, where, vector_field, distance_metric)
 
         # 2. Native dialect execution (PostgreSQL pgvector / MSSQL VECTOR_DISTANCE).
-        try:
-            if self._dialect == DIALECT_POSTGRES:
-                op = "<=>" if distance_metric == "cosine" else ("<->" if distance_metric == "euclidean" else "<#>")
-                query = f"SELECT *, ({field_sql} {op} %s::vector) AS distance FROM {self._table_sql}"
-                query_params = [vec_json] + list(params.values())
-                if where_sql:
-                    query += f" WHERE {field_sql} IS NOT NULL AND ({where_sql})"
+        if self._dialect in (DIALECT_POSTGRES, DIALECT_MSSQL):
+            try:
+                if self._dialect == DIALECT_POSTGRES:
+                    op = "<=>" if distance_metric == "cosine" else ("<->" if distance_metric == "euclidean" else "<#>")
+                    query = f"SELECT *, ({field_sql} {op} %s::vector) AS distance FROM {self._table_sql}"
+                    query_params = [vec_json] + list(params.values())
+                    if where_sql:
+                        query += f" WHERE {field_sql} IS NOT NULL AND ({where_sql})"
+                    else:
+                        query += f" WHERE {field_sql} IS NOT NULL"
+                    query += f" ORDER BY distance ASC LIMIT {take}"
                 else:
-                    query += f" WHERE {field_sql} IS NOT NULL"
-                query += f" ORDER BY distance ASC LIMIT {take}"
-            else:
-                placeholder = "?"
-                query = f"SELECT TOP ({take}) *, VECTOR_DISTANCE('{distance_metric}', CAST({field_sql} AS VECTOR({dim}, float32)), CAST({placeholder} AS VECTOR({dim}, float32))) AS distance FROM {self._table_sql}{self._nolock}"
-                query_params = [vec_json] + list(params.values())
-                if where_sql:
-                    query += f" WHERE {field_sql} IS NOT NULL AND ({where_sql})"
-                else:
-                    query += f" WHERE {field_sql} IS NOT NULL"
-                query += " ORDER BY distance ASC"
+                    placeholder = "?"
+                    query = f"SELECT TOP ({take}) *, VECTOR_DISTANCE('{distance_metric}', CAST({field_sql} AS VECTOR({dim}, float32)), CAST({placeholder} AS VECTOR({dim}, float32))) AS distance FROM {self._table_sql}{self._nolock}"
+                    query_params = [vec_json] + list(params.values())
+                    if where_sql:
+                        query += f" WHERE {field_sql} IS NOT NULL AND ({where_sql})"
+                    else:
+                        query += f" WHERE {field_sql} IS NOT NULL"
+                    query += " ORDER BY distance ASC"
 
-            return self._adapter.exec(query, query_params)
-        except Exception:
-            pass
+                return self._adapter.exec(query, query_params)
+            except Exception:
+                pass
 
         # 3. Fallback: score the column in Python.
         return self._score_vectors_in_memory(vector, take, where, vector_field, distance_metric)

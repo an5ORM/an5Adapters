@@ -6,7 +6,7 @@ import uuid
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "python"))
 
 from an5_adapter import create_an5_adapter  # noqa: E402
-from base import DIALECT_MSSQL, DIALECT_POSTGRES, set_adapter_metadata  # noqa: E402
+from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, set_adapter_metadata  # noqa: E402
 from base.sql import _quote  # noqa: E402
 
 
@@ -72,7 +72,7 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
 
     q = lambda ident: _quote(ident, expected_dialect)
     q_users, q_posts, q_profiles, q_view = q(users_tbl), q(posts_tbl), q(profiles_tbl), q(active_view)
-    str_col = "NVARCHAR(255)" if expected_dialect == DIALECT_MSSQL else "TEXT"
+    str_col = "NVARCHAR(255)" if expected_dialect == DIALECT_MSSQL else ("VARCHAR(191)" if expected_dialect == DIALECT_MYSQL else "TEXT")
 
     try:
         adapter.execute_raw(f"CREATE TABLE {q_users} ({q('id')} {str_col} PRIMARY KEY, {q('name')} {str_col}, {q('score')} INT)")
@@ -187,11 +187,12 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
 def main() -> int:
     require_live = os.getenv("REQUIRE_LIVE_DB") == "1"
     pg_url = (os.getenv("POSTGRES_DATABASE_URL") or "").strip()
+    mysql_url = (os.getenv("MYSQL_DATABASE_URL") or "").strip()
     mssql_url = (os.getenv("MSSQL_DATABASE_URL") or "").strip()
 
-    if not pg_url and not mssql_url:
+    if not pg_url and not mysql_url and not mssql_url:
         if require_live:
-            print("FAIL POSTGRES_DATABASE_URL is required when REQUIRE_LIVE_DB=1", file=sys.stderr)
+            print("FAIL POSTGRES_DATABASE_URL / MYSQL_DATABASE_URL is required when REQUIRE_LIVE_DB=1", file=sys.stderr)
             return 1
         print("python live_db: no live database URLs set, skipping")
         return 0
@@ -200,6 +201,12 @@ def main() -> int:
         run_live_suite("PostgreSQL", pg_url, DIALECT_POSTGRES)
     elif require_live:
         print("FAIL POSTGRES_DATABASE_URL is required when REQUIRE_LIVE_DB=1", file=sys.stderr)
+        return 1
+
+    if mysql_url:
+        run_live_suite("MySQL", mysql_url, DIALECT_MYSQL)
+    elif require_live:
+        print("FAIL MYSQL_DATABASE_URL is required when REQUIRE_LIVE_DB=1", file=sys.stderr)
         return 1
 
     if mssql_url:

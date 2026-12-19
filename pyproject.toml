@@ -20,13 +20,16 @@ dependencies = [
   "psycopg2-binary>=2.9"
 ]
 
+[project.optional-dependencies]
+mysql = ["pymysql>=1.1"]
+
 [tool.setuptools]
 package-dir = {"" = "python"}
 py-modules = ["an5_adapter", "table_client"]
 # `sqlite` has to be listed here, or it is dropped from the installed package: the
 # build only closes over the packages named explicitly, so `import sqlite.provider`
 # breaks on a machine that installed the wheel while it still works from a checkout.
-packages = ["base", "mssql", "postgres", "sqlite", "nbase", "qdrant", "chroma", "pinecone", "weaviate", "milvus"]
+packages = ["base", "mssql", "postgres", "mysql", "sqlite", "nbase", "qdrant", "chroma", "pinecone", "weaviate", "milvus"]
 
 [tool.pyright]
 extraPaths = ["python"]

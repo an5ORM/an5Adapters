@@ -46,7 +46,7 @@ jobs:
         run: |
           python -m venv /tmp/wheel-venv
           /tmp/wheel-venv/bin/pip install --quiet dist-py/*.whl
-          /tmp/wheel-venv/bin/python -c "import an5_adapter, sqlite.provider"
+          /tmp/wheel-venv/bin/python -c "import an5_adapter, mysql.provider, sqlite.provider"
           sed -i '/sys.path.insert/d' test/python/sqlite_smoke.py
           /tmp/wheel-venv/bin/python test/python/sqlite_smoke.py
 

@@ -1,6 +1,6 @@
 from dataclasses import fields as dc_fields, is_dataclass
 from typing import Any, Dict, List, Optional
-from .dialects import DIALECT_MSSQL, DIALECT_POSTGRES, DIALECT_SQLITE
+from .dialects import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE
 from .metadata import (
     model_to_table,
     model_fields,
@@ -19,6 +19,9 @@ def _strip_wrapping(name: str, left: str, right: str) -> str:
 
 def _quote(name: str, dialect: str) -> str:
     raw = str(name)
+    if dialect == DIALECT_MYSQL:
+        unwrapped = _strip_wrapping(_strip_wrapping(_strip_wrapping(raw, "[", "]"), '"', '"'), "`", "`")
+        return f"`{unwrapped.replace('`', '``')}`"
     if dialect in (DIALECT_POSTGRES, DIALECT_SQLITE):
         unwrapped = _strip_wrapping(_strip_wrapping(raw, "[", "]"), '"', '"')
         return f'"{unwrapped.replace(chr(34), chr(34) * 2)}"'
@@ -228,7 +231,7 @@ def _build_expr_conditions(
         raise ValueError(f"Invalid collection filter value for field '{field_label}'; use {{'in': [...]}} instead")
 
     conditions: List[str] = []
-    placeholder = "%s" if dialect == DIALECT_POSTGRES else "?"
+    placeholder = "%s" if dialect in (DIALECT_POSTGRES, DIALECT_MYSQL) else "?"
 
     if value is None:
         conditions.append(f"{expr} IS NULL")
@@ -556,8 +559,8 @@ def _split_qualified(t: str) -> List[str]:
                 open_ch = ""
                 close_ch = ""
             continue
-        if ch in ("[", '"'):
-            open_ch, close_ch = ch, ("]" if ch == "[" else '"')
+        if ch in ("[", '"', "`"):
+            open_ch, close_ch = ch, ("]" if ch == "[" else ch)
             buf.append(ch)
             continue
         if ch == ".":
@@ -574,7 +577,11 @@ def _quote_table(t: str, dialect: str) -> str:
     # correct on MSSQL. Other dialects have to strip it and re-quote, or the
     # previous dialect's brackets follow the name into the new dialect.
     parts = _split_qualified(str(t))
-    if dialect == DIALECT_SQLITE and len(parts) == 2 and _strip_wrapping(_strip_wrapping(parts[0], "[", "]"), '"', '"').lower() == "dbo":
+    if (
+        dialect in (DIALECT_SQLITE, DIALECT_MYSQL)
+        and len(parts) == 2
+        and _strip_wrapping(_strip_wrapping(_strip_wrapping(parts[0], "[", "]"), '"', '"'), "`", "`").lower() == "dbo"
+    ):
         parts = parts[1:]
     if not parts:
         parts = [str(t)]

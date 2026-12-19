@@ -1,4 +1,4 @@
-from .dialects import DIALECT_MSSQL, DIALECT_POSTGRES, DIALECT_SQLITE, detect_dialect
+from .dialects import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, detect_dialect
 from .metadata import (
     model_to_table,
     model_fields,

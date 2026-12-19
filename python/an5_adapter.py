@@ -3,7 +3,7 @@
 from typing import Dict, List, Optional, Any
 
 try:
-    from .base import DIALECT_MSSQL, DIALECT_POSTGRES, DIALECT_SQLITE, detect_dialect, set_adapter_metadata
+    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, detect_dialect, set_adapter_metadata
     from .base.vectors import decode_vector, encode_vector, vector_distance
     from .base.vector_providers import (
         VectorProviderError,
@@ -12,11 +12,12 @@ try:
         is_vector_connection_string,
     )
     from .mssql import connect as connect_mssql
+    from .mysql import connect as connect_mysql, normalize_connection_string as _normalize_mysql_connection_string
     from .postgres import connect as connect_postgres, normalize_connection_string as _normalize_postgres_connection_string
     from .sqlite import connect as connect_sqlite, is_memory as is_sqlite_memory, register_vector_functions as register_sqlite_vector_functions
     from .table_client import AdapterTableClient, ViewClient
 except ImportError:
-    from base import DIALECT_MSSQL, DIALECT_POSTGRES, DIALECT_SQLITE, detect_dialect, set_adapter_metadata
+    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, detect_dialect, set_adapter_metadata
     from base.vectors import decode_vector, encode_vector, vector_distance
     from base.vector_providers import (
         VectorProviderError,
@@ -25,6 +26,7 @@ except ImportError:
         is_vector_connection_string,
     )
     from mssql import connect as connect_mssql
+    from mysql import connect as connect_mysql, normalize_connection_string as _normalize_mysql_connection_string
     from postgres import connect as connect_postgres, normalize_connection_string as _normalize_postgres_connection_string
     from sqlite import connect as connect_sqlite, is_memory as is_sqlite_memory, register_vector_functions as register_sqlite_vector_functions
     from table_client import AdapterTableClient, ViewClient
@@ -87,6 +89,8 @@ class An5Adapter:
             raise RuntimeError("Adapter is configured in vector-only mode and has no relational database connection.")
         if self._dialect == DIALECT_POSTGRES:
             return connect_postgres(self._conn_str)
+        if self._dialect == DIALECT_MYSQL:
+            return connect_mysql(self._conn_str)
         if self._dialect == DIALECT_SQLITE:
             conn = connect_sqlite(self._conn_str)
             support = register_sqlite_vector_functions(conn, self._sqlite_vec)
@@ -176,7 +180,7 @@ class An5Adapter:
                 "SQLite has no stored procedures. Use the generated table client "
                 "(db.<model>.*) or db.exec() with a parameterised query."
             )
-        if self._dialect == DIALECT_POSTGRES:
+        if self._dialect in (DIALECT_POSTGRES, DIALECT_MYSQL):
             placeholders = ", ".join(["%s"] * len(params or []))
             sql = f"CALL {proc_name}({placeholders})" if placeholders else f"CALL {proc_name}()"
         else:
@@ -190,7 +194,7 @@ class An5Adapter:
                 "SQLite has no stored procedures. Use the generated table client "
                 "(db.<model>.*) or db.execute() with a parameterised query."
             )
-        if self._dialect == DIALECT_POSTGRES:
+        if self._dialect in (DIALECT_POSTGRES, DIALECT_MYSQL):
             placeholders = ", ".join(["%s"] * len(params or []))
             sql = f"CALL {proc_name}({placeholders})" if placeholders else f"CALL {proc_name}()"
         else:
@@ -218,7 +222,7 @@ class An5Adapter:
             # only then do `commit()`/`rollback()` do anything.
             conn.isolation_level = ""
         else:
-            conn.autocommit = False
+            _set_autocommit(conn, False)
         self._txn_conn = conn
         try:
             result = fn(self)
@@ -232,9 +236,16 @@ class An5Adapter:
             if self._dialect == DIALECT_SQLITE:
                 conn.isolation_level = None
             else:
-                conn.autocommit = True
+                _set_autocommit(conn, True)
             if owned:
                 conn.close()
+
+def _set_autocommit(conn, enabled: bool) -> None:
+    attr = getattr(conn, "autocommit", None)
+    if callable(attr):
+        attr(enabled)
+    else:
+        conn.autocommit = enabled
 
 def create_an5_adapter(connection_string: str, sqlite_vec: Optional[str] = None, vector_strategy: Optional[str] = None) -> An5Adapter:
     return An5Adapter(connection_string, sqlite_vec=sqlite_vec, vector_strategy=vector_strategy)
@@ -249,9 +260,11 @@ __all__ = [
     "create_an5_adapter",
     "DIALECT_MSSQL",
     "DIALECT_POSTGRES",
+    "DIALECT_MYSQL",
     "DIALECT_SQLITE",
     "_detect_dialect",
     "_parse_connection_string",
     "_normalize_postgres_connection_string",
+    "_normalize_mysql_connection_string",
     "set_adapter_metadata",
 ]

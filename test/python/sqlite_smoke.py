@@ -30,10 +30,11 @@ import tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "python"))
 
 from an5_adapter import create_an5_adapter  # noqa: E402
-from base import DIALECT_MSSQL, DIALECT_POSTGRES, DIALECT_SQLITE, set_adapter_metadata  # noqa: E402
+from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, detect_dialect, set_adapter_metadata  # noqa: E402
 from base.sql import _quote_table  # noqa: E402
 from sqlite.provider import is_memory, parse_connection_string  # noqa: E402
 from mssql.provider import parse_connection_string as parse_mssql_connection_string  # noqa: E402
+from mysql.provider import normalize_connection_string as normalize_mysql_connection_string, parse_connection_string as parse_mysql_connection_string  # noqa: E402
 from postgres.provider import normalize_connection_string as normalize_postgres_connection_string  # noqa: E402
 
 DDL = [
@@ -122,15 +123,38 @@ def test_parsing():
         ),
         "DRIVER={ODBC Driver 18 for SQL Server};SERVER=sql.internal,1435;DATABASE=app;UID=sa;PWD=p@ss;Encrypt=no;TrustServerCertificate=yes;",
     )
+    check("mysql dialect detect", detect_dialect("mysql://root:pw@localhost:3306/app"), DIALECT_MYSQL)
+    check("mariadb dialect detect", detect_dialect("mariadb://root:pw@localhost:3307/app"), DIALECT_MYSQL)
+    check(
+        "mysql uri parse",
+        parse_mysql_connection_string("mysql://alice:s%40cret@db.internal:3307/app?charset=utf8mb4"),
+        {
+            "host": "db.internal",
+            "port": 3307,
+            "charset": "utf8mb4",
+            "connect_timeout": 10,
+            "autocommit": True,
+            "user": "alice",
+            "password": "s@cret",
+            "database": "app",
+        },
+    )
+    check(
+        "mysql ado normalize",
+        normalize_mysql_connection_string("Server=db.internal;Port=3306;Database=app;Uid=root;Pwd=p@ss;"),
+        "mysql://root:p%40ss@db.internal:3306/app",
+    )
 
 
 def test_quoting():
-    print("\n[quoting: MSSQL khong doi, Postgres/SQLite boc lai]")
+    print("\n[quoting: MSSQL khong doi, Postgres/SQLite/MySQL boc lai]")
     check("mssql qualified", _quote_table("[main].[Catalog]", DIALECT_MSSQL), "[main].[Catalog]")
     check("mssql plain", _quote_table("Catalog", DIALECT_MSSQL), "[Catalog]")
     check("sqlite qualified", _quote_table("[main].[Catalog]", DIALECT_SQLITE), '"main"."Catalog"')
     check("sqlite plain", _quote_table("Catalog", DIALECT_SQLITE), '"Catalog"')
     check("postgres qualified", _quote_table("[main].[Catalog]", DIALECT_POSTGRES), '"main"."Catalog"')
+    check("mysql dbo stripped", _quote_table("[dbo].[users]", DIALECT_MYSQL), "`users`")
+    check("mysql escaped backtick", _quote_table("weird`tbl", DIALECT_MYSQL), "`weird``tbl`")
     check("dotted literal kept", _quote_table("[odd].[na.me]", DIALECT_SQLITE), '"odd"."na.me"')
 
 
@@ -197,10 +221,26 @@ def test_crud(url, label):
     db.close()
 
 
+def test_mysql_sql():
+    print("\n[mysql sql]")
+    from base.sql import _parse_where
+
+    params = {}
+    clause = _parse_where("catalog", {"label": {"contains": "abc", "mode": "insensitive"}}, params, DIALECT_MYSQL)
+    check("mysql where sql", clause, "LOWER(`label`) LIKE LOWER(%s)")
+    check("mysql where params", list(params.values()), ["%abc%"])
+
+    adapter = create_an5_adapter("mysql://root:pw@localhost:3306/app")
+    check("mysql adapter dialect", adapter._dialect, DIALECT_MYSQL)
+    check("mysql nolock", adapter.catalog._nolock, "")
+    check("mysql skip-only pagination", adapter.catalog._pagination(None, 2, ""), " LIMIT 18446744073709551615 OFFSET 2")
+
+
 def main():
     set_adapter_metadata(METADATA)
     test_parsing()
     test_quoting()
+    test_mysql_sql()
     test_crud("sqlite:///:memory:", "bo nho")
     path = os.path.join(tempfile.gettempdir(), "an5_sqlite_smoke.db")
     for suffix in ("", "-wal", "-shm"):

@@ -12,7 +12,7 @@ const suites = liveOnly
       ['test/python/sqlite_smoke.py'],
       ['test/python/sqlite_vector.py'],
       ['test/python/vector_providers.py'],
-      ...(process.env.POSTGRES_DATABASE_URL || process.env.REQUIRE_LIVE_DB === '1'
+      ...(process.env.POSTGRES_DATABASE_URL || process.env.MYSQL_DATABASE_URL || process.env.REQUIRE_LIVE_DB === '1'
         ? [['test/python/live_db.py']]
         : []),
     ];
