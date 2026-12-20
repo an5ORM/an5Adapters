@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -19,16 +20,21 @@ namespace An5Adapters.Vector
 
         private async Task<int> MilvusUpsertAsync(List<VectorRecord> list, string col, CancellationToken ct)
         {
-            await SendJsonAsync(
-                HttpMethod.Post,
-                "/v2/vectordb/entities/upsert",
-                new
+            var rows = list.Select(v =>
+            {
+                var row = new Dictionary<string, object?>();
+                if (v.Metadata != null)
                 {
-                    collectionName = col,
-                    dbName = DbName,
-                    data = list.Select(v => new { id = v.Id, vector = v.Vector }),
-                },
-                ct);
+                    foreach (var kv in v.Metadata) row[kv.Key] = kv.Value;
+                }
+                row["id"] = v.Id;
+                row["vector"] = v.Vector;
+                return row;
+            });
+            object body = DbName is null
+                ? new { collectionName = col, data = rows }
+                : new { collectionName = col, dbName = DbName, data = rows };
+            await SendJsonAsync(HttpMethod.Post, "/v2/vectordb/entities/upsert", body, ct);
             return list.Count;
         }
         private async Task<List<VectorSearchHit>> MilvusSearchAsync(List<double> vec, int k, string col, CancellationToken ct)
@@ -45,10 +51,10 @@ namespace An5Adapters.Vector
                     ? (idEl.ValueKind == JsonValueKind.String ? idEl.GetString() ?? string.Empty : idEl.GetRawText())
                     : string.Empty;
                 var distance = el.TryGetProperty("distance", out var d) ? d.GetDouble() : 0.0;
-                var metadata = JsonSerializer.Deserialize<Dictionary<string, object?>>(el.GetRawText());
-                metadata?.Remove("id");
-                metadata?.Remove("distance");
-                metadata?.Remove("vector");
+                var metadata = DeserializeJsonObject(el);
+                metadata.Remove("id");
+                metadata.Remove("distance");
+                metadata.Remove("vector");
                 hits.Add(new VectorSearchHit { Id = id, Distance = distance, Metadata = metadata });
             }
             return hits;
@@ -65,3 +71,4 @@ namespace An5Adapters.Vector
         }
     }
 }
+#nullable restore

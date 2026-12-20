@@ -468,6 +468,29 @@ test('.NET MSSQL provider uses Microsoft.Data.SqlClient', () => {
   assertNotIncludes(script, 'System.Data.SqlClient');
 });
 
+test('.NET vector providers enable nullable annotations and preserve metadata', () => {
+  const vectorFiles = [
+    path.join(__dirname, '..', 'dotnet', 'Vector', 'VectorProviders.cs'),
+    path.join(__dirname, '..', 'dotnet', 'NBase', 'NBaseVectorProvider.cs'),
+    path.join(__dirname, '..', 'dotnet', 'Qdrant', 'QdrantVectorProvider.cs'),
+    path.join(__dirname, '..', 'dotnet', 'Chroma', 'ChromaVectorProvider.cs'),
+    path.join(__dirname, '..', 'dotnet', 'Pinecone', 'PineconeVectorProvider.cs'),
+    path.join(__dirname, '..', 'dotnet', 'Weaviate', 'WeaviateVectorProvider.cs'),
+    path.join(__dirname, '..', 'dotnet', 'Milvus', 'MilvusVectorProvider.cs'),
+  ];
+  for (const file of vectorFiles) {
+    const src = fs.readFileSync(file, 'utf8');
+    assertIncludes(src, '#nullable enable');
+    assertIncludes(src, '#nullable restore');
+  }
+  const qdrant = fs.readFileSync(path.join(__dirname, '..', 'dotnet', 'Qdrant', 'QdrantVectorProvider.cs'), 'utf8');
+  const pinecone = fs.readFileSync(path.join(__dirname, '..', 'dotnet', 'Pinecone', 'PineconeVectorProvider.cs'), 'utf8');
+  const milvus = fs.readFileSync(path.join(__dirname, '..', 'dotnet', 'Milvus', 'MilvusVectorProvider.cs'), 'utf8');
+  assertIncludes(qdrant, 'ReadJsonMetadata(el, "payload")');
+  assertIncludes(pinecone, 'ReadJsonMetadata(el, "metadata")');
+  assertIncludes(milvus, 'v.Metadata');
+});
+
 // ─── Golang Adapter ───────────────────────────────────────────────────────────
 
 console.log('\nGolang Adapter:');

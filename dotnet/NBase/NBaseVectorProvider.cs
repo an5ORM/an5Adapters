@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -116,11 +117,7 @@ namespace An5Adapters.Vector
             foreach (var el in arr.EnumerateArray())
             {
                 var wireId = el.TryGetProperty("id", out var idEl) ? idEl.GetRawText() : string.Empty;
-                Dictionary<string, object?>? metadata = null;
-                if (el.TryGetProperty("metadata", out var metaEl) && metaEl.ValueKind == JsonValueKind.Object)
-                {
-                    metadata = JsonSerializer.Deserialize<Dictionary<string, object?>>(metaEl.GetRawText());
-                }
+                var metadata = ReadJsonMetadata(el, "metadata");
                 var originalId = NBaseIds.Resolve(wireId, metadata);
                 var distance = el.TryGetProperty("distance", out var d) ? d.GetDouble() : 0.0;
                 hits.Add(new VectorSearchHit
@@ -143,3 +140,4 @@ namespace An5Adapters.Vector
         }
     }
 }
+#nullable restore

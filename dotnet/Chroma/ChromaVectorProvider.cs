@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -55,7 +56,7 @@ namespace An5Adapters.Vector
                 Dictionary<string, object?>? metadata = null;
                 if (metaRow.ValueKind == JsonValueKind.Array && i < metaRow.GetArrayLength() && metaRow[i].ValueKind == JsonValueKind.Object)
                 {
-                    metadata = JsonSerializer.Deserialize<Dictionary<string, object?>>(metaRow[i].GetRawText());
+                    metadata = DeserializeJsonObject(metaRow[i]);
                 }
                 hits.Add(new VectorSearchHit
                 {
@@ -102,3 +103,4 @@ namespace An5Adapters.Vector
         }
     }
 }
+#nullable restore

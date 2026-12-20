@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -162,6 +163,25 @@ namespace An5Adapters.Vector
                 query.GetValueOrDefault("method"));
         }
 
+        private static string ReadJsonId(JsonElement el, string prop = "id")
+        {
+            if (!el.TryGetProperty(prop, out var idEl)) return string.Empty;
+            return idEl.ValueKind == JsonValueKind.String ? (idEl.GetString() ?? string.Empty) : idEl.GetRawText();
+        }
+
+        private static Dictionary<string, object?> DeserializeJsonObject(JsonElement obj)
+            => JsonSerializer.Deserialize<Dictionary<string, object?>>(obj.GetRawText()) ?? new();
+
+        private static Dictionary<string, object?>? ReadJsonMetadata(JsonElement el, string prop)
+        {
+            if (el.TryGetProperty(prop, out var metaEl) && metaEl.ValueKind == JsonValueKind.Object)
+                return DeserializeJsonObject(metaEl);
+            return null;
+        }
+
+        private static double SimilarityToDistance(double score, string distanceMetric)
+            => distanceMetric == "euclidean" ? score : (distanceMetric == "dot" ? -score : 1.0 - score);
+
         private async Task<JsonDocument> SendJsonAsync(HttpMethod method, string path, object? payload, CancellationToken ct)
         {
             using var req = new HttpRequestMessage(method, Endpoint + path);
@@ -255,3 +275,4 @@ namespace An5Adapters.Vector
         }
     }
 }
+#nullable restore

@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -46,8 +47,8 @@ namespace An5Adapters.Vector
                     ? (idEl.ValueKind == JsonValueKind.String ? idEl.GetString() ?? string.Empty : idEl.GetRawText())
                     : string.Empty;
                 var distance = additional.ValueKind == JsonValueKind.Object && additional.TryGetProperty("distance", out var d) ? d.GetDouble() : 0.0;
-                var metadata = JsonSerializer.Deserialize<Dictionary<string, object?>>(el.GetRawText());
-                metadata?.Remove("_additional");
+                var metadata = DeserializeJsonObject(el);
+                metadata.Remove("_additional");
                 hits.Add(new VectorSearchHit { Id = id, Distance = distance, Metadata = metadata });
             }
             return hits;
@@ -63,3 +64,4 @@ namespace An5Adapters.Vector
         }
     }
 }
+#nullable restore

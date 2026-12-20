@@ -38,6 +38,10 @@ try {
   copy('dotnet/Mysql/MysqlEngine.cs', 'Mysql/MysqlEngine.cs');
   copy('dotnet/Sqlite/SqliteEngine.cs', 'Sqlite/SqliteEngine.cs');
   copy('dotnet/Sqlite/SqliteVectors.cs', 'Sqlite/SqliteVectors.cs');
+  copy('dotnet/Vector/VectorProviders.cs', 'Vector/VectorProviders.cs');
+  for (const name of ['NBase', 'Qdrant', 'Chroma', 'Pinecone', 'Weaviate', 'Milvus']) {
+    copy(`dotnet/${name}/${name}VectorProvider.cs`, `${name}/${name}VectorProvider.cs`);
+  }
   copy('test/dotnet/Program.cs', 'Program.cs');
   copy('test/fixtures/query-semantics.json', 'query-semantics.json');
 

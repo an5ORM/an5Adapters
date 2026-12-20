@@ -1,3 +1,4 @@
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -44,8 +45,9 @@ namespace An5Adapters.Vector
                 var score = el.TryGetProperty("score", out var s) ? s.GetDouble() : 0.0;
                 hits.Add(new VectorSearchHit
                 {
-                    Id = el.GetProperty("id").ToString(),
-                    Distance = distanceMetric == "euclidean" ? score : (distanceMetric == "dot" ? -score : 1.0 - score),
+                    Id = ReadJsonId(el),
+                    Distance = SimilarityToDistance(score, distanceMetric),
+                    Metadata = ReadJsonMetadata(el, "metadata"),
                 });
             }
             return hits;
@@ -58,3 +60,4 @@ namespace An5Adapters.Vector
         }
     }
 }
+#nullable restore
