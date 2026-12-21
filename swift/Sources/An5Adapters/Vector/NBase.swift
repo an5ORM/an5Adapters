@@ -38,4 +38,82 @@ public enum NBaseIds {
         }
         return hash(id)
     }
+
+    /// Recovers the AN5 id a search hit was written with from metadata or a legacy `Model:id` id.
+    public static func resolve(
+        _ wireId: String,
+        metadata: [String: String]?,
+        idField: String = "an5Id",
+        modelField: String = "an5Model"
+    ) -> String {
+        let raw = metadata?[idField] ?? ""
+        let model = metadata?[modelField] ?? ""
+        if !raw.isEmpty {
+            return model.isEmpty ? raw : "\(model):\(raw)"
+        }
+        if !wireId.isEmpty && wireId.allSatisfy({ $0 >= "0" && $0 <= "9" }) {
+            return ""
+        }
+        if let colon = wireId.firstIndex(of: ":") {
+            return String(wireId[wireId.index(after: colon)...])
+        }
+        return wireId
+    }
+}
+
+extension HttpVectorStoreClient {
+    func nbaseHealth() throws -> Bool {
+        _ = try sendJSON(method: "GET", path: "/health")
+        return true
+    }
+
+    func nbaseUpsert(_ vectors: [VectorRecord]) throws -> Int {
+        let items: [[String: Any]] = vectors.map { v in
+            var row: [String: Any] = [
+                "id": NBaseIds.id(v.id),
+                "vector": v.vector,
+            ]
+            if let meta = v.metadata, !meta.isEmpty {
+                row["metadata"] = meta
+            }
+            return row
+        }
+        let doc = try sendJSON(method: "POST", path: "/api/vectors", payload: ["vectors": items])
+        if let added = doc["added"] as? NSNumber { return added.intValue }
+        if let count = doc["count"] as? NSNumber { return count.intValue }
+        return vectors.count
+    }
+
+    func nbaseSearch(_ vector: [Double], k: Int, distanceMetric: String) throws -> [VectorSearchHit] {
+        var body: [String: Any] = [
+            "query": vector,
+            "k": k,
+            "metric": distanceMetric,
+            "includeMetadata": true,
+        ]
+        if let method, !method.isEmpty {
+            body["mode"] = method == "clustered" ? "auto" : method
+        }
+        let doc = try sendJSON(method: "POST", path: "/api/search", payload: body)
+        guard let arr = doc["results"] as? [[String: Any]] else { return [] }
+        return arr.map { el in
+            let wireId = Self.readId(el["id"])
+            let metadata = Self.stringMap(from: el["metadata"])
+            let original = NBaseIds.resolve(wireId, metadata: metadata)
+            let distance = Self.readDouble(el["distance"]) ?? 0.0
+            return VectorSearchHit(
+                id: original.isEmpty ? wireId : original,
+                distance: distance,
+                metadata: metadata
+            )
+        }
+    }
+
+    func nbaseDelete(_ ids: [String]) throws -> Int {
+        for id in ids {
+            let encoded = Self.pathSegment(NBaseIds.id(id))
+            _ = try sendJSON(method: "DELETE", path: "/api/vectors/\(encoded)")
+        }
+        return ids.count
+    }
 }

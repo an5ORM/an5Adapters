@@ -886,6 +886,18 @@ test('Java vector providers preserve metadata and implement delete', () => {
   }
 });
 
+test('Swift vector client implements health, upsert, search, delete and NBaseIds.resolve across providers', () => {
+  const client = fs.readFileSync(path.join(__dirname, '..', 'swift', 'Sources', 'An5Adapters', 'Vector', 'HttpVectorStoreClient.swift'), 'utf8');
+  const nbase = fs.readFileSync(path.join(__dirname, '..', 'swift', 'Sources', 'An5Adapters', 'Vector', 'NBase.swift'), 'utf8');
+  const kind = fs.readFileSync(path.join(__dirname, '..', 'swift', 'Sources', 'An5Adapters', 'Vector', 'VectorProviderKind.swift'), 'utf8');
+  assertIncludes(kind, 'VectorHttpTransport');
+  assertIncludes(kind, 'public let metadata: [String: String]?');
+  assertIncludes(nbase, 'public static func resolve(');
+  for (const method of ['func health()', 'func upsert(', 'func search(', 'func delete(']) {
+    assertIncludes(client, method);
+  }
+});
+
 // ─── Summary ─────────────────────────────────────────────────────────────────
 
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);

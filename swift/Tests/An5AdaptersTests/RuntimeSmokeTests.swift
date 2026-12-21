@@ -27,6 +27,16 @@ final class RuntimeSmokeTests: XCTestCase {
         XCTAssertEqual(Dialect.detect(":memory:"), .sqlite)
     }
 
+    private final class RecordedRequests: @unchecked Sendable {
+        struct Entry {
+            let method: String
+            let url: String
+            let headers: [String: String]
+            let body: String
+        }
+        var items: [Entry] = []
+    }
+
     func testNBaseIds() {
         let wire = NBaseIds.id("Doc:1")
         XCTAssertFalse(wire.isEmpty)
@@ -36,6 +46,185 @@ final class RuntimeSmokeTests: XCTestCase {
         XCTAssertEqual(NBaseIds.id("42"), "42")
         XCTAssertEqual(VectorProviderKind.nbase.rawValue, "nbase")
         XCTAssertEqual(HttpVectorStoreClient.detectProvider("nbase://localhost:1307"), .nbase)
+        XCTAssertEqual(NBaseIds.resolve("99", metadata: ["an5Id": "1"]), "1")
+        XCTAssertEqual(NBaseIds.resolve("99", metadata: ["an5Model": "Doc", "an5Id": "7"]), "Doc:7")
+        XCTAssertEqual(NBaseIds.resolve("99", metadata: nil), "")
+    }
+
+    func testAllVectorProvidersOffline() throws {
+        XCTAssertEqual(HttpVectorStoreClient.detectProvider("qdrant://localhost:6333/docs"), .qdrant)
+        XCTAssertEqual(HttpVectorStoreClient.detectProvider("chroma://localhost:8000/docs"), .chroma)
+        XCTAssertEqual(HttpVectorStoreClient.detectProvider("pinecone://idx.local/ns"), .pinecone)
+        XCTAssertEqual(HttpVectorStoreClient.detectProvider("weaviate://localhost:8080/Docs"), .weaviate)
+        XCTAssertEqual(HttpVectorStoreClient.detectProvider("milvus://localhost:19530/docs"), .milvus)
+        XCTAssertTrue(HttpVectorStoreClient.isVectorConnectionString("qdrant://localhost/docs"))
+        XCTAssertFalse(HttpVectorStoreClient.isVectorConnectionString("postgres://user@localhost/db"))
+
+        let meta = ["id": "ignored-meta-id", "tag": "alpha"]
+
+        func makeTransport(
+            _ recorder: RecordedRequests,
+            responder: @escaping @Sendable (_ method: String, _ url: String) -> (Int, String)
+        ) -> VectorHttpTransport {
+            return { method, url, headers, body, _ in
+                let text = body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                recorder.items.append(.init(method: method, url: url, headers: headers, body: text))
+                let (status, json) = responder(method, url)
+                return (status, Data(json.utf8))
+            }
+        }
+
+        // 1. NBase
+        let nbRec = RecordedRequests()
+        let nbase = try HttpVectorStoreClient.fromConnectionString(
+            "nbase://localhost:1307/docs?apiKey=nb-key&method=hnsw",
+            transport: makeTransport(nbRec) { method, url in
+                if url.hasSuffix("/health") { return (200, "{}") }
+                if url.hasSuffix("/api/vectors") && method == "POST" { return (200, "{\"added\":1}") }
+                if url.hasSuffix("/api/search") {
+                    return (200, "{\"results\":[{\"id\":99,\"distance\":0.15,\"metadata\":{\"an5Id\":\"ext-1\",\"tag\":\"nb-meta\"}}]}")
+                }
+                if method == "DELETE" && url.contains("/api/vectors/") { return (200, "{}") }
+                return (404, "{}")
+            }
+        )
+        XCTAssertTrue(nbase.health())
+        XCTAssertEqual(try nbase.upsert([VectorRecord(id: "ext-1", vector: [1.0, 0.0], metadata: meta)]), 1)
+        let nbHits = try nbase.search([1.0, 0.0], k: 3, distanceMetric: "cosine")
+        XCTAssertEqual(nbHits.count, 1)
+        XCTAssertEqual(nbHits[0].id, "ext-1")
+        XCTAssertEqual(nbHits[0].distance, 0.15, accuracy: 1e-6)
+        XCTAssertEqual(nbHits[0].metadata?["tag"], "nb-meta")
+        XCTAssertEqual(try nbase.delete(["ext-1"]), 1)
+        XCTAssertEqual(nbRec.items[0].headers["Authorization"], "Bearer nb-key")
+        XCTAssertTrue(nbRec.items[2].body.contains("\"mode\":\"hnsw\""))
+
+        // 2. Qdrant
+        let qRec = RecordedRequests()
+        let qdrant = try HttpVectorStoreClient.fromConnectionString(
+            "qdrant://q.local/docs?apiKey=q-key",
+            transport: makeTransport(qRec) { _, url in
+                if url.hasSuffix("/healthz") { return (200, "{}") }
+                if url.hasSuffix("/collections/docs/points?wait=true") { return (200, "{\"status\":\"ok\"}") }
+                if url.hasSuffix("/collections/docs/points/search") {
+                    return (200, "{\"result\":[{\"id\":\"q1\",\"score\":0.75,\"payload\":{\"tag\":\"q-meta\"}}]}")
+                }
+                if url.hasSuffix("/collections/docs/points/delete?wait=true") { return (200, "{\"status\":\"ok\"}") }
+                return (404, "{}")
+            }
+        )
+        XCTAssertTrue(qdrant.health())
+        XCTAssertEqual(try qdrant.upsert([VectorRecord(id: "q1", vector: [1.0, 0.0], metadata: meta)]), 1)
+        let qHits = try qdrant.search([1.0, 0.0], k: 2, distanceMetric: "cosine")
+        XCTAssertEqual(qHits.count, 1)
+        XCTAssertEqual(qHits[0].id, "q1")
+        XCTAssertEqual(qHits[0].distance, 0.25, accuracy: 1e-6)
+        XCTAssertEqual(qHits[0].metadata?["tag"], "q-meta")
+        XCTAssertEqual(try qdrant.delete(["q1"]), 1)
+        XCTAssertEqual(qRec.items[0].headers["api-key"], "q-key")
+        XCTAssertEqual(qRec.items[1].method, "PUT")
+        XCTAssertTrue(qRec.items[1].body.contains("\"payload\""))
+
+        // 3. Chroma
+        let cRec = RecordedRequests()
+        let chroma = try HttpVectorStoreClient.fromConnectionString(
+            "chroma://c.local/docs?token=c-tok",
+            transport: makeTransport(cRec) { _, url in
+                if url.hasSuffix("/api/v2/heartbeat") { return (200, "{}") }
+                if url.hasSuffix("/collections/docs") { return (200, "{\"id\":\"col-uuid\"}") }
+                if url.hasSuffix("/collections/col-uuid/upsert") { return (200, "{}") }
+                if url.hasSuffix("/collections/col-uuid/query") {
+                    return (200, "{\"ids\":[[\"c1\"]],\"distances\":[[0.125]],\"metadatas\":[[{\"tag\":\"c-meta\"}]]}")
+                }
+                if url.hasSuffix("/collections/col-uuid/delete") { return (200, "{}") }
+                return (404, "{}")
+            }
+        )
+        XCTAssertTrue(chroma.health())
+        XCTAssertEqual(try chroma.upsert([VectorRecord(id: "c1", vector: [1.0, 0.0], metadata: meta)]), 1)
+        let cHits = try chroma.search([1.0, 0.0], k: 2)
+        XCTAssertEqual(cHits.count, 1)
+        XCTAssertEqual(cHits[0].id, "c1")
+        XCTAssertEqual(cHits[0].distance, 0.125, accuracy: 1e-6)
+        XCTAssertEqual(cHits[0].metadata?["tag"], "c-meta")
+        XCTAssertEqual(try chroma.delete(["c1"]), 1)
+        XCTAssertEqual(cRec.items[0].headers["Authorization"], "Bearer c-tok")
+        XCTAssertTrue(cRec.items[2].body.contains("\"metadatas\""))
+
+        // 4. Pinecone
+        let pRec = RecordedRequests()
+        let pinecone = try HttpVectorStoreClient.fromConnectionString(
+            "pinecone://idx.pinecone.io/ns1?apiKey=p-key",
+            transport: makeTransport(pRec) { _, url in
+                if url.hasSuffix("/describe_index_stats") { return (200, "{}") }
+                if url.hasSuffix("/vectors/upsert") { return (200, "{\"upsertedCount\":1}") }
+                if url.hasSuffix("/query") {
+                    return (200, "{\"matches\":[{\"id\":\"p1\",\"score\":0.8,\"metadata\":{\"tag\":\"p-meta\"}}]}")
+                }
+                if url.hasSuffix("/vectors/delete") { return (200, "{}") }
+                return (404, "{}")
+            }
+        )
+        XCTAssertTrue(pinecone.health())
+        XCTAssertEqual(try pinecone.upsert([VectorRecord(id: "p1", vector: [1.0, 0.0], metadata: meta)]), 1)
+        let pHits = try pinecone.search([1.0, 0.0], k: 2, distanceMetric: "cosine")
+        XCTAssertEqual(pHits.count, 1)
+        XCTAssertEqual(pHits[0].id, "p1")
+        XCTAssertEqual(pHits[0].distance, 0.2, accuracy: 1e-6)
+        XCTAssertEqual(pHits[0].metadata?["tag"], "p-meta")
+        XCTAssertEqual(try pinecone.delete(["p1"]), 1)
+        XCTAssertEqual(pRec.items[0].headers["api-key"], "p-key")
+        XCTAssertTrue(pRec.items[1].body.contains("\"namespace\":\"ns1\""))
+
+        // 5. Weaviate
+        let wRec = RecordedRequests()
+        let weaviate = try HttpVectorStoreClient.fromConnectionString(
+            "weaviate://w.local/Docs?token=w-tok",
+            transport: makeTransport(wRec) { method, url in
+                if url.hasSuffix("/v1/.well-known/ready") { return (200, "{}") }
+                if url.hasSuffix("/v1/batch/objects") { return (200, "{}") }
+                if url.hasSuffix("/v1/graphql") {
+                    return (200, "{\"data\":{\"Get\":{\"Docs\":[{\"_additional\":{\"id\":\"w1\",\"distance\":0.05},\"tag\":\"w-meta\"}]}}}")
+                }
+                if method == "DELETE" && url.hasSuffix("/v1/objects/Docs/w1") { return (200, "{}") }
+                return (404, "{}")
+            }
+        )
+        XCTAssertTrue(weaviate.health())
+        XCTAssertEqual(try weaviate.upsert([VectorRecord(id: "w1", vector: [1.0, 0.0], metadata: meta)]), 1)
+        let wHits = try weaviate.search([1.0, 0.0], k: 2)
+        XCTAssertEqual(wHits.count, 1)
+        XCTAssertEqual(wHits[0].id, "w1")
+        XCTAssertEqual(wHits[0].distance, 0.05, accuracy: 1e-6)
+        XCTAssertEqual(wHits[0].metadata?["tag"], "w-meta")
+        XCTAssertEqual(try weaviate.delete(["w1"]), 1)
+        XCTAssertTrue(wRec.items[1].body.contains("\"properties\""))
+
+        // 6. Milvus
+        let mRec = RecordedRequests()
+        let milvus = try HttpVectorStoreClient.fromConnectionString(
+            "milvus://m.local/docs?token=m-tok&dbName=prod",
+            transport: makeTransport(mRec) { _, url in
+                if url.hasSuffix("/v2/vectordb/collections/list") { return (200, "{\"data\":[\"docs\"]}") }
+                if url.hasSuffix("/v2/vectordb/entities/upsert") { return (200, "{}") }
+                if url.hasSuffix("/v2/vectordb/entities/search") {
+                    return (200, "{\"data\":[{\"id\":\"m1\",\"distance\":0.15,\"tag\":\"m-meta\"}]}")
+                }
+                if url.hasSuffix("/v2/vectordb/entities/delete") { return (200, "{}") }
+                return (404, "{}")
+            }
+        )
+        XCTAssertTrue(milvus.health())
+        XCTAssertEqual(try milvus.upsert([VectorRecord(id: "m1", vector: [1.0, 0.0], metadata: meta)]), 1)
+        let mHits = try milvus.search([1.0, 0.0], k: 2)
+        XCTAssertEqual(mHits.count, 1)
+        XCTAssertEqual(mHits[0].id, "m1")
+        XCTAssertEqual(mHits[0].distance, 0.15, accuracy: 1e-6)
+        XCTAssertEqual(mHits[0].metadata?["tag"], "m-meta")
+        XCTAssertEqual(try milvus.delete(["m1"]), 1)
+        XCTAssertTrue(mRec.items[1].body.contains("\"id\":\"m1\""))
+        XCTAssertFalse(mRec.items[1].body.contains("ignored-meta-id"))
+        XCTAssertTrue(mRec.items[1].body.contains("\"dbName\":\"prod\""))
     }
 
     func testQuoting() {

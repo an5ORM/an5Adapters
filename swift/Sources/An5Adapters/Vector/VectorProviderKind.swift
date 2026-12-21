@@ -27,12 +27,23 @@ public struct VectorRecord: Sendable {
 public struct VectorSearchHit: Sendable {
     public let id: String
     public let distance: Double
+    public let metadata: [String: String]?
 
-    public init(id: String, distance: Double) {
+    public init(id: String, distance: Double, metadata: [String: String]? = nil) {
         self.id = id
         self.distance = distance
+        self.metadata = metadata
     }
 }
+
+/// Pluggable HTTP transport for vector store operations and offline testing.
+public typealias VectorHttpTransport = @Sendable (
+    _ method: String,
+    _ url: String,
+    _ headers: [String: String],
+    _ body: Data?,
+    _ timeoutMs: Int
+) throws -> (status: Int, data: Data)
 
 /// Connection defaults a provider contributes to connection-string parsing.
 struct VectorProviderDescriptor {
