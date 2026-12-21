@@ -19,4 +19,7 @@ public interface WireProvider {
 
     String search(VectorStoreProvider client, List<Double> vector, int k, String metric)
             throws IOException, InterruptedException;
+
+    int delete(VectorStoreProvider client, List<String> ids)
+            throws IOException, InterruptedException;
 }

@@ -23,7 +23,10 @@ public final class QdrantVectorProvider implements WireProvider {
             if (i > 0) sb.append(',');
             VectorStoreProvider.VectorRecord r = vectors.get(i);
             sb.append("{\"id\":").append(VectorStoreProvider.quote(r.id))
-              .append(",\"vector\":").append(VectorStoreProvider.vecJson(r.vector)).append('}');
+              .append(",\"vector\":").append(VectorStoreProvider.vecJson(r.vector));
+            String meta = VectorStoreProvider.metadataJson(r.metadata);
+            if (meta != null) sb.append(",\"payload\":").append(meta);
+            sb.append('}');
         }
         sb.append("]}");
         client.call("PUT", "/collections/" + VectorStoreProvider.enc(client.collection()) + "/points?wait=true", sb.toString());
@@ -35,5 +38,13 @@ public final class QdrantVectorProvider implements WireProvider {
             throws IOException, InterruptedException {
         return client.call("POST", "/collections/" + VectorStoreProvider.enc(client.collection()) + "/points/search",
                 "{\"vector\":" + VectorStoreProvider.vecJson(vector) + ",\"limit\":" + k + ",\"with_payload\":true}");
+    }
+
+    @Override
+    public int delete(VectorStoreProvider client, List<String> ids)
+            throws IOException, InterruptedException {
+        client.call("POST", "/collections/" + VectorStoreProvider.enc(client.collection()) + "/points/delete?wait=true",
+                "{\"points\":" + VectorStoreProvider.jsonStringArray(ids) + "}");
+        return ids.size();
     }
 }

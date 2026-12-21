@@ -16,6 +16,7 @@ import java.io.UnsupportedEncodingException;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -195,6 +196,11 @@ public final class VectorStoreProvider {
         return NBaseVectorProvider.toNBaseId(id);
     }
 
+    /** Recovers the logical AN5 id a search hit was written with from metadata or wire id. */
+    public static String resolveNBaseId(String wireId, Map<String, Object> metadata) {
+        return NBaseVectorProvider.resolveNBaseId(wireId, metadata);
+    }
+
     public static Kind detectProvider(String connStr) {
         if (connStr == null) return null;
         String lower = connStr.trim().toLowerCase(Locale.ROOT);
@@ -232,7 +238,7 @@ public final class VectorStoreProvider {
             if (pair.isEmpty()) continue;
             int eq = pair.indexOf('=');
             if (eq > 0) {
-                params.put(pair.substring(0, eq), pair.substring(eq + 1));
+                params.put(dec(pair.substring(0, eq)), dec(pair.substring(eq + 1)));
             }
         }
         String host = pathPart.trim().replaceAll("/+$", "");
@@ -348,6 +354,11 @@ public final class VectorStoreProvider {
         return wire.search(this, vector, k, metric);
     }
 
+    public int delete(List<String> ids) throws IOException, InterruptedException {
+        if (ids == null || ids.isEmpty()) return 0;
+        return wire.delete(this, ids);
+    }
+
     /** Serialises a metadata value without pulling in a JSON dependency. */
     public static String jsonValue(Object value) {
         if (value == null) return "null";
@@ -390,14 +401,52 @@ public final class VectorStoreProvider {
 
     public static String enc(String s) {
         try {
-            return URLEncoder.encode(s, "UTF-8");
+            return URLEncoder.encode(s, "UTF-8").replace("+", "%20");
+        } catch (UnsupportedEncodingException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private static String dec(String s) {
+        try {
+            return URLDecoder.decode(s, "UTF-8");
         } catch (UnsupportedEncodingException e) {
             throw new RuntimeException(e);
         }
     }
 
     public static String quote(String s) {
-        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+        if (s == null) return "null";
+        StringBuilder sb = new StringBuilder(s.length() + 2).append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            switch (ch) {
+                case '\\': sb.append("\\\\"); break;
+                case '"': sb.append("\\\""); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (ch < 0x20) {
+                        sb.append(String.format(Locale.ROOT, "\\u%04x", (int) ch));
+                    } else {
+                        sb.append(ch);
+                    }
+                    break;
+            }
+        }
+        return sb.append('"').toString();
+    }
+
+    public static String jsonStringArray(List<String> values) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < values.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(quote(values.get(i)));
+        }
+        return sb.append(']').toString();
     }
 
     public static String vecJson(List<Double> v) {

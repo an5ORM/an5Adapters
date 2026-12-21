@@ -29,15 +29,20 @@ public final class ChromaVectorProvider implements WireProvider {
         String cid = resolveChromaId(client, client.collection());
         StringBuilder ids = new StringBuilder("[");
         StringBuilder embs = new StringBuilder("[");
+        StringBuilder metas = new StringBuilder("[");
         for (int i = 0; i < vectors.size(); i++) {
-            if (i > 0) { ids.append(','); embs.append(','); }
-            ids.append(VectorStoreProvider.quote(vectors.get(i).id));
-            embs.append(VectorStoreProvider.vecJson(vectors.get(i).vector));
+            if (i > 0) { ids.append(','); embs.append(','); metas.append(','); }
+            VectorStoreProvider.VectorRecord r = vectors.get(i);
+            ids.append(VectorStoreProvider.quote(r.id));
+            embs.append(VectorStoreProvider.vecJson(r.vector));
+            String meta = VectorStoreProvider.metadataJson(r.metadata);
+            metas.append(meta != null ? meta : "{}");
         }
         ids.append(']');
         embs.append(']');
+        metas.append(']');
         client.call("POST", chromaBase(client) + "/" + VectorStoreProvider.enc(cid) + "/upsert",
-                "{\"ids\":" + ids + ",\"embeddings\":" + embs + "}");
+                "{\"ids\":" + ids + ",\"embeddings\":" + embs + ",\"metadatas\":" + metas + "}");
         return vectors.size();
     }
 
@@ -46,7 +51,17 @@ public final class ChromaVectorProvider implements WireProvider {
             throws IOException, InterruptedException {
         return client.call("POST",
                 chromaBase(client) + "/" + VectorStoreProvider.enc(resolveChromaId(client, client.collection())) + "/query",
-                "{\"query_embeddings\":[" + VectorStoreProvider.vecJson(vector) + "],\"n_results\":" + k + "}");
+                "{\"query_embeddings\":[" + VectorStoreProvider.vecJson(vector)
+                        + "],\"n_results\":" + k + ",\"include\":[\"distances\",\"metadatas\"]}");
+    }
+
+    @Override
+    public int delete(VectorStoreProvider client, List<String> ids)
+            throws IOException, InterruptedException {
+        String cid = resolveChromaId(client, client.collection());
+        client.call("POST", chromaBase(client) + "/" + VectorStoreProvider.enc(cid) + "/delete",
+                "{\"ids\":" + VectorStoreProvider.jsonStringArray(ids) + "}");
+        return ids.size();
     }
 
     private String chromaBase(VectorStoreProvider client) {

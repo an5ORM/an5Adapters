@@ -24,7 +24,10 @@ public final class WeaviateVectorProvider implements WireProvider {
             VectorStoreProvider.VectorRecord r = vectors.get(i);
             sb.append("{\"class\":").append(VectorStoreProvider.quote(client.collection()))
               .append(",\"id\":").append(VectorStoreProvider.quote(r.id))
-              .append(",\"vector\":").append(VectorStoreProvider.vecJson(r.vector)).append('}');
+              .append(",\"vector\":").append(VectorStoreProvider.vecJson(r.vector));
+            String meta = VectorStoreProvider.metadataJson(r.metadata);
+            if (meta != null) sb.append(",\"properties\":").append(meta);
+            sb.append('}');
         }
         sb.append("]}");
         client.call("POST", "/v1/batch/objects", sb.toString());
@@ -39,5 +42,15 @@ public final class WeaviateVectorProvider implements WireProvider {
                 + ") { _additional { id distance } } } }";
         return client.call("POST", "/v1/graphql",
                 "{\"query\":" + VectorStoreProvider.quote(query) + "}");
+    }
+
+    @Override
+    public int delete(VectorStoreProvider client, List<String> ids)
+            throws IOException, InterruptedException {
+        String col = VectorStoreProvider.enc(client.collection());
+        for (String id : ids) {
+            client.call("DELETE", "/v1/objects/" + col + "/" + VectorStoreProvider.enc(id), null);
+        }
+        return ids.size();
     }
 }

@@ -66,6 +66,7 @@ public final class An5AdaptersSmoke {
       sqliteVectorSearch();
       sqliteVectorColumnRoundTrip();
       checkNBaseProtocol();
+      checkAllVectorProvidersProtocol();
     }
 
     boolean requireLive = "1".equals(System.getenv("REQUIRE_LIVE_DB"));
@@ -132,6 +133,100 @@ public final class An5AdaptersSmoke {
     equals("nbase search sends metric", true, lastBody[0].contains("\"metric\":\"dot\""));
     equals("nbase search sends mode", true, lastBody[0].contains("\"mode\":\"hnsw\""));
     equals("nbase search drops the old field", false, lastBody[0].contains("distanceMetric"));
+
+    equals("nbase resolve from metadata an5Id", "1",
+        VectorStoreProvider.resolveNBaseId("99", Collections.<String, Object>singletonMap("an5Id", "1")));
+    Map<String, Object> resolvedMeta = new LinkedHashMap<String, Object>();
+    resolvedMeta.put("an5Model", "Doc");
+    resolvedMeta.put("an5Id", 7);
+    equals("nbase resolve from metadata model+id", "Doc:7",
+        VectorStoreProvider.resolveNBaseId("99", resolvedMeta));
+    equals("nbase resolve numeric without metadata empty", "",
+        VectorStoreProvider.resolveNBaseId("99", null));
+
+    nbase.delete(Collections.singletonList("Doc:1"));
+    equals("nbase delete route", "DELETE http://localhost:1307/api/vectors/" + wire, lastPath[0]);
+  }
+
+  private static void checkAllVectorProvidersProtocol() throws Exception {
+    equals("detect qdrant", VectorStoreProvider.Kind.QDRANT, VectorStoreProvider.detectProvider("qdrant://localhost:6333/docs"));
+    equals("detect chroma", VectorStoreProvider.Kind.CHROMA, VectorStoreProvider.detectProvider("chroma://localhost:8000/docs"));
+    equals("detect pinecone", VectorStoreProvider.Kind.PINECONE, VectorStoreProvider.detectProvider("pinecone://idx.local/ns"));
+    equals("detect weaviate", VectorStoreProvider.Kind.WEAVIATE, VectorStoreProvider.detectProvider("weaviate://localhost:8080/Docs"));
+    equals("detect milvus", VectorStoreProvider.Kind.MILVUS, VectorStoreProvider.detectProvider("milvus://localhost:19530/docs"));
+    equals("is vector true", true, VectorStoreProvider.isVectorConnectionString("qdrant://localhost/docs"));
+    equals("is vector sql false", false, VectorStoreProvider.isVectorConnectionString("postgres://user@localhost/db"));
+
+    Map<String, Object> meta = new LinkedHashMap<String, Object>();
+    meta.put("id", "ignored-meta-id");
+    meta.put("tag", "alpha\n\"quoted\"");
+    meta.put("count", 3);
+
+    final List<String> reqs = new ArrayList<String>();
+    VectorStoreProvider.Transport recorder = (method, url, headers, body, timeout) -> {
+      reqs.add(method + " " + url + " auth=" + headers.get("Authorization") + " key=" + headers.get("api-key") + " body=" + (body == null ? "" : body));
+      if (url.endsWith("/collections/docs")) {
+        return "{\"id\":\"col-uuid\"}";
+      }
+      return "{}";
+    };
+
+    // Qdrant
+    reqs.clear();
+    VectorStoreProvider qdrant = VectorStoreProvider.fromConnectionString("qdrant://q.local/docs?apiKey=q-secret", recorder);
+    equals("qdrant health", true, qdrant.health());
+    qdrant.upsert(Collections.singletonList(new VectorStoreProvider.VectorRecord("q1", java.util.Arrays.asList(1.0, 0.0), meta)));
+    qdrant.searchRaw(java.util.Arrays.asList(1.0, 0.0), 4, "cosine");
+    equals("qdrant delete count", 1, qdrant.delete(Collections.singletonList("q1")));
+    equals("qdrant health req", true, reqs.get(0).startsWith("GET https://".replace("https", "http") + "q.local/healthz ") && reqs.get(0).contains("key=q-secret"));
+    equals("qdrant upsert payload escaped", true, reqs.get(1).contains("\"payload\":") && reqs.get(1).contains("alpha\\n\\\"quoted\\\""));
+    equals("qdrant search with_payload", true, reqs.get(2).contains("\"with_payload\":true"));
+    equals("qdrant delete route", true, reqs.get(3).startsWith("POST http://q.local/collections/docs/points/delete?wait=true ") && reqs.get(3).contains("\"points\":[\"q1\"]"));
+
+    // Chroma
+    reqs.clear();
+    VectorStoreProvider chroma = VectorStoreProvider.fromConnectionString("chroma://c.local/docs?token=c-secret", recorder);
+    equals("chroma health", true, chroma.health());
+    chroma.upsert(Collections.singletonList(new VectorStoreProvider.VectorRecord("c1", java.util.Arrays.asList(1.0, 0.0), meta)));
+    chroma.searchRaw(java.util.Arrays.asList(1.0, 0.0), 2, "l2");
+    equals("chroma delete count", 1, chroma.delete(Collections.singletonList("c1")));
+    equals("chroma bearer header", true, reqs.get(0).contains("auth=Bearer c-secret"));
+    equals("chroma upsert resolves uuid & sends metadatas", true, reqs.get(2).startsWith("POST http://c.local/api/v2/tenants/default_tenant/databases/default_database/collections/col-uuid/upsert ") && reqs.get(2).contains("\"metadatas\":[{"));
+    equals("chroma search includes distances & metadatas", true, reqs.get(3).contains("\"include\":[\"distances\",\"metadatas\"]"));
+    equals("chroma delete route", true, reqs.get(4).startsWith("POST http://c.local/api/v2/tenants/default_tenant/databases/default_database/collections/col-uuid/delete ") && reqs.get(4).contains("\"ids\":[\"c1\"]"));
+
+    // Pinecone
+    reqs.clear();
+    VectorStoreProvider pinecone = VectorStoreProvider.fromConnectionString("pinecone://idx.pinecone.io/ns1?apiKey=p-secret", recorder);
+    equals("pinecone health", true, pinecone.health());
+    pinecone.upsert(Collections.singletonList(new VectorStoreProvider.VectorRecord("p1", java.util.Arrays.asList(1.0, 0.0), meta)));
+    pinecone.searchRaw(java.util.Arrays.asList(1.0, 0.0), 2, "cosine");
+    equals("pinecone delete count", 1, pinecone.delete(Collections.singletonList("p1")));
+    equals("pinecone api-key", true, reqs.get(0).startsWith("POST https://idx.pinecone.io/describe_index_stats ") && reqs.get(0).contains("key=p-secret"));
+    equals("pinecone upsert metadata & namespace", true, reqs.get(1).contains("\"metadata\":{") && reqs.get(1).contains("\"namespace\":\"ns1\""));
+    equals("pinecone delete route", true, reqs.get(3).startsWith("POST https://idx.pinecone.io/vectors/delete ") && reqs.get(3).contains("\"ids\":[\"p1\"]") && reqs.get(3).contains("\"namespace\":\"ns1\""));
+
+    // Weaviate
+    reqs.clear();
+    VectorStoreProvider weaviate = VectorStoreProvider.fromConnectionString("weaviate://w.local/Docs?token=w-secret", recorder);
+    equals("weaviate health", true, weaviate.health());
+    weaviate.upsert(Collections.singletonList(new VectorStoreProvider.VectorRecord("w1", java.util.Arrays.asList(1.0, 0.0), meta)));
+    weaviate.searchRaw(java.util.Arrays.asList(1.0, 0.0), 2, "cosine");
+    equals("weaviate delete count", 1, weaviate.delete(Collections.singletonList("w1")));
+    equals("weaviate upsert properties", true, reqs.get(1).startsWith("POST http://w.local/v1/batch/objects ") && reqs.get(1).contains("\"properties\":{"));
+    equals("weaviate graphql", true, reqs.get(2).startsWith("POST http://w.local/v1/graphql "));
+    equals("weaviate delete route", true, reqs.get(3).startsWith("DELETE http://w.local/v1/objects/Docs/w1 "));
+
+    // Milvus
+    reqs.clear();
+    VectorStoreProvider milvus = VectorStoreProvider.fromConnectionString("milvus://m.local/docs?token=m-secret&dbName=prod", recorder);
+    equals("milvus health", true, milvus.health());
+    milvus.upsert(Collections.singletonList(new VectorStoreProvider.VectorRecord("m1", java.util.Arrays.asList(1.0, 0.0), meta)));
+    milvus.searchRaw(java.util.Arrays.asList(1.0, 0.0), 2, "cosine");
+    equals("milvus delete count", 1, milvus.delete(Collections.singletonList("m1")));
+    equals("milvus health dbName", true, reqs.get(0).contains("\"dbName\":\"prod\""));
+    equals("milvus upsert merges metadata & preserves id", true, reqs.get(1).contains("\"id\":\"m1\"") && reqs.get(1).contains("\"tag\":\"alpha\\n\\\"quoted\\\"\"") && !reqs.get(1).contains("ignored-meta-id"));
+    equals("milvus delete route", true, reqs.get(3).startsWith("POST http://m.local/v2/vectordb/entities/delete ") && reqs.get(3).contains("\"ids\":[\"m1\"]") && reqs.get(3).contains("\"dbName\":\"prod\""));
   }
 
   private static void checkDialectDetection() {

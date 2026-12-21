@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 
 /**
  * NBase wire contract.
@@ -41,6 +42,24 @@ public final class NBaseVectorProvider implements WireProvider {
             if (n.compareTo(UINT64_MAX) <= 0) return n.toString();
         }
         return hashNBaseId(String.valueOf(id));
+    }
+
+    /** Recovers the AN5 id a search hit was written with from metadata first or legacy {@code Model:id} id. */
+    public static String resolveNBaseId(String wireId, Map<String, Object> metadata) {
+        String raw = "";
+        String model = "";
+        if (metadata != null) {
+            Object idVal = metadata.get("an5Id");
+            if (idVal != null) raw = String.valueOf(idVal);
+            Object modelVal = metadata.get("an5Model");
+            if (modelVal != null) model = String.valueOf(modelVal);
+        }
+        if (!raw.isEmpty()) {
+            return !model.isEmpty() ? model + ":" + raw : raw;
+        }
+        if (wireId == null || wireId.matches("\\d+")) return "";
+        int colon = wireId.indexOf(':');
+        return colon >= 0 ? wireId.substring(colon + 1) : wireId;
     }
 
     @Override
@@ -81,5 +100,14 @@ public final class NBaseVectorProvider implements WireProvider {
             sb.append(",\"mode\":").append(VectorStoreProvider.quote("clustered".equals(mode) ? "auto" : mode));
         }
         return client.call("POST", "/api/search", sb.append('}').toString());
+    }
+
+    @Override
+    public int delete(VectorStoreProvider client, List<String> ids)
+            throws IOException, InterruptedException {
+        for (String id : ids) {
+            client.call("DELETE", "/api/vectors/" + VectorStoreProvider.enc(toNBaseId(id)), null);
+        }
+        return ids.size();
     }
 }

@@ -23,7 +23,10 @@ public final class PineconeVectorProvider implements WireProvider {
             if (i > 0) sb.append(',');
             VectorStoreProvider.VectorRecord r = vectors.get(i);
             sb.append("{\"id\":").append(VectorStoreProvider.quote(r.id))
-              .append(",\"values\":").append(VectorStoreProvider.vecJson(r.vector)).append('}');
+              .append(",\"values\":").append(VectorStoreProvider.vecJson(r.vector));
+            String meta = VectorStoreProvider.metadataJson(r.metadata);
+            if (meta != null) sb.append(",\"metadata\":").append(meta);
+            sb.append('}');
         }
         sb.append(']');
         String ns = client.namespace();
@@ -40,6 +43,16 @@ public final class PineconeVectorProvider implements WireProvider {
         return client.call("POST", "/query",
                 "{\"vector\":" + VectorStoreProvider.vecJson(vector)
                         + ",\"topK\":" + k + ",\"includeMetadata\":true"
-                        + (ns != null ? ",\"namespace\":" + VectorStoreProvider.quote(ns) : "") + "}");
+                        + (ns != null && !ns.isEmpty() ? ",\"namespace\":" + VectorStoreProvider.quote(ns) : "") + "}");
+    }
+
+    @Override
+    public int delete(VectorStoreProvider client, List<String> ids)
+            throws IOException, InterruptedException {
+        String ns = client.namespace();
+        client.call("POST", "/vectors/delete",
+                "{\"ids\":" + VectorStoreProvider.jsonStringArray(ids)
+                        + (ns != null && !ns.isEmpty() ? ",\"namespace\":" + VectorStoreProvider.quote(ns) : "") + "}");
+        return ids.size();
     }
 }

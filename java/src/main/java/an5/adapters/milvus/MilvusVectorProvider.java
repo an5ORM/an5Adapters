@@ -5,6 +5,7 @@ import an5.adapters.vector.WireProvider;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 
 /** Milvus wire contract: v2 entity endpoints. */
 public final class MilvusVectorProvider implements WireProvider {
@@ -13,7 +14,7 @@ public final class MilvusVectorProvider implements WireProvider {
     public boolean health(VectorStoreProvider client) throws IOException, InterruptedException {
         String dbName = client.dbName();
         client.call("POST", "/v2/vectordb/collections/list",
-                dbName != null ? "{\"dbName\":" + VectorStoreProvider.quote(dbName) + "}" : "{}");
+                dbName != null && !dbName.isEmpty() ? "{\"dbName\":" + VectorStoreProvider.quote(dbName) + "}" : "{}");
         return true;
     }
 
@@ -26,11 +27,20 @@ public final class MilvusVectorProvider implements WireProvider {
             if (i > 0) sb.append(',');
             VectorStoreProvider.VectorRecord r = vectors.get(i);
             sb.append("{\"id\":").append(VectorStoreProvider.quote(r.id))
-              .append(",\"vector\":").append(VectorStoreProvider.vecJson(r.vector)).append('}');
+              .append(",\"vector\":").append(VectorStoreProvider.vecJson(r.vector));
+            if (r.metadata != null) {
+                for (Map.Entry<String, Object> entry : r.metadata.entrySet()) {
+                    String key = entry.getKey();
+                    if ("id".equals(key) || "vector".equals(key)) continue;
+                    sb.append(',').append(VectorStoreProvider.quote(key)).append(':')
+                      .append(VectorStoreProvider.jsonValue(entry.getValue()));
+                }
+            }
+            sb.append('}');
         }
         sb.append(']');
         String dbName = client.dbName();
-        if (dbName != null) sb.append(",\"dbName\":").append(VectorStoreProvider.quote(dbName));
+        if (dbName != null && !dbName.isEmpty()) sb.append(",\"dbName\":").append(VectorStoreProvider.quote(dbName));
         sb.append('}');
         client.call("POST", "/v2/vectordb/entities/upsert", sb.toString());
         return vectors.size();
@@ -43,5 +53,18 @@ public final class MilvusVectorProvider implements WireProvider {
                 "{\"collectionName\":" + VectorStoreProvider.quote(client.collection())
                         + ",\"data\":[" + VectorStoreProvider.vecJson(vector) + "]"
                         + ",\"limit\":" + k + ",\"outputFields\":[\"*\"]}");
+    }
+
+    @Override
+    public int delete(VectorStoreProvider client, List<String> ids)
+            throws IOException, InterruptedException {
+        StringBuilder sb = new StringBuilder("{\"collectionName\":")
+                .append(VectorStoreProvider.quote(client.collection()))
+                .append(",\"ids\":").append(VectorStoreProvider.jsonStringArray(ids));
+        String dbName = client.dbName();
+        if (dbName != null && !dbName.isEmpty()) sb.append(",\"dbName\":").append(VectorStoreProvider.quote(dbName));
+        sb.append('}');
+        client.call("POST", "/v2/vectordb/entities/delete", sb.toString());
+        return ids.size();
     }
 }

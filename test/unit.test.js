@@ -867,6 +867,25 @@ test('README.md exists', () => {
   assertExists(path.join(__dirname, '..', 'README.md'));
 });
 
+test('Java vector providers preserve metadata and implement delete', () => {
+  const qdrant = fs.readFileSync(path.join(__dirname, '..', 'java', 'src', 'main', 'java', 'an5', 'adapters', 'qdrant', 'QdrantVectorProvider.java'), 'utf8');
+  const chroma = fs.readFileSync(path.join(__dirname, '..', 'java', 'src', 'main', 'java', 'an5', 'adapters', 'chroma', 'ChromaVectorProvider.java'), 'utf8');
+  const pinecone = fs.readFileSync(path.join(__dirname, '..', 'java', 'src', 'main', 'java', 'an5', 'adapters', 'pinecone', 'PineconeVectorProvider.java'), 'utf8');
+  const weaviate = fs.readFileSync(path.join(__dirname, '..', 'java', 'src', 'main', 'java', 'an5', 'adapters', 'weaviate', 'WeaviateVectorProvider.java'), 'utf8');
+  const milvus = fs.readFileSync(path.join(__dirname, '..', 'java', 'src', 'main', 'java', 'an5', 'adapters', 'milvus', 'MilvusVectorProvider.java'), 'utf8');
+  const wire = fs.readFileSync(path.join(__dirname, '..', 'java', 'src', 'main', 'java', 'an5', 'adapters', 'vector', 'WireProvider.java'), 'utf8');
+  assertIncludes(wire, 'int delete(');
+  assertIncludes(qdrant, '\\"payload\\"');
+  assertIncludes(chroma, '\\"metadatas\\"');
+  assertIncludes(chroma, '\\"distances\\",\\"metadatas\\"');
+  assertIncludes(pinecone, '\\"metadata\\"');
+  assertIncludes(weaviate, '\\"properties\\"');
+  assertIncludes(milvus, 'r.metadata');
+  for (const src of [qdrant, chroma, pinecone, weaviate, milvus]) {
+    assertIncludes(src, 'public int delete(');
+  }
+});
+
 // ─── Summary ─────────────────────────────────────────────────────────────────
 
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);
