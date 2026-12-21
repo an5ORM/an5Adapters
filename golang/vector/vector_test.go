@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -14,9 +16,29 @@ func (f roundTripFunc) Do(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
-func stubHTTP(routes map[string]string) HTTPDoer {
-	return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+type recordedReq struct {
+	Key     string
+	Headers http.Header
+	Body    string
+}
+
+type stubRecorder struct {
+	Reqs []recordedReq
+}
+
+func stubHTTP(routes map[string]string) (HTTPDoer, *stubRecorder) {
+	rec := &stubRecorder{}
+	doer := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		key := req.Method + " " + req.URL.RequestURI()
+		var bodyBytes []byte
+		if req.Body != nil {
+			bodyBytes, _ = io.ReadAll(req.Body)
+		}
+		rec.Reqs = append(rec.Reqs, recordedReq{
+			Key:     key,
+			Headers: req.Header.Clone(),
+			Body:    string(bodyBytes),
+		})
 		body, ok := routes[key]
 		if !ok {
 			return &http.Response{
@@ -29,16 +51,17 @@ func stubHTTP(routes map[string]string) HTTPDoer {
 			Body:       io.NopCloser(bytes.NewBufferString(body)),
 		}, nil
 	})
+	return doer, rec
 }
 
 func TestDetectAndCreateVectorStore(t *testing.T) {
 	cases := map[string]string{
-		"nbase://localhost:1307":            "nbase",
-		"qdrant://localhost:6333/docs":      "qdrant",
-		"chroma://localhost:8000/docs":      "chroma",
-		"pinecone://idx.pinecone.io/ns1":    "pinecone",
-		"weaviate://localhost:8080/Article": "weaviate",
-		"milvus://localhost:19530/docs":     "milvus",
+		"nbase://localhost:1307?apiKey=nk":             "nbase",
+		"qdrant://localhost:6333/docs?token=qt":        "qdrant",
+		"chroma://localhost:8000/docs?apiKey=ck":       "chroma",
+		"pinecone://idx.pinecone.io/ns1?token=pt":      "pinecone",
+		"weaviate://localhost:8080/Article?apiKey=wk":  "weaviate",
+		"milvus://localhost:19530/docs?apiKey=mk":      "milvus",
 	}
 	for conn, want := range cases {
 		if got := DetectVectorProvider(conn); got != want {
@@ -52,6 +75,18 @@ func TestDetectAndCreateVectorStore(t *testing.T) {
 			t.Fatalf("store.Provider() = %q, want %q", store.Provider(), want)
 		}
 	}
+	if store, err := CreateVectorStore("chroma://localhost:8000/docs?apiKey=secret-ch"); err != nil || store.(*ChromaClient).token != "secret-ch" {
+		t.Fatalf("chroma should accept apiKey param fallback, got err=%v", err)
+	}
+	if store, err := CreateVectorStore("milvus://localhost:19530/docs?apiKey=secret-mv"); err != nil || store.(*MilvusClient).token != "secret-mv" {
+		t.Fatalf("milvus should accept apiKey param fallback, got err=%v", err)
+	}
+	if store, err := CreateVectorStore("nbase://localhost:1307?apiKey=secret-nb"); err != nil || store.(*NBaseClient).token != "secret-nb" {
+		t.Fatalf("nbase should accept apiKey param fallback, got err=%v", err)
+	}
+	if store, err := CreateVectorStore("weaviate://localhost:8080?collection=Docs"); err != nil || store.(*WeaviateClient).ClassName != "Docs" {
+		t.Fatalf("weaviate should accept collection param fallback, got err=%v", err)
+	}
 	if IsVectorConnectionString("postgres://localhost:5432/db") {
 		t.Fatal("postgres should not be detected as vector provider")
 	}
@@ -59,70 +94,129 @@ func TestDetectAndCreateVectorStore(t *testing.T) {
 
 func TestAllGoVectorClients(t *testing.T) {
 	ctx := context.Background()
+	meta := map[string]interface{}{"id": "ignored-id", "vector": []float64{9, 9}, "tag": "alpha", "an5Id": "1"}
 
-	q := NewQdrantClient("http://localhost:6333", "docs", "qk", stubHTTP(map[string]string{
+	// 1. Qdrant
+	qDoer, qRec := stubHTTP(map[string]string{
 		"GET /healthz":                                   `{"status":"ok"}`,
 		"PUT /collections/docs/points?wait=true":         `{"status":"ok"}`,
-		"POST /collections/docs/points/search":           `{"result":[{"id":"Doc:1","score":0.9,"payload":{"an5Id":"1"}}]}`,
+		"POST /collections/docs/points/search":           `{"result":[{"id":"Doc:1","score":0.75,"payload":{"an5Id":"1"}}]}`,
 		"POST /collections/docs/points/delete?wait=true": `{"status":"ok"}`,
-	}))
+	})
+	q := NewQdrantClient("http://localhost:6333", "docs", "qk", qDoer)
 	if h, err := q.Health(ctx); err != nil || h["ok"] != true {
 		t.Fatalf("qdrant health failed: %v %v", h, err)
 	}
-	if n, err := q.Upsert(ctx, []VectorRecord{{ID: "Doc:1", Vector: []float64{1, 0}}}, nil); err != nil || n != 1 {
+	if n, err := q.Upsert(ctx, []VectorRecord{{ID: "Doc:1", Vector: []float64{1, 0}, Metadata: meta}}, nil); err != nil || n != 1 {
 		t.Fatalf("qdrant upsert failed: %d %v", n, err)
 	}
-	if hits, err := q.Search(ctx, []float64{1, 0}, nil); err != nil || len(hits) != 1 {
+	if hits, err := q.Search(ctx, []float64{1, 0}, nil); err != nil || len(hits) != 1 || math.Abs(hits[0].Distance-0.25) > 1e-6 {
 		t.Fatalf("qdrant search failed: %v %v", hits, err)
 	}
 	if d, err := q.Delete(ctx, []string{"Doc:1"}, nil); err != nil || d != 1 {
 		t.Fatalf("qdrant delete failed: %d %v", d, err)
 	}
+	if qRec.Reqs[0].Headers.Get("api-key") != "qk" {
+		t.Fatalf("qdrant missing api-key header: %v", qRec.Reqs[0].Headers)
+	}
 
-	ch := NewChromaClient("http://localhost:8000", "docs", "", "", "", stubHTTP(map[string]string{
-		"GET /api/v2/heartbeat": `{}`,
+	// 2. Chroma
+	chDoer, chRec := stubHTTP(map[string]string{
+		"GET /api/v2/heartbeat":                                                                  `{"nanosecond heartbeat":1}`,
 		"GET /api/v2/tenants/default_tenant/databases/default_database/collections/docs":          `{"id":"cid-1"}`,
 		"POST /api/v2/tenants/default_tenant/databases/default_database/collections/cid-1/upsert": `{}`,
 		"POST /api/v2/tenants/default_tenant/databases/default_database/collections/cid-1/query":  `{"ids":[["Doc:1"]],"distances":[[0.2]],"metadatas":[[{"an5Id":"1"}]]}`,
 		"POST /api/v2/tenants/default_tenant/databases/default_database/collections/cid-1/delete": `{}`,
-	}))
-	if _, err := ch.Upsert(ctx, []VectorRecord{{ID: "Doc:1", Vector: []float64{1, 0}}}, nil); err != nil {
+	})
+	ch := NewChromaClient("http://localhost:8000", "docs", "", "", "ctok", chDoer)
+	if h, err := ch.Health(ctx); err != nil || h["ok"] != true {
+		t.Fatalf("chroma health failed: %v %v", h, err)
+	}
+	if _, err := ch.Upsert(ctx, []VectorRecord{{ID: "Doc:1", Vector: []float64{1, 0}, Metadata: meta}}, nil); err != nil {
 		t.Fatalf("chroma upsert failed: %v", err)
 	}
 	if hits, err := ch.Search(ctx, []float64{1, 0}, nil); err != nil || len(hits) != 1 || hits[0].Distance != 0.2 {
 		t.Fatalf("chroma search failed: %v %v", hits, err)
 	}
+	if d, err := ch.Delete(ctx, []string{"Doc:1"}, nil); err != nil || d != 1 {
+		t.Fatalf("chroma delete failed: %d %v", d, err)
+	}
+	if chRec.Reqs[0].Headers.Get("Authorization") != "Bearer ctok" {
+		t.Fatalf("chroma missing Bearer token: %v", chRec.Reqs[0].Headers)
+	}
 
-	pc := NewPineconeClient("https://idx.pinecone.io", "ns1", "pk", stubHTTP(map[string]string{
-		"POST /vectors/upsert": `{"upsertedCount":1}`,
-		"POST /query":          `{"matches":[{"id":"Doc:1","score":0.85,"metadata":{"an5Id":"1"}}]}`,
-	}))
-	if n, err := pc.Upsert(ctx, []VectorRecord{{ID: "Doc:1", Vector: []float64{1, 0}}}, nil); err != nil || n != 1 {
+	// 3. Pinecone
+	pcDoer, pcRec := stubHTTP(map[string]string{
+		"POST /describe_index_stats": `{"totalVectorCount":1}`,
+		"POST /vectors/upsert":       `{"upsertedCount":1}`,
+		"POST /query":                `{"matches":[{"id":"Doc:1","score":0.8,"metadata":{"an5Id":"1"}}]}`,
+		"POST /vectors/delete":       `{}`,
+	})
+	pc := NewPineconeClient("https://idx.pinecone.io", "ns1", "pk", pcDoer)
+	if h, err := pc.Health(ctx); err != nil || h["ok"] != true {
+		t.Fatalf("pinecone health failed: %v %v", h, err)
+	}
+	if n, err := pc.Upsert(ctx, []VectorRecord{{ID: "Doc:1", Vector: []float64{1, 0}, Metadata: meta}}, nil); err != nil || n != 1 {
 		t.Fatalf("pinecone upsert failed: %d %v", n, err)
 	}
-	if hits, err := pc.Search(ctx, []float64{1, 0}, nil); err != nil || len(hits) != 1 {
+	if hits, err := pc.Search(ctx, []float64{1, 0}, nil); err != nil || len(hits) != 1 || math.Abs(hits[0].Distance-0.2) > 1e-6 {
 		t.Fatalf("pinecone search failed: %v %v", hits, err)
 	}
+	if d, err := pc.Delete(ctx, []string{"Doc:1"}, nil); err != nil || d != 1 {
+		t.Fatalf("pinecone delete failed: %d %v", d, err)
+	}
+	if pcRec.Reqs[0].Headers.Get("api-key") != "pk" {
+		t.Fatalf("pinecone missing api-key header: %v", pcRec.Reqs[0].Headers)
+	}
 
-	wv := NewWeaviateClient("http://localhost:8080", "Article", "wk", stubHTTP(map[string]string{
-		"POST /v1/batch/objects": `[]`,
-		"POST /v1/graphql":       `{"data":{"Get":{"Article":[{"an5Id":"1","_additional":{"id":"u1","distance":0.05}}]}}}`,
-	}))
-	if n, err := wv.Upsert(ctx, []VectorRecord{{ID: "u1", Vector: []float64{1, 0}}}, nil); err != nil || n != 1 {
+	// 4. Weaviate (including nil-safe _additional.id handling)
+	wvDoer, wvRec := stubHTTP(map[string]string{
+		"GET /v1/.well-known/ready":  `{}`,
+		"POST /v1/batch/objects":     `[]`,
+		"POST /v1/graphql":           `{"data":{"Get":{"Article":[{"an5Id":"1","_additional":{"id":"u1","distance":0.05}},{"an5Id":"2","_additional":{}}]}}}`,
+		"DELETE /v1/objects/Article/u1": `{}`,
+	})
+	wv := NewWeaviateClient("http://localhost:8080", "Article", "wk", wvDoer)
+	if h, err := wv.Health(ctx); err != nil || h["ok"] != true {
+		t.Fatalf("weaviate health failed: %v %v", h, err)
+	}
+	if n, err := wv.Upsert(ctx, []VectorRecord{{ID: "u1", Vector: []float64{1, 0}, Metadata: meta}}, nil); err != nil || n != 1 {
 		t.Fatalf("weaviate upsert failed: %d %v", n, err)
 	}
-	if hits, err := wv.Search(ctx, []float64{1, 0}, nil); err != nil || len(hits) != 1 || hits[0].Distance != 0.05 {
+	if hits, err := wv.Search(ctx, []float64{1, 0}, nil); err != nil || len(hits) != 2 || hits[0].Distance != 0.05 || hits[1].ID != "" {
 		t.Fatalf("weaviate search failed: %v %v", hits, err)
 	}
+	if d, err := wv.Delete(ctx, []string{"u1"}, nil); err != nil || d != 1 {
+		t.Fatalf("weaviate delete failed: %d %v", d, err)
+	}
+	if wvRec.Reqs[0].Headers.Get("Authorization") != "Bearer wk" {
+		t.Fatalf("weaviate missing Bearer token: %v", wvRec.Reqs[0].Headers)
+	}
 
-	mv := NewMilvusClient("http://localhost:19530", "docs", "", "", stubHTTP(map[string]string{
-		"POST /v2/vectordb/entities/upsert": `{"code":0}`,
-		"POST /v2/vectordb/entities/search": `{"code":0,"data":[{"id":"Doc:1","distance":0.11,"an5Id":"1"}]}`,
-	}))
-	if n, err := mv.Upsert(ctx, []VectorRecord{{ID: "Doc:1", Vector: []float64{1, 0}}}, nil); err != nil || n != 1 {
+	// 5. Milvus (including metadata merge preserving id/vector & dbName & Delete)
+	mvDoer, mvRec := stubHTTP(map[string]string{
+		"POST /v2/vectordb/collections/list": `{"code":0,"data":["docs"]}`,
+		"POST /v2/vectordb/entities/upsert":  `{"code":0}`,
+		"POST /v2/vectordb/entities/search":  `{"code":0,"data":[{"id":"Doc:1","distance":0.11,"an5Id":"1"}]}`,
+		"POST /v2/vectordb/entities/delete":  `{"code":0}`,
+	})
+	mv := NewMilvusClient("http://localhost:19530", "docs", "prod", "mtok", mvDoer)
+	if h, err := mv.Health(ctx); err != nil || h["ok"] != true {
+		t.Fatalf("milvus health failed: %v %v", h, err)
+	}
+	if n, err := mv.Upsert(ctx, []VectorRecord{{ID: "Doc:1", Vector: []float64{1, 0}, Metadata: meta}}, nil); err != nil || n != 1 {
 		t.Fatalf("milvus upsert failed: %d %v", n, err)
+	}
+	if !strings.Contains(mvRec.Reqs[1].Body, `"id":"Doc:1"`) || strings.Contains(mvRec.Reqs[1].Body, `"ignored-id"`) || !strings.Contains(mvRec.Reqs[1].Body, `"vector":[1,0]`) || !strings.Contains(mvRec.Reqs[1].Body, `"dbName":"prod"`) {
+		t.Fatalf("milvus upsert overwrote id/vector or dropped dbName/tag: %s", mvRec.Reqs[1].Body)
 	}
 	if hits, err := mv.Search(ctx, []float64{1, 0}, nil); err != nil || len(hits) != 1 || hits[0].Distance != 0.11 {
 		t.Fatalf("milvus search failed: %v %v", hits, err)
+	}
+	if d, err := mv.Delete(ctx, []string{"Doc:1"}, nil); err != nil || d != 1 {
+		t.Fatalf("milvus delete failed: %d %v", d, err)
+	}
+	if mvRec.Reqs[0].Headers.Get("Authorization") != "Bearer mtok" || !strings.Contains(mvRec.Reqs[3].Body, `"filter":"id in [\"Doc:1\"]"`) {
+		t.Fatalf("milvus delete or auth header unexpected: req=%v", mvRec.Reqs)
 	}
 }

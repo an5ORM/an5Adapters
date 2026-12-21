@@ -230,6 +230,20 @@ func similarityToDistance(score float64, metric string) float64 {
 	}
 }
 
+func pickToken(primary, fallback string) string {
+	if primary != "" {
+		return primary
+	}
+	return fallback
+}
+
+func sprintID(v interface{}) string {
+	if v == nil {
+		return ""
+	}
+	return fmt.Sprint(v)
+}
+
 type baseConfig struct {
 	provider   string
 	endpoint   string
@@ -252,7 +266,7 @@ func CreateVectorStore(connStr string) (VectorStoreProvider, error) {
 		if err != nil {
 			return nil, err
 		}
-		c := NewNBaseClient(cfg.URL, cfg.Token, nil)
+		c := NewNBaseClient(cfg.URL, pickToken(cfg.Token, cfg.APIKey), nil)
 		c.Method = cfg.Method
 		c.idField = cfg.IDField
 		c.modelField = cfg.ModelField
@@ -263,15 +277,8 @@ func CreateVectorStore(connStr string) (VectorStoreProvider, error) {
 		if err != nil {
 			return nil, err
 		}
-		col := cfg.Query.Get("collection")
-		if col == "" {
-			col = cfg.PathParam
-		}
-		key := cfg.APIKey
-		if key == "" {
-			key = cfg.Token
-		}
-		c := NewQdrantClient(cfg.URL, col, key, nil)
+		col := pickToken(cfg.Query.Get("collection"), cfg.PathParam)
+		c := NewQdrantClient(cfg.URL, col, pickToken(cfg.APIKey, cfg.Token), nil)
 		c.idField = cfg.IDField
 		c.modelField = cfg.ModelField
 		c.timeout = cfg.Timeout
@@ -281,11 +288,8 @@ func CreateVectorStore(connStr string) (VectorStoreProvider, error) {
 		if err != nil {
 			return nil, err
 		}
-		col := cfg.Query.Get("collection")
-		if col == "" {
-			col = cfg.PathParam
-		}
-		c := NewChromaClient(cfg.URL, col, cfg.Tenant, cfg.Database, cfg.Token, nil)
+		col := pickToken(cfg.Query.Get("collection"), cfg.PathParam)
+		c := NewChromaClient(cfg.URL, col, cfg.Tenant, cfg.Database, pickToken(cfg.Token, cfg.APIKey), nil)
 		if cfg.CollectionID != "" && col != "" {
 			c.collectionIDs[col] = cfg.CollectionID
 		}
@@ -298,15 +302,8 @@ func CreateVectorStore(connStr string) (VectorStoreProvider, error) {
 		if err != nil {
 			return nil, err
 		}
-		ns := cfg.Query.Get("namespace")
-		if ns == "" {
-			ns = cfg.PathParam
-		}
-		key := cfg.APIKey
-		if key == "" {
-			key = cfg.Token
-		}
-		c := NewPineconeClient(cfg.URL, ns, key, nil)
+		ns := pickToken(cfg.Query.Get("namespace"), cfg.PathParam)
+		c := NewPineconeClient(cfg.URL, ns, pickToken(cfg.APIKey, cfg.Token), nil)
 		c.idField = cfg.IDField
 		c.modelField = cfg.ModelField
 		c.timeout = cfg.Timeout
@@ -316,15 +313,8 @@ func CreateVectorStore(connStr string) (VectorStoreProvider, error) {
 		if err != nil {
 			return nil, err
 		}
-		cls := cfg.Query.Get("className")
-		if cls == "" {
-			cls = cfg.PathParam
-		}
-		key := cfg.APIKey
-		if key == "" {
-			key = cfg.Token
-		}
-		c := NewWeaviateClient(cfg.URL, cls, key, nil)
+		cls := pickToken(cfg.Query.Get("className"), pickToken(cfg.Query.Get("collection"), cfg.PathParam))
+		c := NewWeaviateClient(cfg.URL, cls, pickToken(cfg.APIKey, cfg.Token), nil)
 		c.idField = cfg.IDField
 		c.modelField = cfg.ModelField
 		c.timeout = cfg.Timeout
@@ -334,11 +324,8 @@ func CreateVectorStore(connStr string) (VectorStoreProvider, error) {
 		if err != nil {
 			return nil, err
 		}
-		col := cfg.Query.Get("collection")
-		if col == "" {
-			col = cfg.PathParam
-		}
-		c := NewMilvusClient(cfg.URL, col, cfg.DBName, cfg.Token, nil)
+		col := pickToken(cfg.Query.Get("collection"), cfg.PathParam)
+		c := NewMilvusClient(cfg.URL, col, cfg.DBName, pickToken(cfg.Token, cfg.APIKey), nil)
 		c.idField = cfg.IDField
 		c.modelField = cfg.ModelField
 		c.timeout = cfg.Timeout

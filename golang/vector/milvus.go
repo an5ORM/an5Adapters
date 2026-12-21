@@ -3,7 +3,6 @@ package vector
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -59,6 +58,9 @@ func (c *MilvusClient) Upsert(ctx context.Context, vectors []VectorRecord, opts 
 	for i, v := range vectors {
 		row := map[string]interface{}{"id": v.ID, "vector": v.Vector}
 		for mk, mv := range v.Metadata {
+			if mk == "id" || mk == "vector" {
+				continue
+			}
 			row[mk] = mv
 		}
 		data[i] = row
@@ -103,7 +105,7 @@ func (c *MilvusClient) Search(ctx context.Context, vector []float64, opts *Searc
 				meta[mk] = mv
 			}
 		}
-		hits = append(hits, VectorSearchHit{ID: fmt.Sprint(item["id"]), Distance: dist, Metadata: meta})
+		hits = append(hits, VectorSearchHit{ID: sprintID(item["id"]), Distance: dist, Metadata: meta})
 	}
 	return hits, nil
 }

@@ -88,8 +88,12 @@ func (c *WeaviateClient) Search(ctx context.Context, vector []float64, opts *Sea
 	hits := make([]VectorSearchHit, 0, len(items))
 	for _, item := range items {
 		add, _ := item["_additional"].(map[string]interface{})
-		id := fmt.Sprint(add["id"])
-		dist, _ := add["distance"].(float64)
+		id := ""
+		var dist float64
+		if add != nil {
+			id = sprintID(add["id"])
+			dist, _ = add["distance"].(float64)
+		}
 		meta := map[string]interface{}{}
 		for mk, mv := range item {
 			if mk != "_additional" {

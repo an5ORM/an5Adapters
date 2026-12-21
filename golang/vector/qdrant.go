@@ -3,7 +3,6 @@ package vector
 
 import (
 	"context"
-	"fmt"
 	"net/url"
 	"strings"
 	"time"
@@ -109,7 +108,7 @@ func (c *QdrantClient) Search(ctx context.Context, vector []float64, opts *Searc
 	hits := make([]VectorSearchHit, 0, len(res.Result))
 	for _, r := range res.Result {
 		hits = append(hits, VectorSearchHit{
-			ID:       fmt.Sprint(r.ID),
+			ID:       sprintID(r.ID),
 			Distance: similarityToDistance(r.Score, metric),
 			Metadata: r.Payload,
 			Vector:   r.Vector,
