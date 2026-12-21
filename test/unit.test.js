@@ -243,6 +243,38 @@ test('TypeScript SQL providers are split by provider folder', () => {
   assertIncludes(content, './sqlite');
 });
 
+test('TypeScript MysqlEngine enables allowPublicKeyRetrieval only on unconfigured loopback URLs', () => {
+  const { buildMysqlPoolOptions } = require(path.join(__dirname, '..', 'dist', 'mysql'));
+  assert.strictEqual(
+    buildMysqlPoolOptions({ connectionString: 'mysql://root:pass@localhost:3306/app' }).allowPublicKeyRetrieval,
+    true,
+  );
+  assert.strictEqual(
+    buildMysqlPoolOptions({ connectionString: 'mysql://root:pass@127.0.0.1:3306/app' }).allowPublicKeyRetrieval,
+    true,
+  );
+  assert.strictEqual(
+    buildMysqlPoolOptions({ connectionString: 'mysql2://root:pass@[::1]:3306/app' }).allowPublicKeyRetrieval,
+    true,
+  );
+  assert.strictEqual(
+    buildMysqlPoolOptions({ connectionString: 'mysql://root:pass@localhost:3306/app?allowPublicKeyRetrieval=false' }).allowPublicKeyRetrieval,
+    undefined,
+  );
+  assert.strictEqual(
+    buildMysqlPoolOptions({ connectionString: 'mysql://root:pass@localhost:3306/app?ssl={}' }).allowPublicKeyRetrieval,
+    undefined,
+  );
+  assert.strictEqual(
+    buildMysqlPoolOptions({ connectionString: 'mysql://root:pass@localhost:3306/app?serverPublicKey=pem' }).allowPublicKeyRetrieval,
+    undefined,
+  );
+  assert.strictEqual(
+    buildMysqlPoolOptions({ connectionString: 'mysql://root:pass@db.internal:3306/app' }).allowPublicKeyRetrieval,
+    undefined,
+  );
+});
+
 // ─── Config Module (DB-backed config) ─────────────────────────────────────────
 
 console.log('\nConfig Module:');
