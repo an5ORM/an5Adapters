@@ -31,6 +31,10 @@ extension HttpVectorStoreClient {
         let vecJson = vector.map { String($0) }.joined(separator: ",")
         let query = "{ Get { \(collection)(nearVector: { vector: [\(vecJson)] }, limit: \(k)) { _additional { id distance } } } }"
         let doc = try sendJSON(method: "POST", path: "/v1/graphql", payload: ["query": query])
+        if let errors = doc["errors"] as? [[String: Any]], !errors.isEmpty {
+            let messages = errors.compactMap { $0["message"] as? String }.joined(separator: "; ")
+            throw An5Error.driver("Weaviate graphql error: \(messages)")
+        }
         guard let data = doc["data"] as? [String: Any],
               let get = data["Get"] as? [String: Any],
               let list = get[collection] as? [[String: Any]] else {

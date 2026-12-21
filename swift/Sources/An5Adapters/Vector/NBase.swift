@@ -63,7 +63,10 @@ public enum NBaseIds {
 
 extension HttpVectorStoreClient {
     func nbaseHealth() throws -> Bool {
-        _ = try sendJSON(method: "GET", path: "/health")
+        let doc = try sendJSON(method: "GET", path: "/health")
+        if let status = doc["status"] as? String, status.lowercased() != "ok" {
+            throw An5Error.driver("NBase unhealthy status: \(status)")
+        }
         return true
     }
 

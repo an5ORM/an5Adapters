@@ -10,10 +10,21 @@ enum MilvusVectorProvider {
 }
 
 extension HttpVectorStoreClient {
+    private func checkMilvusCode(_ doc: [String: Any], path: String) throws {
+        if let codeNum = doc["code"] as? NSNumber {
+            let code = codeNum.intValue
+            if code != 0 && code != 200 {
+                let msg = (doc["message"] as? String) ?? "unknown error"
+                throw An5Error.driver("Milvus \(path) failed (code \(code)): \(msg)")
+            }
+        }
+    }
+
     func milvusHealth() throws -> Bool {
         var body: [String: Any] = [:]
         if let dbName, !dbName.isEmpty { body["dbName"] = dbName }
-        _ = try sendJSON(method: "POST", path: "/v2/vectordb/collections/list", payload: body)
+        let doc = try sendJSON(method: "POST", path: "/v2/vectordb/collections/list", payload: body)
+        try checkMilvusCode(doc, path: "/v2/vectordb/collections/list")
         return true
     }
 
@@ -31,16 +42,20 @@ extension HttpVectorStoreClient {
         }
         var body: [String: Any] = ["collectionName": collection, "data": rows]
         if let dbName, !dbName.isEmpty { body["dbName"] = dbName }
-        _ = try sendJSON(method: "POST", path: "/v2/vectordb/entities/upsert", payload: body)
+        let doc = try sendJSON(method: "POST", path: "/v2/vectordb/entities/upsert", payload: body)
+        try checkMilvusCode(doc, path: "/v2/vectordb/entities/upsert")
         return vectors.count
     }
 
     func milvusSearch(_ vector: [Double], k: Int) throws -> [VectorSearchHit] {
+        var body: [String: Any] = ["collectionName": collection, "data": [vector], "limit": k, "outputFields": ["*"]]
+        if let dbName, !dbName.isEmpty { body["dbName"] = dbName }
         let doc = try sendJSON(
             method: "POST",
             path: "/v2/vectordb/entities/search",
-            payload: ["collectionName": collection, "data": [vector], "limit": k, "outputFields": ["*"]]
+            payload: body
         )
+        try checkMilvusCode(doc, path: "/v2/vectordb/entities/search")
         guard let arr = doc["data"] as? [[String: Any]] else { return [] }
         return arr.map { el in
             let id = Self.readId(el["id"])
@@ -56,7 +71,8 @@ extension HttpVectorStoreClient {
     func milvusDelete(_ ids: [String]) throws -> Int {
         var body: [String: Any] = ["collectionName": collection, "ids": ids]
         if let dbName, !dbName.isEmpty { body["dbName"] = dbName }
-        _ = try sendJSON(method: "POST", path: "/v2/vectordb/entities/delete", payload: body)
+        let doc = try sendJSON(method: "POST", path: "/v2/vectordb/entities/delete", payload: body)
+        try checkMilvusCode(doc, path: "/v2/vectordb/entities/delete")
         return ids.count
     }
 }

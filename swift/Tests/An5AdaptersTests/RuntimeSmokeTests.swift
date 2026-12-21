@@ -98,21 +98,32 @@ final class RuntimeSmokeTests: XCTestCase {
         XCTAssertEqual(try nbase.delete(["ext-1"]), 1)
         XCTAssertEqual(nbRec.items[0].headers["Authorization"], "Bearer nb-key")
         XCTAssertTrue(nbRec.items[2].body.contains("\"mode\":\"hnsw\""))
+        let nbaseBad = try HttpVectorStoreClient.fromConnectionString(
+            "nbase://localhost:1307?method=clustered",
+            transport: makeTransport(nbRec) { _, url in
+                if url.hasSuffix("/health") { return (200, "{\"status\":\"error\"}") }
+                return (200, "{\"results\":[]}")
+            }
+        )
+        XCTAssertFalse(nbaseBad.health())
+        _ = try nbaseBad.search([1.0, 0.0], k: 1)
+        XCTAssertTrue(nbRec.items.last?.body.contains("\"mode\":\"auto\"") == true)
 
-        // 2. Qdrant
+        // 2. Qdrant (including percent-decoded path segments and blank param filtering)
         let qRec = RecordedRequests()
         let qdrant = try HttpVectorStoreClient.fromConnectionString(
-            "qdrant://q.local/docs?apiKey=q-key",
+            "qdrant://q.local/my%20docs?apiKey=q-key&collection=",
             transport: makeTransport(qRec) { _, url in
                 if url.hasSuffix("/healthz") { return (200, "{}") }
-                if url.hasSuffix("/collections/docs/points?wait=true") { return (200, "{\"status\":\"ok\"}") }
-                if url.hasSuffix("/collections/docs/points/search") {
+                if url.hasSuffix("/collections/my%20docs/points?wait=true") { return (200, "{\"status\":\"ok\"}") }
+                if url.hasSuffix("/collections/my%20docs/points/search") {
                     return (200, "{\"result\":[{\"id\":\"q1\",\"score\":0.75,\"payload\":{\"tag\":\"q-meta\"}}]}")
                 }
-                if url.hasSuffix("/collections/docs/points/delete?wait=true") { return (200, "{\"status\":\"ok\"}") }
+                if url.hasSuffix("/collections/my%20docs/points/delete?wait=true") { return (200, "{\"status\":\"ok\"}") }
                 return (404, "{}")
             }
         )
+        XCTAssertEqual(qdrant.collection, "my docs")
         XCTAssertTrue(qdrant.health())
         XCTAssertEqual(try qdrant.upsert([VectorRecord(id: "q1", vector: [1.0, 0.0], metadata: meta)]), 1)
         let qHits = try qdrant.search([1.0, 0.0], k: 2, distanceMetric: "cosine")
@@ -128,10 +139,10 @@ final class RuntimeSmokeTests: XCTestCase {
         // 3. Chroma
         let cRec = RecordedRequests()
         let chroma = try HttpVectorStoreClient.fromConnectionString(
-            "chroma://c.local/docs?token=c-tok",
+            "chroma://c.local/my%20docs?tenant=t%201&database=d%201&token=c-tok",
             transport: makeTransport(cRec) { _, url in
                 if url.hasSuffix("/api/v2/heartbeat") { return (200, "{}") }
-                if url.hasSuffix("/collections/docs") { return (200, "{\"id\":\"col-uuid\"}") }
+                if url.hasSuffix("/tenants/t%201/databases/d%201/collections/my%20docs") { return (200, "{\"id\":\"col-uuid\"}") }
                 if url.hasSuffix("/collections/col-uuid/upsert") { return (200, "{}") }
                 if url.hasSuffix("/collections/col-uuid/query") {
                     return (200, "{\"ids\":[[\"c1\"]],\"distances\":[[0.125]],\"metadatas\":[[{\"tag\":\"c-meta\"}]]}")
@@ -199,18 +210,23 @@ final class RuntimeSmokeTests: XCTestCase {
         XCTAssertEqual(wHits[0].metadata?["tag"], "w-meta")
         XCTAssertEqual(try weaviate.delete(["w1"]), 1)
         XCTAssertTrue(wRec.items[1].body.contains("\"properties\""))
+        let weaviateErr = try HttpVectorStoreClient.fromConnectionString(
+            "weaviate://w.local/Docs",
+            transport: makeTransport(wRec) { _, _ in (200, "{\"errors\":[{\"message\":\"bad vector\"}]}") }
+        )
+        XCTAssertThrowsError(try weaviateErr.search([1.0, 0.0], k: 1))
 
         // 6. Milvus
         let mRec = RecordedRequests()
         let milvus = try HttpVectorStoreClient.fromConnectionString(
             "milvus://m.local/docs?token=m-tok&dbName=prod",
             transport: makeTransport(mRec) { _, url in
-                if url.hasSuffix("/v2/vectordb/collections/list") { return (200, "{\"data\":[\"docs\"]}") }
-                if url.hasSuffix("/v2/vectordb/entities/upsert") { return (200, "{}") }
+                if url.hasSuffix("/v2/vectordb/collections/list") { return (200, "{\"code\":0,\"data\":[\"docs\"]}") }
+                if url.hasSuffix("/v2/vectordb/entities/upsert") { return (200, "{\"code\":0}") }
                 if url.hasSuffix("/v2/vectordb/entities/search") {
-                    return (200, "{\"data\":[{\"id\":\"m1\",\"distance\":0.15,\"tag\":\"m-meta\"}]}")
+                    return (200, "{\"code\":0,\"data\":[{\"id\":\"m1\",\"distance\":0.15,\"tag\":\"m-meta\"}]}")
                 }
-                if url.hasSuffix("/v2/vectordb/entities/delete") { return (200, "{}") }
+                if url.hasSuffix("/v2/vectordb/entities/delete") { return (200, "{\"code\":0}") }
                 return (404, "{}")
             }
         )
@@ -225,6 +241,14 @@ final class RuntimeSmokeTests: XCTestCase {
         XCTAssertTrue(mRec.items[1].body.contains("\"id\":\"m1\""))
         XCTAssertFalse(mRec.items[1].body.contains("ignored-meta-id"))
         XCTAssertTrue(mRec.items[1].body.contains("\"dbName\":\"prod\""))
+        XCTAssertTrue(mRec.items[2].body.contains("\"dbName\":\"prod\""))
+        let milvusErr = try HttpVectorStoreClient.fromConnectionString(
+            "milvus://m.local/docs?dbName=",
+            transport: makeTransport(mRec) { _, _ in (200, "{\"code\":100,\"message\":\"missing collection\"}") }
+        )
+        XCTAssertNil(milvusErr.dbName)
+        XCTAssertFalse(milvusErr.health())
+        XCTAssertThrowsError(try milvusErr.search([1.0, 0.0], k: 1))
     }
 
     func testQuoting() {

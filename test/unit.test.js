@@ -951,6 +951,18 @@ test('.NET vector providers decode paths, filter blank query params, omit null P
   assertIncludes(nbaseCs, 'NBase unhealthy status');
 });
 
+test('Swift vector providers decode paths, filter blank query params, forward Milvus dbName, and validate provider errors', () => {
+  const vecSwift = fs.readFileSync(path.join(__dirname, '..', 'swift', 'Sources', 'An5Adapters', 'Vector', 'HttpVectorStoreClient.swift'), 'utf8');
+  const milvusSwift = fs.readFileSync(path.join(__dirname, '..', 'swift', 'Sources', 'An5Adapters', 'Vector', 'Milvus.swift'), 'utf8');
+  const nbaseSwift = fs.readFileSync(path.join(__dirname, '..', 'swift', 'Sources', 'An5Adapters', 'Vector', 'NBase.swift'), 'utf8');
+  const weaviateSwift = fs.readFileSync(path.join(__dirname, '..', 'swift', 'Sources', 'An5Adapters', 'Vector', 'Weaviate.swift'), 'utf8');
+  assertIncludes(vecSwift, 'tail.removingPercentEncoding');
+  assertIncludes(vecSwift, 'if !val.isEmpty');
+  assertIncludes(milvusSwift, 'checkMilvusCode');
+  assertIncludes(nbaseSwift, 'NBase unhealthy status');
+  assertIncludes(weaviateSwift, 'Weaviate graphql error');
+});
+
 // ─── Summary ─────────────────────────────────────────────────────────────────
 
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);

@@ -83,7 +83,11 @@ public final class HttpVectorStoreClient {
         var host = parts[0].trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         var pathParam: String? = nil
         if !host.isEmpty && !host.contains("://"), let slash = host.firstIndex(of: "/") {
-            pathParam = String(host[host.index(after: slash)...])
+            let tail = String(host[host.index(after: slash)...])
+            let decodedTail = tail.removingPercentEncoding ?? tail
+            if !decodedTail.isEmpty {
+                pathParam = decodedTail
+            }
             host = String(host[..<slash])
         }
         var params: [String: String] = [:]
@@ -93,7 +97,9 @@ public final class HttpVectorStoreClient {
                 if kv.count == 2 {
                     let key = kv[0].removingPercentEncoding ?? kv[0]
                     let val = kv[1].removingPercentEncoding ?? kv[1]
-                    params[key] = val
+                    if !val.isEmpty {
+                        params[key] = val
+                    }
                 }
             }
         }
