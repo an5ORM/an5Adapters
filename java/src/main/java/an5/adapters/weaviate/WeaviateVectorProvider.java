@@ -40,8 +40,10 @@ public final class WeaviateVectorProvider implements WireProvider {
         String query = "{ Get { " + client.collection() + "(nearVector: { vector: "
                 + VectorStoreProvider.vecJson(vector) + " }, limit: " + k
                 + ") { _additional { id distance } } } }";
-        return client.call("POST", "/v1/graphql",
+        String res = client.call("POST", "/v1/graphql",
                 "{\"query\":" + VectorStoreProvider.quote(query) + "}");
+        VectorStoreProvider.checkWeaviateResponse(res);
+        return res;
     }
 
     @Override

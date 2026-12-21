@@ -963,6 +963,20 @@ test('Swift vector providers decode paths, filter blank query params, forward Mi
   assertIncludes(weaviateSwift, 'Weaviate graphql error');
 });
 
+test('Java vector providers decode path segments, filter blank params, forward Milvus dbName, and validate provider responses', () => {
+  const vecJava = fs.readFileSync(path.join(__dirname, '..', 'java', 'src', 'main', 'java', 'an5', 'adapters', 'vector', 'VectorStoreProvider.java'), 'utf8');
+  const milvusJava = fs.readFileSync(path.join(__dirname, '..', 'java', 'src', 'main', 'java', 'an5', 'adapters', 'milvus', 'MilvusVectorProvider.java'), 'utf8');
+  const nbaseJava = fs.readFileSync(path.join(__dirname, '..', 'java', 'src', 'main', 'java', 'an5', 'adapters', 'nbase', 'NBaseVectorProvider.java'), 'utf8');
+  const weaviateJava = fs.readFileSync(path.join(__dirname, '..', 'java', 'src', 'main', 'java', 'an5', 'adapters', 'weaviate', 'WeaviateVectorProvider.java'), 'utf8');
+  assertIncludes(vecJava, 'decPath(');
+  assertIncludes(vecJava, 'checkMilvusCode(');
+  assertIncludes(vecJava, 'checkNBaseHealth(');
+  assertIncludes(vecJava, 'checkWeaviateResponse(');
+  assertIncludes(milvusJava, 'client.dbName()');
+  assertIncludes(nbaseJava, 'checkNBaseHealth(res)');
+  assertIncludes(weaviateJava, 'checkWeaviateResponse(res)');
+});
+
 // ─── Summary ─────────────────────────────────────────────────────────────────
 
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);

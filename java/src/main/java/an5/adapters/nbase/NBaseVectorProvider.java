@@ -64,7 +64,8 @@ public final class NBaseVectorProvider implements WireProvider {
 
     @Override
     public boolean health(VectorStoreProvider client) throws IOException, InterruptedException {
-        client.call("GET", "/health", null);
+        String res = client.call("GET", "/health", null);
+        VectorStoreProvider.checkNBaseHealth(res);
         return true;
     }
 

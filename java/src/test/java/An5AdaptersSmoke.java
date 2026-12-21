@@ -165,15 +165,27 @@ public final class An5AdaptersSmoke {
     final List<String> reqs = new ArrayList<String>();
     VectorStoreProvider.Transport recorder = (method, url, headers, body, timeout) -> {
       reqs.add(method + " " + url + " auth=" + headers.get("Authorization") + " key=" + headers.get("api-key") + " body=" + (body == null ? "" : body));
-      if (url.endsWith("/collections/docs")) {
+      if (url.endsWith("/collections/my%20docs") || url.endsWith("/collections/docs")) {
         return "{\"id\":\"col-uuid\"}";
       }
       return "{}";
     };
 
-    // Qdrant
+    // NBase status validation + blank apiKey token fallback + clustered -> auto mapping
     reqs.clear();
-    VectorStoreProvider qdrant = VectorStoreProvider.fromConnectionString("qdrant://q.local/docs?apiKey=q-secret", recorder);
+    VectorStoreProvider nbaseBad = VectorStoreProvider.fromConnectionString("nbase://n.local?apiKey=&token=nb-tok&method=clustered",
+        (m, u, h, b, t) -> {
+          reqs.add(m + " " + u + " auth=" + h.get("Authorization") + " body=" + (b == null ? "" : b));
+          return u.endsWith("/health") ? "{\"status\":\"error\"}" : "{\"results\":[]}";
+        });
+    equals("nbase blank apiKey falls back to token", true, !nbaseBad.health() && reqs.get(0).contains("auth=Bearer nb-tok"));
+    nbaseBad.searchRaw(java.util.Arrays.asList(1.0, 0.0), 1, "cosine");
+    equals("nbase clustered mode maps to auto", true, reqs.get(1).contains("\"mode\":\"auto\""));
+
+    // Qdrant (percent-decoded path + blank query param filtering)
+    reqs.clear();
+    VectorStoreProvider qdrant = VectorStoreProvider.fromConnectionString("qdrant://q.local/my%20docs?apiKey=&token=q-secret&collection=", recorder);
+    equals("qdrant decoded collection", "my docs", qdrant.collection());
     equals("qdrant health", true, qdrant.health());
     qdrant.upsert(Collections.singletonList(new VectorStoreProvider.VectorRecord("q1", java.util.Arrays.asList(1.0, 0.0), meta)));
     qdrant.searchRaw(java.util.Arrays.asList(1.0, 0.0), 4, "cosine");
@@ -181,19 +193,19 @@ public final class An5AdaptersSmoke {
     equals("qdrant health req", true, reqs.get(0).startsWith("GET https://".replace("https", "http") + "q.local/healthz ") && reqs.get(0).contains("key=q-secret"));
     equals("qdrant upsert payload escaped", true, reqs.get(1).contains("\"payload\":") && reqs.get(1).contains("alpha\\n\\\"quoted\\\""));
     equals("qdrant search with_payload", true, reqs.get(2).contains("\"with_payload\":true"));
-    equals("qdrant delete route", true, reqs.get(3).startsWith("POST http://q.local/collections/docs/points/delete?wait=true ") && reqs.get(3).contains("\"points\":[\"q1\"]"));
+    equals("qdrant delete route", true, reqs.get(3).startsWith("POST http://q.local/collections/my%20docs/points/delete?wait=true ") && reqs.get(3).contains("\"points\":[\"q1\"]"));
 
     // Chroma
     reqs.clear();
-    VectorStoreProvider chroma = VectorStoreProvider.fromConnectionString("chroma://c.local/docs?token=c-secret", recorder);
+    VectorStoreProvider chroma = VectorStoreProvider.fromConnectionString("chroma://c.local/my%20docs?tenant=t%201&database=d%201&token=c-secret", recorder);
     equals("chroma health", true, chroma.health());
     chroma.upsert(Collections.singletonList(new VectorStoreProvider.VectorRecord("c1", java.util.Arrays.asList(1.0, 0.0), meta)));
     chroma.searchRaw(java.util.Arrays.asList(1.0, 0.0), 2, "l2");
     equals("chroma delete count", 1, chroma.delete(Collections.singletonList("c1")));
     equals("chroma bearer header", true, reqs.get(0).contains("auth=Bearer c-secret"));
-    equals("chroma upsert resolves uuid & sends metadatas", true, reqs.get(2).startsWith("POST http://c.local/api/v2/tenants/default_tenant/databases/default_database/collections/col-uuid/upsert ") && reqs.get(2).contains("\"metadatas\":[{"));
+    equals("chroma upsert resolves uuid & sends metadatas", true, reqs.get(2).startsWith("POST http://c.local/api/v2/tenants/t%201/databases/d%201/collections/col-uuid/upsert ") && reqs.get(2).contains("\"metadatas\":[{"));
     equals("chroma search includes distances & metadatas", true, reqs.get(3).contains("\"include\":[\"distances\",\"metadatas\"]"));
-    equals("chroma delete route", true, reqs.get(4).startsWith("POST http://c.local/api/v2/tenants/default_tenant/databases/default_database/collections/col-uuid/delete ") && reqs.get(4).contains("\"ids\":[\"c1\"]"));
+    equals("chroma delete route", true, reqs.get(4).startsWith("POST http://c.local/api/v2/tenants/t%201/databases/d%201/collections/col-uuid/delete ") && reqs.get(4).contains("\"ids\":[\"c1\"]"));
 
     // Pinecone
     reqs.clear();
@@ -208,14 +220,19 @@ public final class An5AdaptersSmoke {
 
     // Weaviate
     reqs.clear();
-    VectorStoreProvider weaviate = VectorStoreProvider.fromConnectionString("weaviate://w.local/Docs?token=w-secret", recorder);
+    VectorStoreProvider weaviate = VectorStoreProvider.fromConnectionString("weaviate://w.local/My%20Class?token=w-secret", recorder);
     equals("weaviate health", true, weaviate.health());
     weaviate.upsert(Collections.singletonList(new VectorStoreProvider.VectorRecord("w1", java.util.Arrays.asList(1.0, 0.0), meta)));
     weaviate.searchRaw(java.util.Arrays.asList(1.0, 0.0), 2, "cosine");
     equals("weaviate delete count", 1, weaviate.delete(Collections.singletonList("w1")));
     equals("weaviate upsert properties", true, reqs.get(1).startsWith("POST http://w.local/v1/batch/objects ") && reqs.get(1).contains("\"properties\":{"));
     equals("weaviate graphql", true, reqs.get(2).startsWith("POST http://w.local/v1/graphql "));
-    equals("weaviate delete route", true, reqs.get(3).startsWith("DELETE http://w.local/v1/objects/Docs/w1 "));
+    equals("weaviate delete route", true, reqs.get(3).startsWith("DELETE http://w.local/v1/objects/My%20Class/w1 "));
+    VectorStoreProvider weaviateErr = VectorStoreProvider.fromConnectionString("weaviate://w.local/Docs",
+        (m, u, h, b, t) -> "{\"errors\":[{\"message\":\"bad\"}]}");
+    boolean weaviateThrew = false;
+    try { weaviateErr.searchRaw(java.util.Arrays.asList(1.0, 0.0), 1, "cosine"); } catch (java.io.IOException e) { weaviateThrew = true; }
+    equals("weaviate graphql errors throw", true, weaviateThrew);
 
     // Milvus
     reqs.clear();
@@ -226,7 +243,15 @@ public final class An5AdaptersSmoke {
     equals("milvus delete count", 1, milvus.delete(Collections.singletonList("m1")));
     equals("milvus health dbName", true, reqs.get(0).contains("\"dbName\":\"prod\""));
     equals("milvus upsert merges metadata & preserves id", true, reqs.get(1).contains("\"id\":\"m1\"") && reqs.get(1).contains("\"tag\":\"alpha\\n\\\"quoted\\\"\"") && !reqs.get(1).contains("ignored-meta-id"));
+    equals("milvus search dbName", true, reqs.get(2).contains("\"dbName\":\"prod\""));
     equals("milvus delete route", true, reqs.get(3).startsWith("POST http://m.local/v2/vectordb/entities/delete ") && reqs.get(3).contains("\"ids\":[\"m1\"]") && reqs.get(3).contains("\"dbName\":\"prod\""));
+    VectorStoreProvider milvusErr = VectorStoreProvider.fromConnectionString("milvus://m.local/docs?dbName=",
+        (m, u, h, b, t) -> "{\"code\":100,\"message\":\"missing\"}");
+    equals("milvus blank dbName omitted", true, milvusErr.dbName() == null);
+    equals("milvus non-zero code health false", false, milvusErr.health());
+    VectorStoreProvider milvusNestedCodeOk = VectorStoreProvider.fromConnectionString("milvus://m.local/docs",
+        (m, u, h, b, t) -> "{\"code\":0,\"data\":[{\"id\":\"m1\",\"code\":500}]}");
+    equals("milvus nested metadata code ignored", true, milvusNestedCodeOk.searchRaw(java.util.Arrays.asList(1.0, 0.0), 1, "cosine").contains("\"id\":\"m1\""));
   }
 
   private static void checkDialectDetection() {

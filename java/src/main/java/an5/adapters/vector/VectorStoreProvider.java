@@ -8,6 +8,7 @@ import an5.adapters.qdrant.QdrantVectorProvider;
 import an5.adapters.weaviate.WeaviateVectorProvider;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -238,7 +239,11 @@ public final class VectorStoreProvider {
             if (pair.isEmpty()) continue;
             int eq = pair.indexOf('=');
             if (eq > 0) {
-                params.put(dec(pair.substring(0, eq)), dec(pair.substring(eq + 1)));
+                String k = dec(pair.substring(0, eq));
+                String v = dec(pair.substring(eq + 1));
+                if (!v.isEmpty()) {
+                    params.put(k, v);
+                }
             }
         }
         String host = pathPart.trim().replaceAll("/+$", "");
@@ -246,7 +251,10 @@ public final class VectorStoreProvider {
         if (!host.isEmpty() && !host.contains("://")) {
             int slash = host.indexOf('/');
             if (slash >= 0) {
-                pathParam = host.substring(slash + 1);
+                String decodedTail = decPath(host.substring(slash + 1));
+                if (!decodedTail.isEmpty()) {
+                    pathParam = decodedTail;
+                }
                 host = host.substring(0, slash);
             }
         }
@@ -412,6 +420,175 @@ public final class VectorStoreProvider {
             return URLDecoder.decode(s, "UTF-8");
         } catch (UnsupportedEncodingException e) {
             throw new RuntimeException(e);
+        }
+    }
+
+    private static String decPath(String s) {
+        if (s == null || s.indexOf('%') < 0) return s == null ? "" : s;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch == '%' && i + 2 < s.length()) {
+                int hi = Character.digit(s.charAt(i + 1), 16);
+                int lo = Character.digit(s.charAt(i + 2), 16);
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi << 4) | lo);
+                    i += 2;
+                    continue;
+                }
+            }
+            byte[] utf8 = String.valueOf(ch).getBytes(StandardCharsets.UTF_8);
+            out.write(utf8, 0, utf8.length);
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    /** Extracts a top-level raw JSON value slice from a JSON object string without external deps. */
+    private static String scanTopLevelField(String json, String targetKey) {
+        if (json == null) return null;
+        int n = json.length();
+        int i = 0;
+        while (i < n && Character.isWhitespace(json.charAt(i))) i++;
+        if (i >= n || json.charAt(i) != '{') return null;
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        while (i < n) {
+            char ch = json.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch == '\\') {
+                    escaped = true;
+                } else if (ch == '"') {
+                    inString = false;
+                }
+                i++;
+                continue;
+            }
+            if (ch == '"') {
+                if (depth == 1) {
+                    int keyEnd = i + 1;
+                    boolean keyEsc = false;
+                    StringBuilder keyBuf = new StringBuilder();
+                    while (keyEnd < n) {
+                        char kc = json.charAt(keyEnd);
+                        if (keyEsc) {
+                            keyBuf.append(kc);
+                            keyEsc = false;
+                        } else if (kc == '\\') {
+                            keyEsc = true;
+                        } else if (kc == '"') {
+                            break;
+                        } else {
+                            keyBuf.append(kc);
+                        }
+                        keyEnd++;
+                    }
+                    int colon = keyEnd + 1;
+                    while (colon < n && Character.isWhitespace(json.charAt(colon))) colon++;
+                    if (colon < n && json.charAt(colon) == ':') {
+                        int valStart = colon + 1;
+                        while (valStart < n && Character.isWhitespace(json.charAt(valStart))) valStart++;
+                        int valEnd = readJsonValueEnd(json, valStart);
+                        if (targetKey.equals(keyBuf.toString()) && valStart < valEnd) {
+                            return json.substring(valStart, valEnd).trim();
+                        }
+                        i = valEnd;
+                        continue;
+                    }
+                }
+                inString = true;
+                i++;
+                continue;
+            }
+            if (ch == '{' || ch == '[') depth++;
+            else if (ch == '}' || ch == ']') depth--;
+            i++;
+        }
+        return null;
+    }
+
+    private static int readJsonValueEnd(String json, int start) {
+        int n = json.length();
+        if (start >= n) return n;
+        char first = json.charAt(start);
+        if (first == '"') {
+            int p = start + 1;
+            boolean esc = false;
+            while (p < n) {
+                char c = json.charAt(p);
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') return p + 1;
+                p++;
+            }
+            return n;
+        }
+        if (first == '{' || first == '[') {
+            int depth = 0;
+            boolean inStr = false;
+            boolean esc = false;
+            int p = start;
+            while (p < n) {
+                char c = json.charAt(p);
+                if (inStr) {
+                    if (esc) esc = false;
+                    else if (c == '\\') esc = true;
+                    else if (c == '"') inStr = false;
+                } else {
+                    if (c == '"') inStr = true;
+                    else if (c == '{' || c == '[') depth++;
+                    else if (c == '}' || c == ']') {
+                        depth--;
+                        if (depth == 0) return p + 1;
+                    }
+                }
+                p++;
+            }
+            return n;
+        }
+        int p = start;
+        while (p < n) {
+            char c = json.charAt(p);
+            if (c == ',' || c == '}' || c == ']') break;
+            p++;
+        }
+        return p;
+    }
+
+    public static void checkMilvusCode(String json, String path) throws IOException {
+        String codeRaw = scanTopLevelField(json, "code");
+        if (codeRaw == null) return;
+        int code;
+        try {
+            code = Integer.parseInt(codeRaw);
+        } catch (NumberFormatException ignored) {
+            return;
+        }
+        if (code != 0 && code != 200) {
+            String msgRaw = scanTopLevelField(json, "message");
+            throw new IOException("Milvus " + path + " failed (code " + code + "): " + (msgRaw != null ? msgRaw : "unknown error"));
+        }
+    }
+
+    public static void checkNBaseHealth(String json) throws IOException {
+        String statusRaw = scanTopLevelField(json, "status");
+        if (statusRaw != null && statusRaw.length() >= 2 && statusRaw.charAt(0) == '"') {
+            String val = statusRaw.substring(1, statusRaw.length() - 1);
+            if (!"ok".equalsIgnoreCase(val)) {
+                throw new IOException("NBase unhealthy status: " + val);
+            }
+        }
+    }
+
+    public static void checkWeaviateResponse(String json) throws IOException {
+        String errsRaw = scanTopLevelField(json, "errors");
+        if (errsRaw != null && errsRaw.startsWith("[")) {
+            String inner = errsRaw.substring(1, Math.max(1, errsRaw.length() - 1)).trim();
+            if (!inner.isEmpty()) {
+                throw new IOException("Weaviate graphql error: " + errsRaw);
+            }
         }
     }
 

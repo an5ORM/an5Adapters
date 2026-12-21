@@ -13,8 +13,9 @@ public final class MilvusVectorProvider implements WireProvider {
     @Override
     public boolean health(VectorStoreProvider client) throws IOException, InterruptedException {
         String dbName = client.dbName();
-        client.call("POST", "/v2/vectordb/collections/list",
+        String res = client.call("POST", "/v2/vectordb/collections/list",
                 dbName != null && !dbName.isEmpty() ? "{\"dbName\":" + VectorStoreProvider.quote(dbName) + "}" : "{}");
+        VectorStoreProvider.checkMilvusCode(res, "/v2/vectordb/collections/list");
         return true;
     }
 
@@ -42,17 +43,23 @@ public final class MilvusVectorProvider implements WireProvider {
         String dbName = client.dbName();
         if (dbName != null && !dbName.isEmpty()) sb.append(",\"dbName\":").append(VectorStoreProvider.quote(dbName));
         sb.append('}');
-        client.call("POST", "/v2/vectordb/entities/upsert", sb.toString());
+        String res = client.call("POST", "/v2/vectordb/entities/upsert", sb.toString());
+        VectorStoreProvider.checkMilvusCode(res, "/v2/vectordb/entities/upsert");
         return vectors.size();
     }
 
     @Override
     public String search(VectorStoreProvider client, List<Double> vector, int k, String metric)
             throws IOException, InterruptedException {
-        return client.call("POST", "/v2/vectordb/entities/search",
-                "{\"collectionName\":" + VectorStoreProvider.quote(client.collection())
-                        + ",\"data\":[" + VectorStoreProvider.vecJson(vector) + "]"
-                        + ",\"limit\":" + k + ",\"outputFields\":[\"*\"]}");
+        String dbName = client.dbName();
+        String body = "{\"collectionName\":" + VectorStoreProvider.quote(client.collection())
+                + ",\"data\":[" + VectorStoreProvider.vecJson(vector) + "]"
+                + ",\"limit\":" + k + ",\"outputFields\":[\"*\"]"
+                + (dbName != null && !dbName.isEmpty() ? ",\"dbName\":" + VectorStoreProvider.quote(dbName) : "")
+                + "}";
+        String res = client.call("POST", "/v2/vectordb/entities/search", body);
+        VectorStoreProvider.checkMilvusCode(res, "/v2/vectordb/entities/search");
+        return res;
     }
 
     @Override
@@ -64,7 +71,8 @@ public final class MilvusVectorProvider implements WireProvider {
         String dbName = client.dbName();
         if (dbName != null && !dbName.isEmpty()) sb.append(",\"dbName\":").append(VectorStoreProvider.quote(dbName));
         sb.append('}');
-        client.call("POST", "/v2/vectordb/entities/delete", sb.toString());
+        String res = client.call("POST", "/v2/vectordb/entities/delete", sb.toString());
+        VectorStoreProvider.checkMilvusCode(res, "/v2/vectordb/entities/delete");
         return ids.size();
     }
 }
