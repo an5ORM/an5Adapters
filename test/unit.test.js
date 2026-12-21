@@ -918,6 +918,15 @@ test('Go vector clients enforce token fallback, Milvus metadata precedence, and 
   assertIncludes(testGo, 'stubRecorder');
 });
 
+test('Rust vector providers encode path segments, escape Milvus filters, and cover all six backends', () => {
+  const modRs = fs.readFileSync(path.join(__dirname, '..', 'rust', 'src', 'vector', 'mod.rs'), 'utf8');
+  const milvusRs = fs.readFileSync(path.join(__dirname, '..', 'rust', 'src', 'vector', 'milvus.rs'), 'utf8');
+  assertIncludes(modRs, 'url_encode_segment');
+  assertIncludes(modRs, 'url_decode_component');
+  assertIncludes(modRs, 'pinecone://idx.pinecone.io/ns1?apiKey=pk');
+  assertIncludes(milvusRs, 'serde_json::to_string(id)');
+});
+
 // ─── Summary ─────────────────────────────────────────────────────────────────
 
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);

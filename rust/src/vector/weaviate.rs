@@ -45,8 +45,9 @@ pub(super) fn search(
 }
 
 pub(super) fn delete(client: &HttpVectorClient, ids: &[String], col: &str) -> VectorResult<usize> {
+    let encoded_col = url_encode_segment(col);
     for id in ids {
-        client.call("DELETE", &format!("/v1/objects/{col}/{id}"), None)?;
+        client.call("DELETE", &format!("/v1/objects/{encoded_col}/{}", url_encode_segment(id)), None)?;
     }
     Ok(ids.len())
 }

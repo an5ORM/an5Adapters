@@ -223,6 +223,45 @@ fn similarity_to_distance(score: f64, metric: &str) -> f64 {
     }
 }
 
+pub(super) fn url_encode_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        let is_unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(char::from(*byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn url_decode_component(value: &str) -> String {
+    let mut bytes = Vec::with_capacity(value.len());
+    let raw = value.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'+' {
+            bytes.push(b' ');
+            i += 1;
+        } else if raw[i] == b'%' && i + 2 < raw.len() {
+            if let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    bytes.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+            bytes.push(raw[i]);
+            i += 1;
+        } else {
+            bytes.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 #[derive(Debug, Clone)]
 struct ParsedConn {
     url: String,
@@ -245,7 +284,7 @@ fn parse_vector_conn(prefix: &str, conn_str: &str, default_scheme: &str, fallbac
     let mut params = HashMap::new();
     for pair in query_part.split('&').filter(|s| !s.is_empty()) {
         if let Some((k, v)) = pair.split_once('=') {
-            params.insert(k.to_string(), v.to_string());
+            params.insert(url_decode_component(k), url_decode_component(v));
         }
     }
     let mut host = path_part.trim().trim_end_matches('/').to_string();
@@ -253,7 +292,7 @@ fn parse_vector_conn(prefix: &str, conn_str: &str, default_scheme: &str, fallbac
     if !host.is_empty() && !host.contains("://") {
         if let Some((h, tail)) = host.split_once('/') {
             if !tail.is_empty() {
-                path_param = Some(tail.to_string());
+                path_param = Some(url_decode_component(tail));
             }
             host = h.to_string();
         }
@@ -314,23 +353,16 @@ impl HttpVectorClient {
             VectorProviderKind::Milvus => ("http", "localhost:19530", "an5"),
         };
         let parsed = parse_vector_conn(kind.as_str(), conn_str, default_scheme, fallback_host)?;
-        let collection = parsed
-            .params
-            .get("collection")
-            .or_else(|| parsed.params.get("className"))
-            .cloned()
+        let non_empty = |key: &str| {
+            parsed.params.get(key).map(|s| s.as_str()).filter(|s| !s.is_empty()).map(str::to_string)
+        };
+        let collection = non_empty("collection")
+            .or_else(|| non_empty("className"))
             .or_else(|| parsed.path_param.clone())
             .unwrap_or_else(|| default_col.to_string());
-        let namespace = parsed
-            .params
-            .get("namespace")
-            .cloned()
+        let namespace = non_empty("namespace")
             .or_else(|| if kind == VectorProviderKind::Pinecone { parsed.path_param.clone() } else { None });
-        let token = parsed
-            .params
-            .get("apiKey")
-            .or_else(|| parsed.params.get("token"))
-            .cloned();
+        let token = non_empty("apiKey").or_else(|| non_empty("token"));
         let timeout_ms = parsed
             .params
             .get("timeoutMs")
@@ -342,11 +374,11 @@ impl HttpVectorClient {
             endpoint: parsed.url,
             collection,
             namespace,
-            tenant: parsed.params.get("tenant").cloned().unwrap_or_else(|| "default_tenant".into()),
-            database: parsed.params.get("database").cloned().unwrap_or_else(|| "default_database".into()),
-            db_name: parsed.params.get("dbName").cloned(),
+            tenant: non_empty("tenant").unwrap_or_else(|| "default_tenant".into()),
+            database: non_empty("database").unwrap_or_else(|| "default_database".into()),
+            db_name: non_empty("dbName"),
             token,
-            method: parsed.params.get("method").cloned(),
+            method: non_empty("method"),
             timeout_ms,
             transport,
             chroma_collection_ids: Mutex::new(HashMap::new()),
@@ -465,14 +497,14 @@ mod tests {
 
     struct RecordingTransport {
         routes: HashMap<String, Value>,
-        calls: Mutex<Vec<(String, String, Option<Value>)>>,
+        calls: Mutex<Vec<(String, String, Vec<(String, String)>, Option<Value>)>>,
     }
 
     impl VectorTransport for RecordingTransport {
-        fn request_json(&self, method: &str, url: &str, _headers: &[(String, String)], body: Option<&Value>, _timeout_ms: u64) -> VectorResult<Value> {
+        fn request_json(&self, method: &str, url: &str, headers: &[(String, String)], body: Option<&Value>, _timeout_ms: u64) -> VectorResult<Value> {
             let path = url.split("://").nth(1).and_then(|s| s.find('/').map(|i| &s[i..])).unwrap_or("/");
             let key = format!("{method} {path}");
-            self.calls.lock().unwrap().push((method.to_string(), path.to_string(), body.cloned()));
+            self.calls.lock().unwrap().push((method.to_string(), path.to_string(), headers.to_vec(), body.cloned()));
             self.routes.get(&key).cloned().ok_or_else(|| VectorProviderError {
                 provider: "stub".into(),
                 status: Some(404),
@@ -525,10 +557,10 @@ mod tests {
 
         let calls = transport.calls.lock().unwrap();
         let add = calls.iter().find(|c| c.1 == "/api/vectors").unwrap();
-        let vectors = add.2.as_ref().unwrap().get("vectors").unwrap().as_array().unwrap();
+        let vectors = add.3.as_ref().unwrap().get("vectors").unwrap().as_array().unwrap();
         assert_eq!(vectors[0].get("id").unwrap().as_str().unwrap(), wire);
         let search = calls.iter().find(|c| c.1 == "/api/search").unwrap();
-        let body = search.2.as_ref().unwrap();
+        let body = search.3.as_ref().unwrap();
         assert_eq!(body.get("query").unwrap().as_array().unwrap().len(), 2);
         assert_eq!(body.get("metric").unwrap().as_str().unwrap(), "dot");
         assert_eq!(body.get("mode").unwrap().as_str().unwrap(), "hnsw");
@@ -545,26 +577,104 @@ mod tests {
         assert_eq!(detect_vector_provider("weaviate://localhost:8080/Article"), Some(VectorProviderKind::Weaviate));
         assert_eq!(detect_vector_provider("milvus://localhost:19530/docs"), Some(VectorProviderKind::Milvus));
         assert!(!is_vector_connection_string("sqlite:///:memory:"));
+
+        let blank_token = HttpVectorClient::from_connection_string_with_transport(
+            "qdrant://localhost:6333/my%20docs?apiKey=&token=",
+            Arc::new(StubTransport(HashMap::new())),
+        ).unwrap();
+        assert!(blank_token.headers().is_empty());
+        assert_eq!(blank_token.collection, "my docs");
     }
 
     #[test]
     fn executes_all_providers_with_stub_transport() {
-        let mut routes = HashMap::new();
-        routes.insert("GET /healthz".into(), json!({ "status": "ok" }));
-        routes.insert("PUT /collections/docs/points?wait=true".into(), json!({ "status": "ok" }));
-        routes.insert("POST /collections/docs/points/search".into(), json!({ "result": [{ "id": "Doc:1", "score": 0.9, "payload": { "an5Id": "1" } }] }));
-        routes.insert("POST /collections/docs/points/delete?wait=true".into(), json!({ "status": "ok" }));
+        let mut meta = Map::new();
+        meta.insert("id".into(), json!("ignored-id"));
+        meta.insert("vector".into(), json!([9.0, 9.0]));
+        meta.insert("tag".into(), json!("alpha"));
 
-        let q = HttpVectorClient::from_connection_string_with_transport(
-            "qdrant://localhost:6333/docs?apiKey=qk",
-            Arc::new(StubTransport(routes)),
-        ).unwrap();
+        // 1. Qdrant (including URL-encoded collection name & api-key header)
+        let mut q_routes = HashMap::new();
+        q_routes.insert("GET /healthz".into(), json!({ "status": "ok" }));
+        q_routes.insert("PUT /collections/my%20docs/points?wait=true".into(), json!({ "status": "ok" }));
+        q_routes.insert("POST /collections/my%20docs/points/search".into(), json!({ "result": [{ "id": "Doc:1", "score": 0.9, "payload": { "an5Id": "1", "tag": "alpha" } }] }));
+        q_routes.insert("POST /collections/my%20docs/points/delete?wait=true".into(), json!({ "status": "ok" }));
+        let q_rec = Arc::new(RecordingTransport { routes: q_routes, calls: Mutex::new(Vec::new()) });
+        let q = HttpVectorClient::from_connection_string_with_transport("qdrant://localhost:6333?collection=my%20docs&apiKey=qk", q_rec.clone()).unwrap();
         assert!(q.health().is_ok());
-        assert_eq!(q.upsert(&[VectorRecord { id: "Doc:1".into(), vector: vec![1.0, 0.0], metadata: None }], None).unwrap(), 1);
-        let hits = q.search(&[1.0, 0.0], &VectorSearchOptions::default()).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert!((hits[0].distance - 0.1).abs() < 1e-9);
+        assert_eq!(q.upsert(&[VectorRecord { id: "Doc:1".into(), vector: vec![1.0, 0.0], metadata: Some(meta.clone()) }], None).unwrap(), 1);
+        let q_hits = q.search(&[1.0, 0.0], &VectorSearchOptions::default()).unwrap();
+        assert_eq!(q_hits.len(), 1);
+        assert!((q_hits[0].distance - 0.1).abs() < 1e-9);
         assert_eq!(q.delete(&["Doc:1".into()], None).unwrap(), 1);
+        assert_eq!(q_rec.calls.lock().unwrap()[0].2, vec![("api-key".into(), "qk".into())]);
+
+        // 2. Chroma
+        let mut c_routes = HashMap::new();
+        c_routes.insert("GET /api/v2/heartbeat".into(), json!({ "nanosecond heartbeat": 1 }));
+        c_routes.insert("GET /api/v2/tenants/default_tenant/databases/default_database/collections/docs".into(), json!({ "id": "cid-1" }));
+        c_routes.insert("POST /api/v2/tenants/default_tenant/databases/default_database/collections/cid-1/upsert".into(), json!({}));
+        c_routes.insert("POST /api/v2/tenants/default_tenant/databases/default_database/collections/cid-1/query".into(), json!({ "ids": [["c1"]], "distances": [[0.2]], "metadatas": [[{"tag": "alpha"}]] }));
+        c_routes.insert("POST /api/v2/tenants/default_tenant/databases/default_database/collections/cid-1/delete".into(), json!({}));
+        let c_rec = Arc::new(RecordingTransport { routes: c_routes, calls: Mutex::new(Vec::new()) });
+        let ch = HttpVectorClient::from_connection_string_with_transport("chroma://localhost:8000/docs?token=ctok", c_rec.clone()).unwrap();
+        assert!(ch.health().is_ok());
+        assert_eq!(ch.upsert(&[VectorRecord { id: "c1".into(), vector: vec![1.0, 0.0], metadata: Some(meta.clone()) }], None).unwrap(), 1);
+        let c_hits = ch.search(&[1.0, 0.0], &VectorSearchOptions::default()).unwrap();
+        assert_eq!(c_hits.len(), 1);
+        assert_eq!(c_hits[0].id, "c1");
+        assert_eq!(ch.delete(&["c1".into()], None).unwrap(), 1);
+        assert_eq!(c_rec.calls.lock().unwrap()[0].2, vec![("authorization".into(), "Bearer ctok".into())]);
+
+        // 3. Pinecone
+        let mut p_routes = HashMap::new();
+        p_routes.insert("POST /describe_index_stats".into(), json!({ "totalVectorCount": 1 }));
+        p_routes.insert("POST /vectors/upsert".into(), json!({ "upsertedCount": 1 }));
+        p_routes.insert("POST /query".into(), json!({ "matches": [{ "id": "p1", "score": 0.8, "metadata": { "tag": "alpha" } }] }));
+        p_routes.insert("POST /vectors/delete".into(), json!({}));
+        let p_rec = Arc::new(RecordingTransport { routes: p_routes, calls: Mutex::new(Vec::new()) });
+        let pc = HttpVectorClient::from_connection_string_with_transport("pinecone://idx.pinecone.io/ns1?apiKey=pk", p_rec.clone()).unwrap();
+        assert!(pc.health().is_ok());
+        assert_eq!(pc.upsert(&[VectorRecord { id: "p1".into(), vector: vec![1.0, 0.0], metadata: Some(meta.clone()) }], None).unwrap(), 1);
+        let p_hits = pc.search(&[1.0, 0.0], &VectorSearchOptions::default()).unwrap();
+        assert_eq!(p_hits.len(), 1);
+        assert!((p_hits[0].distance - 0.2).abs() < 1e-9);
+        assert_eq!(pc.delete(&["p1".into()], None).unwrap(), 1);
+        assert_eq!(p_rec.calls.lock().unwrap()[1].3.as_ref().unwrap()["namespace"], json!("ns1"));
+
+        // 4. Weaviate
+        let mut w_routes = HashMap::new();
+        w_routes.insert("GET /v1/.well-known/ready".into(), json!({}));
+        w_routes.insert("POST /v1/batch/objects".into(), json!([]));
+        w_routes.insert("POST /v1/graphql".into(), json!({ "data": { "Get": { "Docs": [{ "an5Id": "1", "_additional": { "id": "w1", "distance": 0.05 } }] } } }));
+        w_routes.insert("DELETE /v1/objects/Docs/w1".into(), json!({}));
+        let w_rec = Arc::new(RecordingTransport { routes: w_routes, calls: Mutex::new(Vec::new()) });
+        let wv = HttpVectorClient::from_connection_string_with_transport("weaviate://localhost:8080/Docs?token=wtok", w_rec.clone()).unwrap();
+        assert!(wv.health().is_ok());
+        assert_eq!(wv.upsert(&[VectorRecord { id: "w1".into(), vector: vec![1.0, 0.0], metadata: Some(meta.clone()) }], None).unwrap(), 1);
+        let w_hits = wv.search(&[1.0, 0.0], &VectorSearchOptions::default()).unwrap();
+        assert_eq!(w_hits.len(), 1);
+        assert_eq!(w_hits[0].id, "w1");
+        assert_eq!(wv.delete(&["w1".into()], None).unwrap(), 1);
+
+        // 5. Milvus (including backslash/quote escaping in delete filter & metadata preserving id/vector)
+        let mut m_routes = HashMap::new();
+        m_routes.insert("POST /v2/vectordb/collections/list".into(), json!({ "data": ["docs"] }));
+        m_routes.insert("POST /v2/vectordb/entities/upsert".into(), json!({}));
+        m_routes.insert("POST /v2/vectordb/entities/search".into(), json!({ "data": [{ "id": "m1", "distance": 0.11, "tag": "alpha" }] }));
+        m_routes.insert("POST /v2/vectordb/entities/delete".into(), json!({}));
+        let m_rec = Arc::new(RecordingTransport { routes: m_routes, calls: Mutex::new(Vec::new()) });
+        let mv = HttpVectorClient::from_connection_string_with_transport("milvus://localhost:19530/docs?token=mtok&dbName=prod", m_rec.clone()).unwrap();
+        assert!(mv.health().is_ok());
+        assert_eq!(mv.upsert(&[VectorRecord { id: "m1".into(), vector: vec![1.0, 0.0], metadata: Some(meta) }], None).unwrap(), 1);
+        let m_hits = mv.search(&[1.0, 0.0], &VectorSearchOptions::default()).unwrap();
+        assert_eq!(m_hits.len(), 1);
+        assert_eq!(m_hits[0].id, "m1");
+        assert_eq!(mv.delete(&["a\\b\"c".into()], None).unwrap(), 1);
+        let m_calls = m_rec.calls.lock().unwrap();
+        assert_eq!(m_calls[1].3.as_ref().unwrap()["data"][0]["id"], json!("m1"));
+        assert_eq!(m_calls[1].3.as_ref().unwrap()["dbName"], json!("prod"));
+        assert_eq!(m_calls[3].3.as_ref().unwrap()["filter"], json!(r#"id in ["a\\b\"c"]"#));
     }
 }
 

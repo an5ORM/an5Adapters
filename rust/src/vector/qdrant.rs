@@ -17,7 +17,7 @@ pub(super) fn upsert(
         .collect();
     client.call(
         "PUT",
-        &format!("/collections/{col}/points?wait=true"),
+        &format!("/collections/{}/points?wait=true", url_encode_segment(col)),
         Some(&json!({ "points": points })),
     )?;
     Ok(vectors.len())
@@ -33,7 +33,7 @@ pub(super) fn search(
 ) -> VectorResult<Vec<VectorSearchHit>> {
     let res = client.call(
         "POST",
-        &format!("/collections/{col}/points/search"),
+        &format!("/collections/{}/points/search", url_encode_segment(col)),
         Some(&json!({ "vector": vector, "limit": k, "with_payload": opts.include_metadata.unwrap_or(true) })),
     )?;
     let items = res.get("result").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -54,7 +54,7 @@ pub(super) fn search(
 pub(super) fn delete(client: &HttpVectorClient, ids: &[String], col: &str) -> VectorResult<usize> {
     client.call(
         "POST",
-        &format!("/collections/{col}/points/delete?wait=true"),
+        &format!("/collections/{}/points/delete?wait=true", url_encode_segment(col)),
         Some(&json!({ "points": ids })),
     )?;
     Ok(ids.len())

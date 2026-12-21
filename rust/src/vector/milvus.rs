@@ -64,7 +64,10 @@ pub(super) fn search(
 }
 
 pub(super) fn delete(client: &HttpVectorClient, ids: &[String], col: &str) -> VectorResult<usize> {
-    let quoted: Vec<String> = ids.iter().map(|id| format!("\"{}\"", id.replace('"', "\\\""))).collect();
+    let quoted: Vec<String> = ids
+        .iter()
+        .map(|id| serde_json::to_string(id).unwrap_or_else(|_| "\"\"".into()))
+        .collect();
     let mut body = json!({ "collectionName": col, "filter": format!("id in [{}]", quoted.join(", ")) });
     if let Some(ref db) = client.db_name {
         body["dbName"] = json!(db);
