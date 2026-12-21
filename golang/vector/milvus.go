@@ -3,6 +3,7 @@ package vector
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -34,13 +35,32 @@ func (c *MilvusClient) headers() map[string]string {
 	return nil
 }
 
+func checkMilvusStatus(provider string, code int, message, path string) error {
+	if code == 0 || code == 200 {
+		return nil
+	}
+	if message == "" {
+		message = "unknown error"
+	}
+	return &VectorProviderError{
+		Provider: provider,
+		Message:  fmt.Sprintf("milvus %s failed (code %d): %s", path, code, message),
+	}
+}
+
 func (c *MilvusClient) Health(ctx context.Context) (map[string]interface{}, error) {
 	body := map[string]interface{}{}
 	if c.DBName != "" {
 		body["dbName"] = c.DBName
 	}
-	var res map[string]interface{}
+	var res struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
 	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/v2/vectordb/collections/list", c.headers(), body, &res); err != nil {
+		return map[string]interface{}{"ok": false, "provider": c.provider, "error": err.Error()}, err
+	}
+	if err := checkMilvusStatus(c.provider, res.Code, res.Message, "/v2/vectordb/collections/list"); err != nil {
 		return map[string]interface{}{"ok": false, "provider": c.provider, "error": err.Error()}, err
 	}
 	return map[string]interface{}{"ok": true, "provider": c.provider, "endpoint": c.endpoint}, nil
@@ -69,7 +89,14 @@ func (c *MilvusClient) Upsert(ctx context.Context, vectors []VectorRecord, opts 
 	if c.DBName != "" {
 		body["dbName"] = c.DBName
 	}
-	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/v2/vectordb/entities/upsert", c.headers(), body, nil); err != nil {
+	var res struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/v2/vectordb/entities/upsert", c.headers(), body, &res); err != nil {
+		return 0, err
+	}
+	if err := checkMilvusStatus(c.provider, res.Code, res.Message, "/v2/vectordb/entities/upsert"); err != nil {
 		return 0, err
 	}
 	return len(vectors), nil
@@ -91,9 +118,14 @@ func (c *MilvusClient) Search(ctx context.Context, vector []float64, opts *Searc
 		body["dbName"] = c.DBName
 	}
 	var res struct {
-		Data []map[string]interface{} `json:"data"`
+		Code    int                      `json:"code"`
+		Message string                   `json:"message"`
+		Data    []map[string]interface{} `json:"data"`
 	}
 	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/v2/vectordb/entities/search", c.headers(), body, &res); err != nil {
+		return nil, err
+	}
+	if err := checkMilvusStatus(c.provider, res.Code, res.Message, "/v2/vectordb/entities/search"); err != nil {
 		return nil, err
 	}
 	hits := make([]VectorSearchHit, 0, len(res.Data))
@@ -126,7 +158,14 @@ func (c *MilvusClient) Delete(ctx context.Context, ids []string, opts *DeleteOpt
 	if c.DBName != "" {
 		body["dbName"] = c.DBName
 	}
-	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/v2/vectordb/entities/delete", c.headers(), body, nil); err != nil {
+	var res struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/v2/vectordb/entities/delete", c.headers(), body, &res); err != nil {
+		return 0, err
+	}
+	if err := checkMilvusStatus(c.provider, res.Code, res.Message, "/v2/vectordb/entities/delete"); err != nil {
 		return 0, err
 	}
 	return len(ids), nil

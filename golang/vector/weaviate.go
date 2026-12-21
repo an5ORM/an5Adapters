@@ -80,9 +80,22 @@ func (c *WeaviateClient) Search(ctx context.Context, vector []float64, opts *Sea
 		Data struct {
 			Get map[string][]map[string]interface{} `json:"Get"`
 		} `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
 	}
 	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/v1/graphql", c.headers(), map[string]interface{}{"query": gql}, &res); err != nil {
 		return nil, err
+	}
+	if len(res.Errors) > 0 {
+		msgs := make([]string, len(res.Errors))
+		for i, e := range res.Errors {
+			msgs[i] = e.Message
+		}
+		return nil, &VectorProviderError{
+			Provider: c.provider,
+			Message:  "weaviate graphql error: " + strings.Join(msgs, "; "),
+		}
 	}
 	items := res.Data.Get[cls]
 	hits := make([]VectorSearchHit, 0, len(items))

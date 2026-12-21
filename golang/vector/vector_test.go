@@ -78,6 +78,9 @@ func TestDetectAndCreateVectorStore(t *testing.T) {
 	if store, err := CreateVectorStore("chroma://localhost:8000/docs?apiKey=secret-ch"); err != nil || store.(*ChromaClient).token != "secret-ch" {
 		t.Fatalf("chroma should accept apiKey param fallback, got err=%v", err)
 	}
+	if store, err := CreateVectorStore("qdrant://localhost:6333/my%20docs?apiKey=&token=secret-q&collection="); err != nil || store.(*QdrantClient).Collection != "my docs" || store.(*QdrantClient).token != "secret-q" {
+		t.Fatalf("qdrant should decode path segments and ignore blank query params, got store=%#v err=%v", store, err)
+	}
 	if store, err := CreateVectorStore("milvus://localhost:19530/docs?apiKey=secret-mv"); err != nil || store.(*MilvusClient).token != "secret-mv" {
 		t.Fatalf("milvus should accept apiKey param fallback, got err=%v", err)
 	}
@@ -169,14 +172,14 @@ func TestAllGoVectorClients(t *testing.T) {
 		t.Fatalf("pinecone missing api-key header: %v", pcRec.Reqs[0].Headers)
 	}
 
-	// 4. Weaviate (including nil-safe _additional.id handling)
+	// 4. Weaviate (including nil-safe _additional.id handling & GraphQL error rejection)
 	wvDoer, wvRec := stubHTTP(map[string]string{
-		"GET /v1/.well-known/ready":  `{}`,
-		"POST /v1/batch/objects":     `[]`,
-		"POST /v1/graphql":           `{"data":{"Get":{"Article":[{"an5Id":"1","_additional":{"id":"u1","distance":0.05}},{"an5Id":"2","_additional":{}}]}}}`,
-		"DELETE /v1/objects/Article/u1": `{}`,
+		"GET /v1/.well-known/ready":           `{}`,
+		"POST /v1/batch/objects":              `[]`,
+		"POST /v1/graphql":                    `{"data":{"Get":{"My Class":[{"an5Id":"1","_additional":{"id":"u1","distance":0.05}},{"an5Id":"2","_additional":{}}]}}}`,
+		"DELETE /v1/objects/My%20Class/u1":    `{}`,
 	})
-	wv := NewWeaviateClient("http://localhost:8080", "Article", "wk", wvDoer)
+	wv := NewWeaviateClient("http://localhost:8080", "My Class", "wk", wvDoer)
 	if h, err := wv.Health(ctx); err != nil || h["ok"] != true {
 		t.Fatalf("weaviate health failed: %v %v", h, err)
 	}
@@ -192,8 +195,15 @@ func TestAllGoVectorClients(t *testing.T) {
 	if wvRec.Reqs[0].Headers.Get("Authorization") != "Bearer wk" {
 		t.Fatalf("weaviate missing Bearer token: %v", wvRec.Reqs[0].Headers)
 	}
+	wvErrDoer, _ := stubHTTP(map[string]string{
+		"POST /v1/graphql": `{"errors":[{"message":"bad vector"}]}`,
+	})
+	wvErr := NewWeaviateClient("http://localhost:8080", "Article", "wk", wvErrDoer)
+	if _, err := wvErr.Search(ctx, []float64{1, 0}, nil); err == nil || !strings.Contains(err.Error(), "bad vector") {
+		t.Fatalf("weaviate should propagate GraphQL errors, got %v", err)
+	}
 
-	// 5. Milvus (including metadata merge preserving id/vector & dbName & Delete)
+	// 5. Milvus (including metadata merge preserving id/vector, dbName, Delete, & non-zero code validation)
 	mvDoer, mvRec := stubHTTP(map[string]string{
 		"POST /v2/vectordb/collections/list": `{"code":0,"data":["docs"]}`,
 		"POST /v2/vectordb/entities/upsert":  `{"code":0}`,
@@ -218,5 +228,16 @@ func TestAllGoVectorClients(t *testing.T) {
 	}
 	if mvRec.Reqs[0].Headers.Get("Authorization") != "Bearer mtok" || !strings.Contains(mvRec.Reqs[3].Body, `"filter":"id in [\"Doc:1\"]"`) {
 		t.Fatalf("milvus delete or auth header unexpected: req=%v", mvRec.Reqs)
+	}
+	mvErrDoer, _ := stubHTTP(map[string]string{
+		"POST /v2/vectordb/collections/list": `{"code":100,"message":"missing collection"}`,
+		"POST /v2/vectordb/entities/search":  `{"code":100,"message":"missing collection"}`,
+	})
+	mvErr := NewMilvusClient("http://localhost:19530", "docs", "", "", mvErrDoer)
+	if h, err := mvErr.Health(ctx); err == nil || h["ok"] != false {
+		t.Fatalf("milvus non-zero code health should fail, got %v %v", h, err)
+	}
+	if _, err := mvErr.Search(ctx, []float64{1, 0}, nil); err == nil || !strings.Contains(err.Error(), "code 100") {
+		t.Fatalf("milvus non-zero code search should return error, got %v", err)
 	}
 }

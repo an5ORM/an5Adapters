@@ -131,11 +131,21 @@ func parseVectorConn(provider, connStr, defaultScheme, fallbackHost string) (*pa
 		queryPart = rest[idx+1:]
 	}
 	q, _ := url.ParseQuery(queryPart)
+	for k, vals := range q {
+		if len(vals) == 0 || vals[0] == "" {
+			q.Del(k)
+		}
+	}
 	trimmed := strings.TrimRight(strings.TrimSpace(pathPart), "/")
 	var tail string
 	if trimmed != "" && !strings.Contains(trimmed, "://") {
 		if slash := strings.IndexByte(trimmed, '/'); slash != -1 {
-			tail = trimmed[slash+1:]
+			rawTail := trimmed[slash+1:]
+			if unesc, err := url.PathUnescape(rawTail); err == nil {
+				tail = unesc
+			} else {
+				tail = rawTail
+			}
 			trimmed = trimmed[:slash]
 		}
 	}

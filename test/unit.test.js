@@ -911,10 +911,14 @@ test('Kotlin VectorProviders exposes transport overload, nbaseResolve, and Gradl
 test('Go vector clients enforce token fallback, Milvus metadata precedence, and nil-safe ids', () => {
   const vecGo = fs.readFileSync(path.join(__dirname, '..', 'golang', 'vector', 'vector.go'), 'utf8');
   const milvusGo = fs.readFileSync(path.join(__dirname, '..', 'golang', 'vector', 'milvus.go'), 'utf8');
+  const weaviateGo = fs.readFileSync(path.join(__dirname, '..', 'golang', 'vector', 'weaviate.go'), 'utf8');
   const testGo = fs.readFileSync(path.join(__dirname, '..', 'golang', 'vector', 'vector_test.go'), 'utf8');
   assertIncludes(vecGo, 'func pickToken(');
   assertIncludes(vecGo, 'func sprintID(');
+  assertIncludes(vecGo, 'url.PathUnescape(rawTail)');
   assertIncludes(milvusGo, 'mk == "id" || mk == "vector"');
+  assertIncludes(milvusGo, 'func checkMilvusStatus(');
+  assertIncludes(weaviateGo, 'weaviate graphql error:');
   assertIncludes(testGo, 'stubRecorder');
 });
 
