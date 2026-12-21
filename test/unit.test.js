@@ -954,13 +954,18 @@ test('Go vector clients enforce token fallback, Milvus metadata precedence, and 
   assertIncludes(testGo, 'stubRecorder');
 });
 
-test('Rust vector providers encode path segments, escape Milvus filters, and cover all six backends', () => {
+test('Rust vector providers encode path segments, escape Milvus filters, validate provider responses, and cover all six backends', () => {
   const modRs = fs.readFileSync(path.join(__dirname, '..', 'rust', 'src', 'vector', 'mod.rs'), 'utf8');
   const milvusRs = fs.readFileSync(path.join(__dirname, '..', 'rust', 'src', 'vector', 'milvus.rs'), 'utf8');
+  const nbaseRs = fs.readFileSync(path.join(__dirname, '..', 'rust', 'src', 'vector', 'nbase.rs'), 'utf8');
+  const weaviateRs = fs.readFileSync(path.join(__dirname, '..', 'rust', 'src', 'vector', 'weaviate.rs'), 'utf8');
   assertIncludes(modRs, 'url_encode_segment');
   assertIncludes(modRs, 'url_decode_component');
   assertIncludes(modRs, 'pinecone://idx.pinecone.io/ns1?apiKey=pk');
   assertIncludes(milvusRs, 'serde_json::to_string(id)');
+  assertIncludes(milvusRs, 'check_milvus_status');
+  assertIncludes(nbaseRs, 'nbase unhealthy status');
+  assertIncludes(weaviateRs, 'weaviate graphql error');
 });
 
 test('Python vector providers preserve NBase apiKey, decode paths, protect Milvus id/vector, and escape delete filters', () => {

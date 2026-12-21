@@ -366,7 +366,8 @@ impl HttpVectorClient {
         let timeout_ms = parsed
             .params
             .get("timeoutMs")
-            .and_then(|v| v.parse().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
             .unwrap_or(30_000);
 
         Ok(Self {
@@ -675,6 +676,50 @@ mod tests {
         assert_eq!(m_calls[1].3.as_ref().unwrap()["data"][0]["id"], json!("m1"));
         assert_eq!(m_calls[1].3.as_ref().unwrap()["dbName"], json!("prod"));
         assert_eq!(m_calls[3].3.as_ref().unwrap()["filter"], json!(r#"id in ["a\\b\"c"]"#));
+    }
+
+    #[test]
+    fn rejects_milvus_nonzero_code_weaviate_graphql_errors_and_unhealthy_nbase() {
+        let mut milvus_err_routes = HashMap::new();
+        milvus_err_routes.insert("POST /v2/vectordb/collections/list".into(), json!({ "code": 100, "message": "db offline" }));
+        milvus_err_routes.insert("POST /v2/vectordb/entities/upsert".into(), json!({ "code": 101, "message": "bad vector" }));
+        milvus_err_routes.insert("POST /v2/vectordb/entities/search".into(), json!({ "code": 102, "message": "missing index" }));
+        milvus_err_routes.insert("POST /v2/vectordb/entities/delete".into(), json!({ "code": 103, "message": "denied" }));
+        let mv_err = HttpVectorClient::from_connection_string_with_transport(
+            "milvus://localhost:19530/docs?timeoutMs=0",
+            Arc::new(StubTransport(milvus_err_routes)),
+        ).unwrap();
+        assert_eq!(mv_err.timeout_ms, 30_000);
+        assert!(mv_err.health().unwrap_err().message.contains("code 100"));
+        assert!(mv_err.upsert(&[VectorRecord { id: "m1".into(), vector: vec![1.0], metadata: None }], None).unwrap_err().message.contains("code 101"));
+        assert!(mv_err.search(&[1.0], &VectorSearchOptions::default()).unwrap_err().message.contains("code 102"));
+        assert!(mv_err.delete(&["m1".into()], None).unwrap_err().message.contains("code 103"));
+
+        let mut wv_err_routes = HashMap::new();
+        wv_err_routes.insert("POST /v1/graphql".into(), json!({ "errors": [{ "message": "class missing" }] }));
+        let wv_err = HttpVectorClient::from_connection_string_with_transport(
+            "weaviate://localhost:8080/Missing",
+            Arc::new(StubTransport(wv_err_routes)),
+        ).unwrap();
+        assert!(wv_err.search(&[1.0], &VectorSearchOptions::default()).unwrap_err().message.contains("weaviate graphql error: class missing"));
+
+        let mut nb_err_routes = HashMap::new();
+        nb_err_routes.insert("GET /health".into(), json!({ "status": "degraded" }));
+        let nb_err = HttpVectorClient::from_connection_string_with_transport(
+            "nbase://localhost:1307",
+            Arc::new(StubTransport(nb_err_routes)),
+        ).unwrap();
+        assert!(nb_err.health().unwrap_err().message.contains("nbase unhealthy status: degraded"));
+
+        let mut pc_routes = HashMap::new();
+        pc_routes.insert("POST /vectors/upsert".into(), json!({ "upsertedCount": 1 }));
+        let pc_rec = Arc::new(RecordingTransport { routes: pc_routes, calls: Mutex::new(Vec::new()) });
+        let pc = HttpVectorClient::from_connection_string_with_transport(
+            "pinecone://idx.pinecone.io?namespace=",
+            pc_rec.clone(),
+        ).unwrap();
+        assert_eq!(pc.upsert(&[VectorRecord { id: "p1".into(), vector: vec![1.0], metadata: None }], None).unwrap(), 1);
+        assert!(pc_rec.calls.lock().unwrap()[0].3.as_ref().unwrap().get("namespace").is_none());
     }
 }
 

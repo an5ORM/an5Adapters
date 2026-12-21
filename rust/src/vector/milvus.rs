@@ -2,12 +2,28 @@
 
 use super::*;
 
+fn check_milvus_status(res: &Value, path: &str) -> VectorResult<()> {
+    if let Some(code) = res.get("code").and_then(|v| v.as_i64()) {
+        if code != 0 && code != 200 {
+            let msg = res.get("message").and_then(|v| v.as_str()).unwrap_or("unknown error");
+            return Err(VectorProviderError {
+                provider: "milvus".into(),
+                status: None,
+                message: format!("milvus request {path} failed (code {code}): {msg}"),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn health(client: &HttpVectorClient) -> VectorResult<Value> {
     let mut body = json!({});
     if let Some(ref db) = client.db_name {
         body["dbName"] = json!(db);
     }
-    client.call("POST", "/v2/vectordb/collections/list", Some(&body))
+    let res = client.call("POST", "/v2/vectordb/collections/list", Some(&body))?;
+    check_milvus_status(&res, "/v2/vectordb/collections/list")?;
+    Ok(res)
 }
 
 pub(super) fn upsert(
@@ -28,7 +44,8 @@ pub(super) fn upsert(
     if let Some(ref db) = client.db_name {
         body["dbName"] = json!(db);
     }
-    client.call("POST", "/v2/vectordb/entities/upsert", Some(&body))?;
+    let res = client.call("POST", "/v2/vectordb/entities/upsert", Some(&body))?;
+    check_milvus_status(&res, "/v2/vectordb/entities/upsert")?;
     Ok(vectors.len())
 }
 
@@ -45,6 +62,7 @@ pub(super) fn search(
         body["dbName"] = json!(db);
     }
     let res = client.call("POST", "/v2/vectordb/entities/search", Some(&body))?;
+    check_milvus_status(&res, "/v2/vectordb/entities/search")?;
     let items = res.get("data").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     Ok(items
         .into_iter()
@@ -72,6 +90,7 @@ pub(super) fn delete(client: &HttpVectorClient, ids: &[String], col: &str) -> Ve
     if let Some(ref db) = client.db_name {
         body["dbName"] = json!(db);
     }
-    client.call("POST", "/v2/vectordb/entities/delete", Some(&body))?;
+    let res = client.call("POST", "/v2/vectordb/entities/delete", Some(&body))?;
+    check_milvus_status(&res, "/v2/vectordb/entities/delete")?;
     Ok(ids.len())
 }

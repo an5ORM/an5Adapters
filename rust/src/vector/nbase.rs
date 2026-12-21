@@ -53,7 +53,18 @@ pub(crate) fn resolve_nbase_hit(hit: &Value, id_field: &str, model_field: &str) 
 
 pub(super) fn health(client: &HttpVectorClient) -> VectorResult<Value> {
     match client.call("GET", "/health", None) {
-        Ok(v) => Ok(v),
+        Ok(v) => {
+            if let Some(status) = v.get("status").and_then(|s| s.as_str()) {
+                if !status.eq_ignore_ascii_case("ok") {
+                    return Err(VectorProviderError {
+                        provider: "nbase".into(),
+                        status: None,
+                        message: format!("nbase unhealthy status: {status}"),
+                    });
+                }
+            }
+            Ok(v)
+        }
         // A reachable but unhealthy server answers 503 with a reason; that is
         // different from a transport failure.
         Err(e) if e.status == Some(503) => Ok(json!({

@@ -30,6 +30,22 @@ pub(super) fn search(
     let vec_json = serde_json::to_string(vector).unwrap_or_else(|_| "[]".into());
     let gql = format!("{{ Get {{ {col}(nearVector: {{ vector: {vec_json} }}, limit: {k}) {{ an5Id an5Model _additional {{ id distance }} }} }} }}");
     let res = client.call("POST", "/v1/graphql", Some(&json!({ "query": gql })))?;
+    if let Some(errors) = res.get("errors").and_then(|v| v.as_array()).filter(|arr| !arr.is_empty()) {
+        let joined: Vec<String> = errors
+            .iter()
+            .map(|e| {
+                e.get("message")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| e.to_string())
+            })
+            .collect();
+        return Err(VectorProviderError {
+            provider: "weaviate".into(),
+            status: None,
+            message: format!("weaviate graphql error: {}", joined.join("; ")),
+        });
+    }
     let items = res.pointer(&format!("/data/Get/{col}")).and_then(|v| v.as_array()).cloned().unwrap_or_default();
     Ok(items
         .into_iter()
