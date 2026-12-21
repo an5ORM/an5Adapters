@@ -19,6 +19,12 @@ object VectorProviders {
     fun connect(connectionString: String): VectorStoreProvider =
         VectorStoreProvider.fromConnectionString(connectionString)
 
+    @JvmStatic
+    fun connect(
+        connectionString: String,
+        transport: VectorStoreProvider.Transport,
+    ): VectorStoreProvider = VectorStoreProvider.fromConnectionString(connectionString, transport)
+
     /** Maps an AN5 id onto the uint64 id NBase stores (same hash as every port). */
     @JvmStatic
     fun nbaseId(id: String): String = VectorStoreProvider.toNBaseId(id)
@@ -26,4 +32,10 @@ object VectorProviders {
     /** FNV-1a 64-bit hash of the UTF-8 bytes of `value`, masked to 63 bits. */
     @JvmStatic
     fun nbaseHash(value: String): String = VectorStoreProvider.hashNBaseId(value)
+
+    /** Recovers the AN5 id a search hit was written with from metadata or wire id. */
+    @JvmStatic
+    @JvmOverloads
+    fun nbaseResolve(wireId: String, metadata: Map<String, Any?>? = null): String =
+        VectorStoreProvider.resolveNBaseId(wireId, metadata)
 }

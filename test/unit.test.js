@@ -898,6 +898,16 @@ test('Swift vector client implements health, upsert, search, delete and NBaseIds
   }
 });
 
+test('Kotlin VectorProviders exposes transport overload, nbaseResolve, and Gradle 8/9 compatible build', () => {
+  const vecKt = fs.readFileSync(path.join(__dirname, '..', 'kotlin', 'src', 'main', 'kotlin', 'an5', 'adapters', 'VectorProviders.kt'), 'utf8');
+  const smokeKt = fs.readFileSync(path.join(__dirname, '..', 'kotlin', 'src', 'test', 'kotlin', 'an5', 'adapters', 'An5Smoke.kt'), 'utf8');
+  const gradleKts = fs.readFileSync(path.join(__dirname, '..', 'kotlin', 'build.gradle.kts'), 'utf8');
+  assertIncludes(vecKt, 'transport: VectorStoreProvider.Transport');
+  assertIncludes(vecKt, 'fun nbaseResolve(');
+  assertIncludes(smokeKt, 'vectorProvidersOffline()');
+  assertIncludes(gradleKts, 'getFailOnNoDiscoveredTests');
+});
+
 // ─── Summary ─────────────────────────────────────────────────────────────────
 
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);

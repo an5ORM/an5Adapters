@@ -26,6 +26,7 @@ object An5Smoke {
             vectorFallback()
             sqliteVectorSearch()
             nbaseIds()
+            vectorProvidersOffline()
         }
         liveDatabases(liveOnly)
 
@@ -42,6 +43,105 @@ object An5Smoke {
         check("nbase hash is deterministic") { wire == VectorProviders.nbaseHash("Doc:1") }
         check("nbase ids differ per model") { wire != VectorProviders.nbaseId("Post:1") }
         check("nbase numeric ids pass through") { VectorProviders.nbaseId("42") == "42" }
+        check("nbase resolve from metadata an5Id") {
+            VectorProviders.nbaseResolve("99", mapOf("an5Id" to "1")) == "1"
+        }
+        check("nbase resolve from metadata model+id") {
+            VectorProviders.nbaseResolve("99", mapOf("an5Model" to "Doc", "an5Id" to 7)) == "Doc:7"
+        }
+        check("nbase resolve numeric without metadata empty") {
+            VectorProviders.nbaseResolve("99") == ""
+        }
+    }
+
+    private fun vectorProvidersOffline() {
+        check("detect qdrant") {
+            VectorProviders.detect("qdrant://localhost:6333/docs") == an5.adapters.vector.VectorStoreProvider.Kind.QDRANT
+        }
+        check("detect chroma") {
+            VectorProviders.detect("chroma://localhost:8000/docs") == an5.adapters.vector.VectorStoreProvider.Kind.CHROMA
+        }
+        check("detect pinecone") {
+            VectorProviders.detect("pinecone://idx.local/ns") == an5.adapters.vector.VectorStoreProvider.Kind.PINECONE
+        }
+        check("detect weaviate") {
+            VectorProviders.detect("weaviate://localhost:8080/Docs") == an5.adapters.vector.VectorStoreProvider.Kind.WEAVIATE
+        }
+        check("detect milvus") {
+            VectorProviders.detect("milvus://localhost:19530/docs") == an5.adapters.vector.VectorStoreProvider.Kind.MILVUS
+        }
+        check("isVectorConnectionString sql false") {
+            !VectorProviders.isVectorConnectionString("postgres://user@localhost/db")
+        }
+
+        val reqs = mutableListOf<String>()
+        val recorder = an5.adapters.vector.VectorStoreProvider.Transport { method, url, headers, body, _ ->
+            reqs.add("$method $url auth=${headers["Authorization"]} key=${headers["api-key"]} body=${body ?: ""}")
+            if (url.indexOf("/collections/docs") >= 0 && method == "GET") "{\"id\":\"col-uuid\"}" else "{}"
+        }
+        val meta = mapOf<String, Any>("id" to "ignored", "tag" to "alpha", "score" to 7)
+
+        // 1. NBase
+        reqs.clear()
+        val nbase = VectorProviders.connect("nbase://localhost:1307/docs?apiKey=nb-key&method=hnsw", recorder)
+        check("kotlin nbase health") { nbase.health() }
+        nbase.upsert(listOf(an5.adapters.vector.VectorStoreProvider.VectorRecord("Doc:1", listOf(1.0, 0.0), meta)))
+        nbase.searchRaw(listOf(1.0, 0.0), 3, "cosine")
+        check("kotlin nbase delete") { nbase.delete(listOf("Doc:1")) == 1 }
+        check("kotlin nbase bearer") { reqs[0].indexOf("auth=Bearer nb-key") >= 0 }
+        check("kotlin nbase search mode") { reqs[2].indexOf("\"mode\":\"hnsw\"") >= 0 }
+        check("kotlin nbase delete method") { reqs[3].indexOf("DELETE http://localhost:1307/api/vectors/") == 0 }
+
+        // 2. Qdrant
+        reqs.clear()
+        val qdrant = VectorProviders.connect("qdrant://q.local/docs?apiKey=q-key", recorder)
+        check("kotlin qdrant health") { qdrant.health() }
+        qdrant.upsert(listOf(an5.adapters.vector.VectorStoreProvider.VectorRecord("q1", listOf(1.0, 0.0), meta)))
+        qdrant.searchRaw(listOf(1.0, 0.0), 2, "cosine")
+        check("kotlin qdrant delete") { qdrant.delete(listOf("q1")) == 1 }
+        check("kotlin qdrant api-key") { reqs[0].indexOf("key=q-key") >= 0 }
+        check("kotlin qdrant upsert payload") { reqs[1].indexOf("PUT http://q.local/collections/docs/points?wait=true ") == 0 && reqs[1].indexOf("\"payload\":") >= 0 }
+
+        // 3. Chroma
+        reqs.clear()
+        val chroma = VectorProviders.connect("chroma://c.local/docs?token=c-tok", recorder)
+        check("kotlin chroma health") { chroma.health() }
+        chroma.upsert(listOf(an5.adapters.vector.VectorStoreProvider.VectorRecord("c1", listOf(1.0, 0.0), meta)))
+        chroma.searchRaw(listOf(1.0, 0.0), 2, "l2")
+        check("kotlin chroma delete") { chroma.delete(listOf("c1")) == 1 }
+        check("kotlin chroma metadatas & uuid") { reqs[2].indexOf("/collections/col-uuid/upsert ") >= 0 && reqs[2].indexOf("\"metadatas\":[{") >= 0 }
+        check("kotlin chroma query include") { reqs[3].indexOf("\"include\":[\"distances\",\"metadatas\"]") >= 0 }
+
+        // 4. Pinecone
+        reqs.clear()
+        val pinecone = VectorProviders.connect("pinecone://idx.pinecone.io/ns1?apiKey=p-key", recorder)
+        check("kotlin pinecone health") { pinecone.health() }
+        pinecone.upsert(listOf(an5.adapters.vector.VectorStoreProvider.VectorRecord("p1", listOf(1.0, 0.0), meta)))
+        pinecone.searchRaw(listOf(1.0, 0.0), 2, "cosine")
+        check("kotlin pinecone delete") { pinecone.delete(listOf("p1")) == 1 }
+        check("kotlin pinecone upsert namespace") { reqs[1].indexOf("\"metadata\":{") >= 0 && reqs[1].indexOf("\"namespace\":\"ns1\"") >= 0 }
+
+        // 5. Weaviate
+        reqs.clear()
+        val weaviate = VectorProviders.connect("weaviate://w.local/Docs?token=w-tok", recorder)
+        check("kotlin weaviate health") { weaviate.health() }
+        weaviate.upsert(listOf(an5.adapters.vector.VectorStoreProvider.VectorRecord("w1", listOf(1.0, 0.0), meta)))
+        weaviate.searchRaw(listOf(1.0, 0.0), 2, "cosine")
+        check("kotlin weaviate delete") { weaviate.delete(listOf("w1")) == 1 }
+        check("kotlin weaviate upsert properties") { reqs[1].indexOf("\"properties\":{") >= 0 }
+        check("kotlin weaviate delete method") { reqs[3].indexOf("DELETE http://w.local/v1/objects/Docs/w1 ") == 0 }
+
+        // 6. Milvus
+        reqs.clear()
+        val milvus = VectorProviders.connect("milvus://m.local/docs?token=m-tok&dbName=prod", recorder)
+        check("kotlin milvus health") { milvus.health() }
+        milvus.upsert(listOf(an5.adapters.vector.VectorStoreProvider.VectorRecord("m1", listOf(1.0, 0.0), meta)))
+        milvus.searchRaw(listOf(1.0, 0.0), 2, "cosine")
+        check("kotlin milvus delete") { milvus.delete(listOf("m1")) == 1 }
+        check("kotlin milvus upsert merge & dbName") {
+            reqs[1].indexOf("\"id\":\"m1\"") >= 0 && reqs[1].indexOf("\"tag\":\"alpha\"") >= 0 &&
+                reqs[1].indexOf("\"id\":\"ignored\"") < 0 && reqs[1].indexOf("\"dbName\":\"prod\"") >= 0
+        }
     }
 
     private fun crud() {

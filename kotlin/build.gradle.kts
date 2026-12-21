@@ -74,8 +74,19 @@ tasks.named("check") {
 
 tasks.test {
     // An5Smoke is executed by `smoke`; there is nothing here for a test framework to find.
-    // Gradle 9.7 fails test tasks with test sources but no discovered tests by default.
-    failOnNoDiscoveredTests = false
+    // Disable the empty JUnit task and set failOnNoDiscoveredTests reflectively when present
+    // so both Gradle 8.x and Gradle 9.7+ pass cleanly.
+    enabled = false
+    runCatching {
+        val getter = javaClass.getMethod("getFailOnNoDiscoveredTests")
+        val prop = getter.invoke(this)
+        prop.javaClass.getMethod("set", Any::class.java).invoke(prop, false)
+    }.onFailure {
+        runCatching {
+            javaClass.getMethod("setFailOnNoDiscoveredTests", Boolean::class.javaPrimitiveType)
+                .invoke(this, false)
+        }
+    }
     testLogging {
         events("passed", "failed", "skipped")
     }
