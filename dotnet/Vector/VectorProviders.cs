@@ -119,7 +119,12 @@ namespace An5Adapters.Vector
             foreach (var pair in queryPart.Split('&', StringSplitOptions.RemoveEmptyEntries))
             {
                 var eq = pair.IndexOf('=');
-                if (eq > 0) query[Uri.UnescapeDataString(pair[..eq])] = Uri.UnescapeDataString(pair[(eq + 1)..]);
+                if (eq > 0)
+                {
+                    var key = Uri.UnescapeDataString(pair[..eq]);
+                    var value = Uri.UnescapeDataString(pair[(eq + 1)..]);
+                    if (!string.IsNullOrEmpty(value)) query[key] = value;
+                }
             }
 
             var host = pathPart.Trim().TrimEnd('/');
@@ -129,7 +134,8 @@ namespace An5Adapters.Vector
                 var slash = host.IndexOf('/');
                 if (slash >= 0)
                 {
-                    pathParam = host[(slash + 1)..];
+                    var decodedTail = Uri.UnescapeDataString(host[(slash + 1)..]);
+                    pathParam = string.IsNullOrEmpty(decodedTail) ? null : decodedTail;
                     host = host[..slash];
                 }
             }

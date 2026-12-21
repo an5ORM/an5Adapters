@@ -76,7 +76,13 @@ namespace An5Adapters.Vector
     {
         private async Task<bool> NBaseHealthAsync(CancellationToken ct)
         {
-            await SendJsonAsync(HttpMethod.Get, "/health", null, ct);
+            using var doc = await SendJsonAsync(HttpMethod.Get, "/health", null, ct);
+            if (doc.RootElement.TryGetProperty("status", out var statusEl)
+                && statusEl.ValueKind == JsonValueKind.String
+                && !string.Equals(statusEl.GetString(), "ok", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"NBase unhealthy status: {statusEl.GetString()}");
+            }
             return true;
         }
 

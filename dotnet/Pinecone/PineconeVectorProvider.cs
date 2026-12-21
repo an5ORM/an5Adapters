@@ -19,26 +19,21 @@ namespace An5Adapters.Vector
 
         private async Task<int> PineconeUpsertAsync(List<VectorRecord> list, CancellationToken ct)
         {
-            await SendJsonAsync(
-                HttpMethod.Post,
-                "/vectors/upsert",
-                new
-                {
-                    vectors = list.Select(v => new { id = v.Id, values = v.Vector, metadata = v.Metadata }),
-                    @namespace = Namespace,
-                },
-                ct);
+            var vectors = list.Select(v => new { id = v.Id, values = v.Vector, metadata = v.Metadata });
+            object body = string.IsNullOrEmpty(Namespace)
+                ? new { vectors }
+                : new { vectors, @namespace = Namespace };
+            await SendJsonAsync(HttpMethod.Post, "/vectors/upsert", body, ct);
             return list.Count;
         }
 
         private async Task<List<VectorSearchHit>> PineconeSearchAsync(List<double> vec, int k, string distanceMetric, CancellationToken ct)
         {
             var hits = new List<VectorSearchHit>();
-            using var doc = await SendJsonAsync(
-                HttpMethod.Post,
-                "/query",
-                new { vector = vec, topK = k, includeMetadata = true, @namespace = Namespace },
-                ct);
+            object body = string.IsNullOrEmpty(Namespace)
+                ? new { vector = vec, topK = k, includeMetadata = true }
+                : new { vector = vec, topK = k, includeMetadata = true, @namespace = Namespace };
+            using var doc = await SendJsonAsync(HttpMethod.Post, "/query", body, ct);
             if (!doc.RootElement.TryGetProperty("matches", out var arr)) return hits;
             foreach (var el in arr.EnumerateArray())
             {
@@ -55,7 +50,10 @@ namespace An5Adapters.Vector
 
         private async Task<int> PineconeDeleteAsync(List<string> list, CancellationToken ct)
         {
-            await SendJsonAsync(HttpMethod.Post, "/vectors/delete", new { ids = list, @namespace = Namespace }, ct);
+            object body = string.IsNullOrEmpty(Namespace)
+                ? new { ids = list }
+                : new { ids = list, @namespace = Namespace };
+            await SendJsonAsync(HttpMethod.Post, "/vectors/delete", body, ct);
             return list.Count;
         }
     }

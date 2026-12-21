@@ -12,9 +12,20 @@ namespace An5Adapters.Vector
     /// <summary>Milvus wire contract: v2 entity endpoints.</summary>
     public sealed partial class HttpVectorStoreClient
     {
+        private static void EnsureMilvusOk(JsonDocument doc, string path)
+        {
+            if (doc.RootElement.TryGetProperty("code", out var codeEl) && codeEl.TryGetInt32(out var code) && code != 0 && code != 200)
+            {
+                var msg = doc.RootElement.TryGetProperty("message", out var msgEl) ? msgEl.GetString() : null;
+                throw new InvalidOperationException($"Milvus {path} failed (code {code}): {msg ?? "unknown error"}");
+            }
+        }
+
         private async Task<bool> MilvusHealthAsync(CancellationToken ct)
         {
-            await SendJsonAsync(HttpMethod.Post, "/v2/vectordb/collections/list", new { }, ct);
+            object body = DbName is null ? new { } : new { dbName = DbName };
+            using var doc = await SendJsonAsync(HttpMethod.Post, "/v2/vectordb/collections/list", body, ct);
+            EnsureMilvusOk(doc, "/v2/vectordb/collections/list");
             return true;
         }
 
@@ -34,7 +45,8 @@ namespace An5Adapters.Vector
             object body = DbName is null
                 ? new { collectionName = col, data = rows }
                 : new { collectionName = col, dbName = DbName, data = rows };
-            await SendJsonAsync(HttpMethod.Post, "/v2/vectordb/entities/upsert", body, ct);
+            using var doc = await SendJsonAsync(HttpMethod.Post, "/v2/vectordb/entities/upsert", body, ct);
+            EnsureMilvusOk(doc, "/v2/vectordb/entities/upsert");
             return list.Count;
         }
         private async Task<List<VectorSearchHit>> MilvusSearchAsync(List<double> vec, int k, string col, CancellationToken ct)
@@ -44,6 +56,7 @@ namespace An5Adapters.Vector
                 ? new { collectionName = col, data = new[] { vec }, limit = k, outputFields = new[] { "*" } }
                 : new { collectionName = col, data = new[] { vec }, limit = k, outputFields = new[] { "*" }, dbName = DbName };
             using var doc = await SendJsonAsync(HttpMethod.Post, "/v2/vectordb/entities/search", body, ct);
+            EnsureMilvusOk(doc, "/v2/vectordb/entities/search");
             if (!doc.RootElement.TryGetProperty("data", out var arr) || arr.ValueKind != JsonValueKind.Array) return hits;
             foreach (var el in arr.EnumerateArray())
             {
@@ -60,13 +73,17 @@ namespace An5Adapters.Vector
             return hits;
         }
 
+        private static string QuoteMilvusId(string id) =>
+            "\"" + id.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t") + "\"";
+
         private async Task<int> MilvusDeleteAsync(List<string> list, string col, CancellationToken ct)
         {
-            var quoted = list.Select(id => "\"" + id.Replace("\"", "\\\"") + "\"");
+            var quoted = list.Select(QuoteMilvusId);
             object body = DbName is null
                 ? new { collectionName = col, filter = $"id in [{string.Join(", ", quoted)}]" }
                 : new { collectionName = col, filter = $"id in [{string.Join(", ", quoted)}]", dbName = DbName };
-            await SendJsonAsync(HttpMethod.Post, "/v2/vectordb/entities/delete", body, ct);
+            using var doc = await SendJsonAsync(HttpMethod.Post, "/v2/vectordb/entities/delete", body, ct);
+            EnsureMilvusOk(doc, "/v2/vectordb/entities/delete");
             return list.Count;
         }
     }

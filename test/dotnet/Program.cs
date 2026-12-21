@@ -1082,7 +1082,7 @@ INSERT INTO grp_orders VALUES
             _ when req.Method == "DELETE" && req.PathAndQuery.StartsWith("/api/vectors/", StringComparison.Ordinal) => (HttpStatusCode.OK, "{}"),
             _ => (HttpStatusCode.NotFound, "{}"),
         });
-        var nbase = HttpVectorStoreClient.FromConnectionString("nbase://localhost:7474/docs?apiKey=nb-key", new HttpClient(nbaseHandler));
+        var nbase = HttpVectorStoreClient.FromConnectionString("nbase://localhost:7474/docs?apiKey=nb-key&method=clustered", new HttpClient(nbaseHandler));
         Check("nbase health", nbase.HealthAsync().GetAwaiter().GetResult(), true);
         Check("nbase upsert count", nbase.UpsertAsync(new[] { new VectorRecord { Id = "ext-1", Vector = new List<double> { 1.0, 0.0 }, Metadata = meta } }).GetAwaiter().GetResult(), 1);
         var nbaseHits = nbase.SearchAsync(new[] { 1.0, 0.0 }, 3, "cosine").GetAwaiter().GetResult();
@@ -1093,17 +1093,21 @@ INSERT INTO grp_orders VALUES
         Check("nbase delete count", nbase.DeleteAsync(new[] { "ext-1" }).GetAwaiter().GetResult(), 1);
         Check("nbase bearer header", nbaseHandler.Requests[0].Headers.TryGetValue("Authorization", out var nbAuth) ? nbAuth : null, "Bearer nb-key");
         Check("nbase upsert vectors array", nbaseHandler.Requests[1].Body.Contains("\"vectors\":", StringComparison.Ordinal), true);
+        Check("nbase search clustered maps to auto", nbaseHandler.Requests[2].Body.Contains("\"mode\":\"auto\"", StringComparison.Ordinal), true);
+        var nbaseBadHandler = new MockVectorHttpHandler(_ => (HttpStatusCode.OK, "{\"status\":\"error\"}"));
+        Check("nbase unhealthy status false", HttpVectorStoreClient.FromConnectionString("nbase://localhost:7474", new HttpClient(nbaseBadHandler)).HealthAsync().GetAwaiter().GetResult(), false);
 
-        // 2. Qdrant (including payload hydration and cosine similarity -> distance)
+        // 2. Qdrant (including percent-decoded path segments, blank param filtering, and payload hydration)
         var qdrantHandler = new MockVectorHttpHandler(req => req.PathAndQuery switch
         {
             "/healthz" => (HttpStatusCode.OK, "{}"),
-            "/collections/docs/points?wait=true" => (HttpStatusCode.OK, "{\"status\":\"ok\"}"),
-            "/collections/docs/points/search" => (HttpStatusCode.OK, "{\"result\":[{\"id\":\"q1\",\"score\":0.75,\"payload\":{\"tag\":\"q-meta\"}}]}"),
-            "/collections/docs/points/delete?wait=true" => (HttpStatusCode.OK, "{\"status\":\"ok\"}"),
+            "/collections/my%20docs/points?wait=true" => (HttpStatusCode.OK, "{\"status\":\"ok\"}"),
+            "/collections/my%20docs/points/search" => (HttpStatusCode.OK, "{\"result\":[{\"id\":\"q1\",\"score\":0.75,\"payload\":{\"tag\":\"q-meta\"}}]}"),
+            "/collections/my%20docs/points/delete?wait=true" => (HttpStatusCode.OK, "{\"status\":\"ok\"}"),
             _ => (HttpStatusCode.NotFound, "{}"),
         });
-        var qdrant = HttpVectorStoreClient.FromConnectionString("qdrant://localhost:6333/docs?apiKey=q-key", new HttpClient(qdrantHandler));
+        var qdrant = HttpVectorStoreClient.FromConnectionString("qdrant://localhost:6333/my%20docs?apiKey=q-key&collection=", new HttpClient(qdrantHandler));
+        Check("qdrant decoded collection", qdrant.Collection, "my docs");
         Check("qdrant health", qdrant.HealthAsync().GetAwaiter().GetResult(), true);
         qdrant.UpsertAsync(new[] { new VectorRecord { Id = "q1", Vector = new List<double> { 1.0, 0.0 }, Metadata = meta } }).GetAwaiter().GetResult();
         var qdrantHits = qdrant.SearchAsync(new[] { 1.0, 0.0 }, 3, "cosine").GetAwaiter().GetResult();
@@ -1119,13 +1123,13 @@ INSERT INTO grp_orders VALUES
         var chromaHandler = new MockVectorHttpHandler(req => req.PathAndQuery switch
         {
             "/api/v2/heartbeat" => (HttpStatusCode.OK, "{}"),
-            "/api/v2/tenants/default_tenant/databases/default_database/collections/docs" => (HttpStatusCode.OK, "{\"id\":\"col-uuid\"}"),
-            "/api/v2/tenants/default_tenant/databases/default_database/collections/col-uuid/upsert" => (HttpStatusCode.OK, "{}"),
-            "/api/v2/tenants/default_tenant/databases/default_database/collections/col-uuid/query" => (HttpStatusCode.OK, "{\"ids\":[[\"c1\"]],\"distances\":[[0.125]],\"metadatas\":[[{\"tag\":\"c-meta\"}]]}"),
-            "/api/v2/tenants/default_tenant/databases/default_database/collections/col-uuid/delete" => (HttpStatusCode.OK, "{}"),
+            "/api/v2/tenants/t%201/databases/d%201/collections/my%20docs" => (HttpStatusCode.OK, "{\"id\":\"col-uuid\"}"),
+            "/api/v2/tenants/t%201/databases/d%201/collections/col-uuid/upsert" => (HttpStatusCode.OK, "{}"),
+            "/api/v2/tenants/t%201/databases/d%201/collections/col-uuid/query" => (HttpStatusCode.OK, "{\"ids\":[[\"c1\"]],\"distances\":[[0.125]],\"metadatas\":[[{\"tag\":\"c-meta\"}]]}"),
+            "/api/v2/tenants/t%201/databases/d%201/collections/col-uuid/delete" => (HttpStatusCode.OK, "{}"),
             _ => (HttpStatusCode.NotFound, "{}"),
         });
-        var chroma = HttpVectorStoreClient.FromConnectionString("chroma://localhost:8000/docs?token=ch-tok", new HttpClient(chromaHandler));
+        var chroma = HttpVectorStoreClient.FromConnectionString("chroma://localhost:8000/my%20docs?tenant=t%201&database=d%201&token=ch-tok", new HttpClient(chromaHandler));
         Check("chroma health", chroma.HealthAsync().GetAwaiter().GetResult(), true);
         chroma.UpsertAsync(new[] { new VectorRecord { Id = "c1", Vector = new List<double> { 1.0, 0.0 }, Metadata = meta } }).GetAwaiter().GetResult();
         var chromaHits = chroma.SearchAsync(new[] { 1.0, 0.0 }, 2, "l2").GetAwaiter().GetResult();
@@ -1135,7 +1139,7 @@ INSERT INTO grp_orders VALUES
         chroma.DeleteAsync(new[] { "c1" }).GetAwaiter().GetResult();
         Check("chroma bearer header", chromaHandler.Requests[0].Headers.TryGetValue("Authorization", out var cAuth) ? cAuth : null, "Bearer ch-tok");
 
-        // 4. Pinecone (including metadata hydration and similarity -> distance)
+        // 4. Pinecone (including metadata hydration, null namespace omission, and similarity -> distance)
         var pineconeHandler = new MockVectorHttpHandler(req => req.PathAndQuery switch
         {
             "/describe_index_stats" => (HttpStatusCode.OK, "{\"totalVectorCount\":1}"),
@@ -1155,17 +1159,20 @@ INSERT INTO grp_orders VALUES
         pinecone.DeleteAsync(new[] { "p1" }).GetAwaiter().GetResult();
         Check("pinecone api-key header", pineconeHandler.Requests[0].Headers.TryGetValue("api-key", out var pKey) ? pKey : null, "pc-key");
         Check("pinecone upsert namespace", pineconeHandler.Requests[1].Body.Contains("\"namespace\":\"ns1\"", StringComparison.Ordinal), true);
+        var pineconeNoNs = HttpVectorStoreClient.FromConnectionString("pinecone://idx.pinecone.io?apiKey=pc-key&namespace=", new HttpClient(pineconeHandler));
+        pineconeNoNs.UpsertAsync(new[] { new VectorRecord { Id = "p2", Vector = new List<double> { 1.0, 0.0 } } }).GetAwaiter().GetResult();
+        Check("pinecone upsert omits null namespace", pineconeHandler.Requests[^1].Body.Contains("\"namespace\":null", StringComparison.Ordinal), false);
 
         // 5. Weaviate
         var weaviateHandler = new MockVectorHttpHandler(req => req.PathAndQuery switch
         {
             "/v1/.well-known/ready" => (HttpStatusCode.OK, "{}"),
             "/v1/batch/objects" => (HttpStatusCode.OK, "[]"),
-            "/v1/graphql" => (HttpStatusCode.OK, "{\"data\":{\"Get\":{\"Docs\":[{\"_additional\":{\"id\":\"w1\",\"distance\":0.05},\"tag\":\"w-meta\"}]}}}"),
-            "/v1/objects/Docs/w1" => (HttpStatusCode.OK, "{}"),
+            "/v1/graphql" => (HttpStatusCode.OK, "{\"data\":{\"Get\":{\"My Class\":[{\"_additional\":{\"id\":\"w1\",\"distance\":0.05},\"tag\":\"w-meta\"}]}}}"),
+            "/v1/objects/My%20Class/w1" => (HttpStatusCode.OK, "{}"),
             _ => (HttpStatusCode.NotFound, "{}"),
         });
-        var weaviate = HttpVectorStoreClient.FromConnectionString("weaviate://localhost:8080/Docs?token=wv-tok", new HttpClient(weaviateHandler));
+        var weaviate = HttpVectorStoreClient.FromConnectionString("weaviate://localhost:8080/My%20Class?token=wv-tok", new HttpClient(weaviateHandler));
         Check("weaviate health", weaviate.HealthAsync().GetAwaiter().GetResult(), true);
         weaviate.UpsertAsync(new[] { new VectorRecord { Id = "w1", Vector = new List<double> { 1.0, 0.0 }, Metadata = meta } }).GetAwaiter().GetResult();
         var weaviateHits = weaviate.SearchAsync(new[] { 1.0, 0.0 }, 2, "cosine").GetAwaiter().GetResult();
@@ -1176,16 +1183,16 @@ INSERT INTO grp_orders VALUES
         Check("weaviate bearer header", weaviateHandler.Requests[0].Headers.TryGetValue("Authorization", out var wAuth) ? wAuth : null, "Bearer wv-tok");
         Check("weaviate delete method", weaviateHandler.Requests[3].Method, "DELETE");
 
-        // 6. Milvus (including metadata merge on upsert & null dbName omission)
+        // 6. Milvus (metadata merge, null dbName omission, dbName health propagation, error code check, and filter escaping)
         var milvusHandler = new MockVectorHttpHandler(req => req.PathAndQuery switch
         {
-            "/v2/vectordb/collections/list" => (HttpStatusCode.OK, "{\"data\":[\"docs\"]}"),
-            "/v2/vectordb/entities/upsert" => (HttpStatusCode.OK, "{\"data\":{\"upsertCount\":1}}"),
-            "/v2/vectordb/entities/search" => (HttpStatusCode.OK, "{\"data\":[{\"id\":\"m1\",\"distance\":0.15,\"tag\":\"m-meta\"}]}"),
-            "/v2/vectordb/entities/delete" => (HttpStatusCode.OK, "{\"data\":{}}"),
+            "/v2/vectordb/collections/list" => (HttpStatusCode.OK, "{\"code\":0,\"data\":[\"docs\"]}"),
+            "/v2/vectordb/entities/upsert" => (HttpStatusCode.OK, "{\"code\":0,\"data\":{\"upsertCount\":1}}"),
+            "/v2/vectordb/entities/search" => (HttpStatusCode.OK, "{\"code\":0,\"data\":[{\"id\":\"m1\",\"distance\":0.15,\"tag\":\"m-meta\"}]}"),
+            "/v2/vectordb/entities/delete" => (HttpStatusCode.OK, "{\"code\":0,\"data\":{}}"),
             _ => (HttpStatusCode.NotFound, "{}"),
         });
-        var milvus = HttpVectorStoreClient.FromConnectionString("milvus://localhost:19530/docs?token=mv-tok", new HttpClient(milvusHandler));
+        var milvus = HttpVectorStoreClient.FromConnectionString("milvus://localhost:19530/docs?token=mv-tok&dbName=", new HttpClient(milvusHandler));
         Check("milvus health", milvus.HealthAsync().GetAwaiter().GetResult(), true);
         milvus.UpsertAsync(new[]
         {
@@ -1200,12 +1207,19 @@ INSERT INTO grp_orders VALUES
         Check("milvus search count", milvusHits.Count, 1);
         Check("milvus search id", milvusHits[0].Id, "m1");
         Check("milvus search meta tag", milvusHits[0].Metadata["tag"]?.ToString(), "m-meta");
-        milvus.DeleteAsync(new[] { "m1" }).GetAwaiter().GetResult();
+        milvus.DeleteAsync(new[] { "doc\\1\"a" }).GetAwaiter().GetResult();
         Check("milvus bearer header", milvusHandler.Requests[0].Headers.TryGetValue("Authorization", out var mAuth) ? mAuth : null, "Bearer mv-tok");
         var milvusUpsertBody = milvusHandler.Requests[1].Body;
         Check("milvus upsert includes metadata", milvusUpsertBody.Contains("\"tag\":\"alpha\"", StringComparison.Ordinal), true);
         Check("milvus upsert preserves id", milvusUpsertBody.Contains("\"id\":\"m1\"", StringComparison.Ordinal), true);
-        Check("milvus upsert omits null dbName", milvusUpsertBody.Contains("\"dbName\":null", StringComparison.Ordinal), false);
+        Check("milvus upsert omits null dbName", milvusUpsertBody.Contains("\"dbName\":", StringComparison.Ordinal), false);
+        using var milvusDelDoc = JsonDocument.Parse(milvusHandler.Requests[3].Body);
+        Check("milvus delete escapes backslash and quote", milvusDelDoc.RootElement.GetProperty("filter").GetString(), "id in [\"doc\\\\1\\\"a\"]");
+        var milvusWithDb = HttpVectorStoreClient.FromConnectionString("milvus://localhost:19530/docs?dbName=custom_db", new HttpClient(milvusHandler));
+        Check("milvus health with dbName", milvusWithDb.HealthAsync().GetAwaiter().GetResult(), true);
+        Check("milvus health sends dbName", milvusHandler.Requests[^1].Body.Contains("\"dbName\":\"custom_db\"", StringComparison.Ordinal), true);
+        var milvusErrHandler = new MockVectorHttpHandler(_ => (HttpStatusCode.OK, "{\"code\":100,\"message\":\"collection missing\"}"));
+        Check("milvus non-zero code health false", HttpVectorStoreClient.FromConnectionString("milvus://localhost:19530/docs", new HttpClient(milvusErrHandler)).HealthAsync().GetAwaiter().GetResult(), false);
     }
 
     private static int Main(string[] args)

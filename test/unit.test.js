@@ -938,6 +938,19 @@ test('Python vector providers preserve NBase apiKey, decode paths, protect Milvu
   assertIncludes(testPy, 'test_null_search_payloads_return_empty_lists');
 });
 
+test('.NET vector providers decode paths, filter blank query params, omit null Pinecone namespace, and harden Milvus/NBase handling', () => {
+  const vecCs = fs.readFileSync(path.join(__dirname, '..', 'dotnet', 'Vector', 'VectorProviders.cs'), 'utf8');
+  const pineconeCs = fs.readFileSync(path.join(__dirname, '..', 'dotnet', 'Pinecone', 'PineconeVectorProvider.cs'), 'utf8');
+  const milvusCs = fs.readFileSync(path.join(__dirname, '..', 'dotnet', 'Milvus', 'MilvusVectorProvider.cs'), 'utf8');
+  const nbaseCs = fs.readFileSync(path.join(__dirname, '..', 'dotnet', 'NBase', 'NBaseVectorProvider.cs'), 'utf8');
+  assertIncludes(vecCs, 'Uri.UnescapeDataString(host[(slash + 1)..])');
+  assertIncludes(vecCs, '!string.IsNullOrEmpty(value)');
+  assertIncludes(pineconeCs, 'string.IsNullOrEmpty(Namespace)');
+  assertIncludes(milvusCs, 'EnsureMilvusOk');
+  assertIncludes(milvusCs, 'QuoteMilvusId');
+  assertIncludes(nbaseCs, 'NBase unhealthy status');
+});
+
 // ─── Summary ─────────────────────────────────────────────────────────────────
 
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);
