@@ -29,6 +29,90 @@ export function normalizeBaseUrl(rawUrl: string, defaultScheme: 'http' | 'https'
   return `${defaultScheme}://${trimmed}`;
 }
 
+export function decodePathSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+export function nonEmptyParam(params: URLSearchParams, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const val = params.get(key)?.trim();
+    if (val) return val;
+  }
+  return undefined;
+}
+
+export function nonEmptyString(...values: Array<string | undefined>): string | undefined {
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
+export function parsePositiveTimeoutMs(params: URLSearchParams): number | undefined {
+  const raw = nonEmptyParam(params, 'timeoutMs');
+  if (!raw) return undefined;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+export interface ParsedVectorConnection {
+  url: string;
+  params: URLSearchParams;
+  pathTail?: string | undefined;
+  credential?: string | undefined;
+  timeoutMs?: number | undefined;
+  idField?: string | undefined;
+  modelField?: string | undefined;
+}
+
+export function parseVectorConnection(
+  connectionString: string,
+  prefix: RegExp,
+  label: string,
+  defaultScheme: 'http' | 'https',
+  fallbackHost: string,
+  preferApiKey = true,
+): ParsedVectorConnection {
+  const raw = connectionString.trim();
+  if (!prefix.test(raw)) {
+    throw new Error(`Not a ${label} connection string: ${raw}`);
+  }
+  const [withoutPrefix, query] = raw.replace(prefix, '').split('?');
+  const params = new URLSearchParams(query ?? '');
+
+  let rawUrl = (withoutPrefix ?? '').trim().replace(/\/+$/, '');
+  let pathTail: string | undefined;
+  if (rawUrl && !/^[a-z]+:\/\//i.test(rawUrl)) {
+    const slashIdx = rawUrl.indexOf('/');
+    if (slashIdx !== -1) {
+      const segment = rawUrl.slice(slashIdx + 1).replace(/\/+$/, '');
+      if (segment) {
+        pathTail = decodePathSegment(segment);
+      }
+      rawUrl = rawUrl.slice(0, slashIdx);
+    }
+  }
+
+  const credential = preferApiKey
+    ? nonEmptyParam(params, 'apiKey', 'token')
+    : nonEmptyParam(params, 'token', 'apiKey');
+
+  return {
+    url: normalizeBaseUrl(rawUrl, defaultScheme, fallbackHost),
+    params,
+    pathTail,
+    credential,
+    timeoutMs: parsePositiveTimeoutMs(params),
+    idField: nonEmptyParam(params, 'idField'),
+    modelField: nonEmptyParam(params, 'modelField'),
+  };
+}
+
 export async function requestJson<T>(
   opts: HttpClientOptions,
   path: string,

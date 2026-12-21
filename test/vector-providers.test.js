@@ -138,6 +138,32 @@ test('parses milvus:// with collection and dbName', () => {
   assert.strictEqual(cfg.token, 'm_tok');
 });
 
+test('decodes URL path segments and filters blank query params across all providers', () => {
+  const q = parseQdrantConnectionString('qdrant://qdrant.internal:6333/my%20docs?collection=&apiKey=&token=q_tok&timeoutMs=abc');
+  assert.strictEqual(q.collection, 'my docs');
+  assert.strictEqual(q.apiKey, 'q_tok');
+  assert.strictEqual(q.timeoutMs, undefined);
+
+  const c = parseChromaConnectionString('chroma://chroma.local:8000/my%20articles?tenant=&database=&token=&apiKey=c_key');
+  assert.strictEqual(c.collection, 'my articles');
+  assert.strictEqual(c.tenant, undefined);
+  assert.strictEqual(c.database, undefined);
+  assert.strictEqual(c.token, 'c_key');
+
+  const p = parsePineconeConnectionString('pinecone://idx.svc.pinecone.io/my%20ns?namespace=&apiKey=&token=p_tok');
+  assert.strictEqual(p.namespace, 'my ns');
+  assert.strictEqual(p.apiKey, 'p_tok');
+
+  const w = parseWeaviateConnectionString('weaviate://weaviate.local:8080/My%20Class?collection=&apiKey=&token=w_tok');
+  assert.strictEqual(w.className, 'My Class');
+  assert.strictEqual(w.apiKey, 'w_tok');
+
+  const m = parseMilvusConnectionString('milvus://milvus.local:19530/my%20col?dbName=&token=&apiKey=m_key');
+  assert.strictEqual(m.collection, 'my col');
+  assert.strictEqual(m.dbName, undefined);
+  assert.strictEqual(m.token, 'm_key');
+});
+
 test('createVectorStore constructs each provider and rejects unknown schemes', () => {
   assert.strictEqual(createVectorStore('qdrant://localhost:6333').provider, 'qdrant');
   assert.strictEqual(createVectorStore('chroma://localhost:8000').provider, 'chroma');
@@ -302,6 +328,52 @@ async function main() {
     assert.strictEqual(hits[0].distance, 0.12);
     assert.strictEqual(hits[0].metadata.an5Id, '9');
     assert.strictEqual((await client.delete(['Article:9'])).deleted, 1);
+  });
+
+  await atest('Milvus: protects id/vector from metadata, escapes delete ids, and surfaces non-zero code errors', async () => {
+    const { impl, calls } = stubFetch({
+      'POST /v2/vectordb/collections/list': { body: { code: 100, message: 'db offline' } },
+      'POST /v2/vectordb/entities/upsert': { body: { code: 0, data: { upsertCount: 1 } } },
+      'POST /v2/vectordb/entities/search': { body: { code: 101, message: 'bad index' } },
+      'POST /v2/vectordb/entities/delete': { body: { code: 0 } },
+    });
+    const client = new MilvusVectorClient({
+      url: 'http://localhost:19530',
+      collection: 'docs',
+      dbName: 'appdb',
+      token: '',
+      apiKey: 'fallback_tok',
+      fetchImpl: impl,
+    });
+    const h = await client.health();
+    assert.strictEqual(h.ok, false);
+    assert.match(h.error, /code 100/);
+
+    await client.upsert([
+      { id: 'Article:10', vector: [0.1, 0.9], metadata: { id: 'spoof', vector: [9], tag: 'ok' } },
+    ]);
+    assert.strictEqual(calls[1].headers.authorization, 'Bearer fallback_tok');
+    assert.strictEqual(calls[1].body.dbName, 'appdb');
+    assert.strictEqual(calls[1].body.data[0].id, 'Article:10');
+    assert.deepStrictEqual(calls[1].body.data[0].vector, [0.1, 0.9]);
+    assert.strictEqual(calls[1].body.data[0].tag, 'ok');
+
+    await client.delete(['a\\"b']);
+    assert.strictEqual(calls[2].body.filter, 'id in ["a\\\\\\"b"]');
+
+    await assert.rejects(() => client.search([0.1, 0.9]), VectorProviderError);
+  });
+
+  await atest('Weaviate: surfaces GraphQL errors as VectorProviderError', async () => {
+    const { impl } = stubFetch({
+      'POST /v1/graphql': { body: { errors: [{ message: 'class not found' }] } },
+    });
+    const client = new WeaviateVectorClient({
+      url: 'http://localhost:8080',
+      className: 'MissingClass',
+      fetchImpl: impl,
+    });
+    await assert.rejects(() => client.search([0.1, 0.2]), /weaviate graphql error: class not found/);
   });
 
   console.log('\nAn5Adapter integration:');

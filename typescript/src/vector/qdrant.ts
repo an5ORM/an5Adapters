@@ -1,4 +1,4 @@
-import { normalizeBaseUrl, requestJson, similarityToDistance } from './http';
+import { nonEmptyParam, nonEmptyString, normalizeBaseUrl, parseVectorConnection, requestJson, similarityToDistance } from './http';
 import type {
   BaseVectorClientConfig,
   VectorDeleteOptions,
@@ -22,38 +22,23 @@ export function isQdrantConnectionString(connectionString: string): boolean {
 }
 
 export function parseQdrantConnectionString(connectionString: string): QdrantClientConfig {
-  const raw = connectionString.trim();
-  if (!isQdrantConnectionString(raw)) {
-    throw new Error(`Not a Qdrant connection string: ${raw}`);
-  }
-  const [withoutPrefix, query] = raw.replace(QDRANT_PREFIX, '').split('?');
-  const params = new URLSearchParams(query ?? '');
-
-  // Extract optional trailing /collection if the host doesn't already have a scheme+path,
-  // or read ?collection=...
-  let rawUrl = (withoutPrefix ?? '').trim().replace(/\/+$/, '');
-  let collection = params.get('collection') ?? undefined;
-  if (rawUrl && !/^[a-z]+:\/\//i.test(rawUrl)) {
-    const slashIdx = rawUrl.indexOf('/');
-    if (slashIdx !== -1) {
-      const pathPart = rawUrl.slice(slashIdx + 1);
-      if (pathPart && !collection) {
-        collection = pathPart;
-      }
-      rawUrl = rawUrl.slice(0, slashIdx);
-    }
-  }
-
-  const url = normalizeBaseUrl(rawUrl, 'http', 'localhost:6333');
-  const apiKey = params.get('apiKey') ?? params.get('token') ?? undefined;
+  const parsed = parseVectorConnection(
+    connectionString,
+    QDRANT_PREFIX,
+    'Qdrant',
+    'http',
+    'localhost:6333',
+    true,
+  );
+  const collection = nonEmptyParam(parsed.params, 'collection') ?? parsed.pathTail;
 
   return {
-    url,
+    url: parsed.url,
     ...(collection ? { collection } : {}),
-    ...(apiKey ? { apiKey } : {}),
-    ...(params.get('timeoutMs') ? { timeoutMs: Number(params.get('timeoutMs')) } : {}),
-    ...(params.get('idField') ? { idField: params.get('idField') as string } : {}),
-    ...(params.get('modelField') ? { modelField: params.get('modelField') as string } : {}),
+    ...(parsed.credential ? { apiKey: parsed.credential } : {}),
+    ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+    ...(parsed.idField ? { idField: parsed.idField } : {}),
+    ...(parsed.modelField ? { modelField: parsed.modelField } : {}),
   };
 }
 
@@ -70,7 +55,7 @@ export class QdrantVectorClient implements VectorStoreProvider {
   constructor(config: QdrantClientConfig) {
     this.endpoint = normalizeBaseUrl(config.url, 'http', 'localhost:6333');
     this.collection = config.collection ?? 'an5';
-    this.apiKey = config.apiKey ?? config.token;
+    this.apiKey = nonEmptyString(config.apiKey, config.token);
     this.timeoutMs = config.timeoutMs;
     this.fetchImpl = config.fetchImpl;
     this.idField = config.idField ?? 'an5Id';

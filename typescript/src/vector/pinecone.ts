@@ -1,4 +1,4 @@
-import { normalizeBaseUrl, requestJson, similarityToDistance } from './http';
+import { nonEmptyParam, nonEmptyString, normalizeBaseUrl, parseVectorConnection, requestJson, similarityToDistance } from './http';
 import type {
   BaseVectorClientConfig,
   VectorDeleteOptions,
@@ -22,36 +22,23 @@ export function isPineconeConnectionString(connectionString: string): boolean {
 }
 
 export function parsePineconeConnectionString(connectionString: string): PineconeClientConfig {
-  const raw = connectionString.trim();
-  if (!isPineconeConnectionString(raw)) {
-    throw new Error(`Not a Pinecone connection string: ${raw}`);
-  }
-  const [withoutPrefix, query] = raw.replace(PINECONE_PREFIX, '').split('?');
-  const params = new URLSearchParams(query ?? '');
-
-  let rawUrl = (withoutPrefix ?? '').trim().replace(/\/+$/, '');
-  let namespace = params.get('namespace') ?? undefined;
-  if (rawUrl && !/^[a-z]+:\/\//i.test(rawUrl)) {
-    const slashIdx = rawUrl.indexOf('/');
-    if (slashIdx !== -1) {
-      const pathPart = rawUrl.slice(slashIdx + 1);
-      if (pathPart && !namespace) {
-        namespace = pathPart;
-      }
-      rawUrl = rawUrl.slice(0, slashIdx);
-    }
-  }
-
-  const url = normalizeBaseUrl(rawUrl, 'https', 'localhost');
-  const apiKey = params.get('apiKey') ?? params.get('token') ?? undefined;
+  const parsed = parseVectorConnection(
+    connectionString,
+    PINECONE_PREFIX,
+    'Pinecone',
+    'https',
+    'localhost',
+    true,
+  );
+  const namespace = nonEmptyParam(parsed.params, 'namespace') ?? parsed.pathTail;
 
   return {
-    url,
+    url: parsed.url,
     ...(namespace ? { namespace } : {}),
-    ...(apiKey ? { apiKey } : {}),
-    ...(params.get('timeoutMs') ? { timeoutMs: Number(params.get('timeoutMs')) } : {}),
-    ...(params.get('idField') ? { idField: params.get('idField') as string } : {}),
-    ...(params.get('modelField') ? { modelField: params.get('modelField') as string } : {}),
+    ...(parsed.credential ? { apiKey: parsed.credential } : {}),
+    ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+    ...(parsed.idField ? { idField: parsed.idField } : {}),
+    ...(parsed.modelField ? { modelField: parsed.modelField } : {}),
   };
 }
 
@@ -68,7 +55,7 @@ export class PineconeVectorClient implements VectorStoreProvider {
   constructor(config: PineconeClientConfig) {
     this.endpoint = normalizeBaseUrl(config.url, 'https', 'localhost');
     this.namespace = config.namespace;
-    this.apiKey = config.apiKey ?? config.token;
+    this.apiKey = nonEmptyString(config.apiKey, config.token);
     this.timeoutMs = config.timeoutMs;
     this.fetchImpl = config.fetchImpl;
     this.idField = config.idField ?? 'an5Id';

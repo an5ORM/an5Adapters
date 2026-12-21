@@ -92,6 +92,13 @@ test('parses nbase:// with host, port and token', () => {
   assert.strictEqual(config.token, 'secret');
 });
 
+test('nbase connection parser falls back to apiKey and ignores blank or invalid query params', () => {
+  const config = parseNBaseConnectionString('nbase://db.internal:1307/vectors?token=&apiKey=nb_key&timeoutMs=abc&method=');
+  assert.strictEqual(config.token, 'nb_key');
+  assert.strictEqual(config.timeoutMs, undefined);
+  assert.strictEqual(config.method, undefined);
+});
+
 test('defaults to localhost:1307', () => {
   assert.strictEqual(parseNBaseConnectionString('nbase://').url, 'http://localhost:1307');
 });

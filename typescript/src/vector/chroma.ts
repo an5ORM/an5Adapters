@@ -1,4 +1,4 @@
-import { normalizeBaseUrl, requestJson } from './http';
+import { nonEmptyParam, nonEmptyString, normalizeBaseUrl, parseVectorConnection, requestJson } from './http';
 import type {
   BaseVectorClientConfig,
   VectorDeleteOptions,
@@ -28,39 +28,29 @@ export function isChromaConnectionString(connectionString: string): boolean {
 }
 
 export function parseChromaConnectionString(connectionString: string): ChromaClientConfig {
-  const raw = connectionString.trim();
-  if (!isChromaConnectionString(raw)) {
-    throw new Error(`Not a Chroma connection string: ${raw}`);
-  }
-  const [withoutPrefix, query] = raw.replace(CHROMA_PREFIX, '').split('?');
-  const params = new URLSearchParams(query ?? '');
-
-  let rawUrl = (withoutPrefix ?? '').trim().replace(/\/+$/, '');
-  let collection = params.get('collection') ?? undefined;
-  if (rawUrl && !/^[a-z]+:\/\//i.test(rawUrl)) {
-    const slashIdx = rawUrl.indexOf('/');
-    if (slashIdx !== -1) {
-      const pathPart = rawUrl.slice(slashIdx + 1);
-      if (pathPart && !collection) {
-        collection = pathPart;
-      }
-      rawUrl = rawUrl.slice(0, slashIdx);
-    }
-  }
-
-  const url = normalizeBaseUrl(rawUrl, 'http', 'localhost:8000');
-  const token = params.get('token') ?? params.get('apiKey') ?? undefined;
+  const parsed = parseVectorConnection(
+    connectionString,
+    CHROMA_PREFIX,
+    'Chroma',
+    'http',
+    'localhost:8000',
+    false,
+  );
+  const collection = nonEmptyParam(parsed.params, 'collection') ?? parsed.pathTail;
+  const collectionId = nonEmptyParam(parsed.params, 'collectionId');
+  const tenant = nonEmptyParam(parsed.params, 'tenant');
+  const database = nonEmptyParam(parsed.params, 'database');
 
   return {
-    url,
+    url: parsed.url,
     ...(collection ? { collection } : {}),
-    ...(params.get('collectionId') ? { collectionId: params.get('collectionId') as string } : {}),
-    ...(params.get('tenant') ? { tenant: params.get('tenant') as string } : {}),
-    ...(params.get('database') ? { database: params.get('database') as string } : {}),
-    ...(token ? { token } : {}),
-    ...(params.get('timeoutMs') ? { timeoutMs: Number(params.get('timeoutMs')) } : {}),
-    ...(params.get('idField') ? { idField: params.get('idField') as string } : {}),
-    ...(params.get('modelField') ? { modelField: params.get('modelField') as string } : {}),
+    ...(collectionId ? { collectionId } : {}),
+    ...(tenant ? { tenant } : {}),
+    ...(database ? { database } : {}),
+    ...(parsed.credential ? { token: parsed.credential } : {}),
+    ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+    ...(parsed.idField ? { idField: parsed.idField } : {}),
+    ...(parsed.modelField ? { modelField: parsed.modelField } : {}),
   };
 }
 
@@ -82,7 +72,7 @@ export class ChromaVectorClient implements VectorStoreProvider {
     this.collection = config.collection ?? 'an5';
     this.tenant = config.tenant ?? 'default_tenant';
     this.database = config.database ?? 'default_database';
-    this.token = config.token ?? config.apiKey;
+    this.token = nonEmptyString(config.token, config.apiKey);
     this.timeoutMs = config.timeoutMs;
     this.fetchImpl = config.fetchImpl;
     this.idField = config.idField ?? 'an5Id';

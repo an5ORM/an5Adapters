@@ -1013,6 +1013,17 @@ test('Java vector providers decode path segments, filter blank params, forward M
   assertIncludes(weaviateJava, 'checkWeaviateResponse(res)');
 });
 
+test('TypeScript vector providers decode paths, filter blank params, protect Milvus id/vector, and preserve NBase apiKey', () => {
+  const httpTs = fs.readFileSync(getTsFile(path.join('vector', 'http.ts')), 'utf8');
+  const milvusTs = fs.readFileSync(getTsFile(path.join('vector', 'milvus.ts')), 'utf8');
+  const nbaseTs = fs.readFileSync(getTsFile(path.join('nbase', 'index.ts')), 'utf8');
+  assertIncludes(httpTs, 'decodePathSegment');
+  assertIncludes(httpTs, 'nonEmptyParam');
+  assertIncludes(httpTs, 'parseVectorConnection');
+  assertIncludes(milvusTs, 'JSON.stringify(String(id))');
+  assertIncludes(nbaseTs, "nonEmptyNBaseParam(params, 'token', 'apiKey')");
+});
+
 // ─── Summary ─────────────────────────────────────────────────────────────────
 
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);

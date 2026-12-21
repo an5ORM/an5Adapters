@@ -1,4 +1,4 @@
-import { normalizeBaseUrl, requestJson } from './http';
+import { nonEmptyParam, nonEmptyString, normalizeBaseUrl, parseVectorConnection, requestJson } from './http';
 import {
   VectorProviderError,
   type BaseVectorClientConfig,
@@ -23,36 +23,23 @@ export function isWeaviateConnectionString(connectionString: string): boolean {
 }
 
 export function parseWeaviateConnectionString(connectionString: string): WeaviateClientConfig {
-  const raw = connectionString.trim();
-  if (!isWeaviateConnectionString(raw)) {
-    throw new Error(`Not a Weaviate connection string: ${raw}`);
-  }
-  const [withoutPrefix, query] = raw.replace(WEAVIATE_PREFIX, '').split('?');
-  const params = new URLSearchParams(query ?? '');
-
-  let rawUrl = (withoutPrefix ?? '').trim().replace(/\/+$/, '');
-  let className = params.get('className') ?? params.get('collection') ?? undefined;
-  if (rawUrl && !/^[a-z]+:\/\//i.test(rawUrl)) {
-    const slashIdx = rawUrl.indexOf('/');
-    if (slashIdx !== -1) {
-      const pathPart = rawUrl.slice(slashIdx + 1);
-      if (pathPart && !className) {
-        className = pathPart;
-      }
-      rawUrl = rawUrl.slice(0, slashIdx);
-    }
-  }
-
-  const url = normalizeBaseUrl(rawUrl, 'http', 'localhost:8080');
-  const apiKey = params.get('apiKey') ?? params.get('token') ?? undefined;
+  const parsed = parseVectorConnection(
+    connectionString,
+    WEAVIATE_PREFIX,
+    'Weaviate',
+    'http',
+    'localhost:8080',
+    true,
+  );
+  const className = nonEmptyParam(parsed.params, 'className', 'collection') ?? parsed.pathTail;
 
   return {
-    url,
+    url: parsed.url,
     ...(className ? { className } : {}),
-    ...(apiKey ? { apiKey } : {}),
-    ...(params.get('timeoutMs') ? { timeoutMs: Number(params.get('timeoutMs')) } : {}),
-    ...(params.get('idField') ? { idField: params.get('idField') as string } : {}),
-    ...(params.get('modelField') ? { modelField: params.get('modelField') as string } : {}),
+    ...(parsed.credential ? { apiKey: parsed.credential } : {}),
+    ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+    ...(parsed.idField ? { idField: parsed.idField } : {}),
+    ...(parsed.modelField ? { modelField: parsed.modelField } : {}),
   };
 }
 
@@ -69,7 +56,7 @@ export class WeaviateVectorClient implements VectorStoreProvider {
   constructor(config: WeaviateClientConfig) {
     this.endpoint = normalizeBaseUrl(config.url, 'http', 'localhost:8080');
     this.className = config.className ?? 'An5Vector';
-    this.apiKey = config.apiKey ?? config.token;
+    this.apiKey = nonEmptyString(config.apiKey, config.token);
     this.timeoutMs = config.timeoutMs;
     this.fetchImpl = config.fetchImpl;
     this.idField = config.idField ?? 'an5Id';

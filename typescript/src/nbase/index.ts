@@ -54,6 +54,14 @@ export function isNBaseConnectionString(connectionString: string): boolean {
   return NBASE_PREFIX.test(connectionString.trim());
 }
 
+function nonEmptyNBaseParam(params: URLSearchParams, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = params.get(key)?.trim();
+    if (value) return value;
+  }
+  return undefined;
+}
+
 /** Builds options from a URL and an optional query string. */
 function buildOptions(url: string, query?: string): NBaseAdapterConfig {
   const params = new URLSearchParams(query ?? '');
@@ -65,13 +73,20 @@ function buildOptions(url: string, query?: string): NBaseAdapterConfig {
     : /^[a-z]+:\/\//i.test(trimmed)
       ? trimmed
       : `http://${trimmed}`;
+  const token = nonEmptyNBaseParam(params, 'token', 'apiKey');
+  const rawTimeout = nonEmptyNBaseParam(params, 'timeoutMs');
+  const parsedTimeout = rawTimeout ? Number(rawTimeout) : NaN;
+  const timeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : undefined;
+  const idField = nonEmptyNBaseParam(params, 'idField');
+  const modelField = nonEmptyNBaseParam(params, 'modelField');
+  const method = nonEmptyNBaseParam(params, 'method') as 'hnsw' | 'clustered' | undefined;
   return {
     url: withScheme,
-    ...(params.get('token') ? { token: params.get('token') as string } : {}),
-    ...(params.get('timeoutMs') ? { timeoutMs: Number(params.get('timeoutMs')) } : {}),
-    ...(params.get('idField') ? { idField: params.get('idField') as string } : {}),
-    ...(params.get('modelField') ? { modelField: params.get('modelField') as string } : {}),
-    ...(params.get('method') ? { method: params.get('method') as 'hnsw' | 'clustered' } : {}),
+    ...(token ? { token } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(idField ? { idField } : {}),
+    ...(modelField ? { modelField } : {}),
+    ...(method ? { method } : {}),
   };
 }
 

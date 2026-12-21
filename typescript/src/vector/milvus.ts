@@ -1,4 +1,4 @@
-import { normalizeBaseUrl, requestJson } from './http';
+import { nonEmptyParam, nonEmptyString, normalizeBaseUrl, parseVectorConnection, requestJson } from './http';
 import {
   VectorProviderError,
   type BaseVectorClientConfig,
@@ -25,37 +25,25 @@ export function isMilvusConnectionString(connectionString: string): boolean {
 }
 
 export function parseMilvusConnectionString(connectionString: string): MilvusClientConfig {
-  const raw = connectionString.trim();
-  if (!isMilvusConnectionString(raw)) {
-    throw new Error(`Not a Milvus connection string: ${raw}`);
-  }
-  const [withoutPrefix, query] = raw.replace(MILVUS_PREFIX, '').split('?');
-  const params = new URLSearchParams(query ?? '');
-
-  let rawUrl = (withoutPrefix ?? '').trim().replace(/\/+$/, '');
-  let collection = params.get('collection') ?? undefined;
-  if (rawUrl && !/^[a-z]+:\/\//i.test(rawUrl)) {
-    const slashIdx = rawUrl.indexOf('/');
-    if (slashIdx !== -1) {
-      const pathPart = rawUrl.slice(slashIdx + 1);
-      if (pathPart && !collection) {
-        collection = pathPart;
-      }
-      rawUrl = rawUrl.slice(0, slashIdx);
-    }
-  }
-
-  const url = normalizeBaseUrl(rawUrl, 'http', 'localhost:19530');
-  const token = params.get('token') ?? params.get('apiKey') ?? undefined;
+  const parsed = parseVectorConnection(
+    connectionString,
+    MILVUS_PREFIX,
+    'Milvus',
+    'http',
+    'localhost:19530',
+    false,
+  );
+  const collection = nonEmptyParam(parsed.params, 'collection') ?? parsed.pathTail;
+  const dbName = nonEmptyParam(parsed.params, 'dbName');
 
   return {
-    url,
+    url: parsed.url,
     ...(collection ? { collection } : {}),
-    ...(params.get('dbName') ? { dbName: params.get('dbName') as string } : {}),
-    ...(token ? { token } : {}),
-    ...(params.get('timeoutMs') ? { timeoutMs: Number(params.get('timeoutMs')) } : {}),
-    ...(params.get('idField') ? { idField: params.get('idField') as string } : {}),
-    ...(params.get('modelField') ? { modelField: params.get('modelField') as string } : {}),
+    ...(dbName ? { dbName } : {}),
+    ...(parsed.credential ? { token: parsed.credential } : {}),
+    ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+    ...(parsed.idField ? { idField: parsed.idField } : {}),
+    ...(parsed.modelField ? { modelField: parsed.modelField } : {}),
   };
 }
 
@@ -74,7 +62,7 @@ export class MilvusVectorClient implements VectorStoreProvider {
     this.endpoint = normalizeBaseUrl(config.url, 'http', 'localhost:19530');
     this.collection = config.collection ?? 'an5';
     this.dbName = config.dbName;
-    this.token = config.token ?? config.apiKey;
+    this.token = nonEmptyString(config.token, config.apiKey);
     this.timeoutMs = config.timeoutMs;
     this.fetchImpl = config.fetchImpl;
     this.idField = config.idField ?? 'an5Id';
@@ -133,9 +121,9 @@ export class MilvusVectorClient implements VectorStoreProvider {
     if (vectors.length === 0) return { count: 0 };
     const col = options?.collection ?? this.collection;
     const data = vectors.map((v) => ({
+      ...(v.metadata ?? {}),
       id: v.id,
       vector: v.vector,
-      ...(v.metadata ?? {}),
     }));
     const body: Record<string, unknown> = {
       collectionName: col,
@@ -195,7 +183,7 @@ export class MilvusVectorClient implements VectorStoreProvider {
   ): Promise<{ deleted: number }> {
     if (ids.length === 0) return { deleted: 0 };
     const col = options?.collection ?? this.collection;
-    const quotedIds = ids.map((id) => (typeof id === 'number' ? String(id) : `"${String(id).replace(/"/g, '\\"')}"`));
+    const quotedIds = ids.map((id) => (typeof id === 'number' ? String(id) : JSON.stringify(String(id))));
     const body: Record<string, unknown> = {
       collectionName: col,
       filter: `id in [${quotedIds.join(', ')}]`,
