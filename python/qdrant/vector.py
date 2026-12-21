@@ -25,7 +25,7 @@ class QdrantVectorClient(VectorStoreProvider):
     def health(self) -> Dict[str, Any]:
         try:
             res = self._request("GET", "/healthz")
-            return {"ok": True, "provider": self.provider, "endpoint": self.endpoint, **res}
+            return {"ok": True, "provider": self.provider, "endpoint": self.endpoint, **(res if isinstance(res, dict) else {})}
         except Exception as err:
             return {"ok": False, "provider": self.provider, "endpoint": self.endpoint, "error": str(err)}
 
@@ -72,7 +72,7 @@ class QdrantVectorClient(VectorStoreProvider):
                 **({"metadata": item["payload"]} if item.get("payload") is not None else {}),
                 **({"vector": item["vector"]} if item.get("vector") is not None else {}),
             }
-            for item in res.get("result", [])
+            for item in res.get("result") or []
         ]
 
     def delete(self, ids: List[Union[str, int]], collection: Optional[str] = None, namespace: Optional[str] = None) -> Dict[str, int]:

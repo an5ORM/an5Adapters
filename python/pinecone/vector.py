@@ -78,7 +78,7 @@ class PineconeVectorClient(VectorStoreProvider):
                 **({"metadata": m["metadata"]} if m.get("metadata") is not None else {}),
                 **({"vector": m["values"]} if m.get("values") is not None else {}),
             }
-            for m in res.get("matches", [])
+            for m in res.get("matches") or []
         ]
 
     def delete(self, ids: List[Union[str, int]], collection: Optional[str] = None, namespace: Optional[str] = None) -> Dict[str, int]:

@@ -86,8 +86,9 @@ def _parse_generic_conn(
     path_val = get_param(path_key)
     if raw_url and not re.match(r"^[a-z]+://", raw_url, re.IGNORECASE) and "/" in raw_url:
         host_part, tail = raw_url.split("/", 1)
-        if tail and not path_val:
-            path_val = tail
+        decoded_tail = urllib.parse.unquote(tail)
+        if decoded_tail and not path_val:
+            path_val = decoded_tail
         raw_url = host_part
 
     cfg: Dict[str, Any] = {
@@ -217,7 +218,7 @@ def create_vector_store(
         cfg = _parse_generic_conn("nbase", conn_or_provider, "http", "localhost:1307")
         return NBaseVectorClient(
             url=cfg["url"],
-            token=cfg.get("token"),
+            token=cfg.get("token") or cfg.get("apiKey"),
             method=cfg.get("method"),
             timeout_ms=cfg.get("timeout_ms", 30_000),
             id_field=cfg.get("idField", "an5Id"),

@@ -63,7 +63,7 @@ class WeaviateVectorClient(VectorStoreProvider):
         res = self._request("POST", "/v1/graphql", {"query": gql})
         if res.get("errors"):
             raise VectorProviderError(self.provider, f"weaviate graphql error: {res['errors']}")
-        items = (res.get("data") or {}).get("Get", {}).get(cls, [])
+        items = ((res.get("data") or {}).get("Get") or {}).get(cls) or []
         hits: List[Dict[str, Any]] = []
         for item in items:
             add = item.get("_additional") or {}

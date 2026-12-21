@@ -141,10 +141,10 @@ class NBaseVectorClient(VectorStoreProvider):
             payload["filters"] = filter
         res = self._request("POST", "/api/search", payload)
         hits: List[Dict[str, Any]] = []
-        for h in res.get("results", []):
+        for h in res.get("results") or []:
             resolved = resolve_nbase_hit(h, self.id_field, self.model_field)
             if resolved is None:
-                hit_id = h["id"]
+                hit_id = h.get("id", "")
             else:
                 row_id, model = resolved
                 hit_id = f"{model}:{row_id}" if model else row_id

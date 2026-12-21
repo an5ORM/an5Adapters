@@ -927,6 +927,17 @@ test('Rust vector providers encode path segments, escape Milvus filters, and cov
   assertIncludes(milvusRs, 'serde_json::to_string(id)');
 });
 
+test('Python vector providers preserve NBase apiKey, decode paths, protect Milvus id/vector, and escape delete filters', () => {
+  const vecPy = fs.readFileSync(path.join(__dirname, '..', 'python', 'base', 'vector_providers.py'), 'utf8');
+  const milvusPy = fs.readFileSync(path.join(__dirname, '..', 'python', 'milvus', 'vector.py'), 'utf8');
+  const testPy = fs.readFileSync(path.join(__dirname, '..', 'test', 'python', 'vector_providers.py'), 'utf8');
+  assertIncludes(vecPy, 'token=cfg.get("token") or cfg.get("apiKey")');
+  assertIncludes(vecPy, 'urllib.parse.unquote(tail)');
+  assertIncludes(milvusPy, '{**(v.get("metadata") or {}), "id": v["id"], "vector": v["vector"]}');
+  assertIncludes(milvusPy, 'json.dumps(str(i))');
+  assertIncludes(testPy, 'test_null_search_payloads_return_empty_lists');
+});
+
 // ─── Summary ─────────────────────────────────────────────────────────────────
 
 console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);

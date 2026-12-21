@@ -58,76 +58,100 @@ class TestPythonVectorProviders(unittest.TestCase):
     def test_qdrant_client(self):
         req, calls = make_requester({
             "GET /healthz": {"status": "ok"},
-            "PUT /collections/docs/points?wait=true": {"status": "ok"},
-            "POST /collections/docs/points/search": {
+            "PUT /collections/my%20docs/points?wait=true": {"status": "ok"},
+            "POST /collections/my%20docs/points/search": {
                 "result": [{"id": "Doc:1", "score": 0.9, "payload": {"an5Id": "1", "an5Model": "Doc"}}]
             },
-            "POST /collections/docs/points/delete?wait=true": {"status": "ok"},
+            "POST /collections/my%20docs/points/delete?wait=true": {"status": "ok"},
         })
-        c = QdrantVectorClient("http://localhost:6333", collection="docs", api_key="qk", requester=req)
+        c = create_vector_store("qdrant://localhost:6333/my%20docs?apiKey=qk", requester=req)
+        self.assertEqual(c.collection, "my docs")
         self.assertTrue(c.health()["ok"])
         self.assertEqual(c.upsert([{"id": "Doc:1", "vector": [1.0, 0.0], "metadata": {"an5Id": "1"}}])["count"], 1)
         self.assertEqual(calls[1]["headers"]["api-key"], "qk")
         hits = c.search([1.0, 0.0], k=5)
         self.assertEqual(len(hits), 1)
         self.assertAlmostEqual(hits[0]["distance"], 0.1)
+        self.assertEqual(hits[0]["metadata"]["an5Id"], "1")
         self.assertEqual(c.delete(["Doc:1"])["deleted"], 1)
 
     def test_chroma_client(self):
-        req, _ = make_requester({
+        req, calls = make_requester({
             "GET /api/v2/heartbeat": {"nanosecond heartbeat": 1},
-            "GET /api/v2/tenants/default_tenant/databases/default_database/collections/docs": {"id": "cid-1"},
-            "POST /api/v2/tenants/default_tenant/databases/default_database/collections/cid-1/upsert": {},
-            "POST /api/v2/tenants/default_tenant/databases/default_database/collections/cid-1/query": {
+            "GET /api/v2/tenants/t%201/databases/d%201/collections/my%20docs": {"id": "cid-1"},
+            "POST /api/v2/tenants/t%201/databases/d%201/collections/cid-1/upsert": {},
+            "POST /api/v2/tenants/t%201/databases/d%201/collections/cid-1/query": {
                 "ids": [["Doc:1"]],
                 "distances": [[0.2]],
                 "metadatas": [[{"an5Id": "1"}]],
             },
-            "POST /api/v2/tenants/default_tenant/databases/default_database/collections/cid-1/delete": {},
+            "POST /api/v2/tenants/t%201/databases/d%201/collections/cid-1/delete": {},
         })
-        c = ChromaVectorClient("http://localhost:8000", collection="docs", requester=req)
+        c = create_vector_store("chroma://localhost:8000/my%20docs?tenant=t%201&database=d%201&token=chk", requester=req)
         self.assertTrue(c.health()["ok"])
-        self.assertEqual(c.upsert([{"id": "Doc:1", "vector": [1.0, 0.0]}])["count"], 1)
+        self.assertEqual(c.upsert([{"id": "Doc:1", "vector": [1.0, 0.0], "metadata": {"tag": "alpha"}}])["count"], 1)
+        self.assertEqual(calls[0]["headers"]["Authorization"], "Bearer chk")
         hits = c.search([1.0, 0.0])
         self.assertEqual(hits[0]["distance"], 0.2)
+        self.assertEqual(hits[0]["metadata"]["an5Id"], "1")
         self.assertEqual(c.delete(["Doc:1"])["deleted"], 1)
 
     def test_pinecone_weaviate_milvus_nbase(self):
-        req_p, _ = make_requester({
+        req_p, calls_p = make_requester({
             "POST /describe_index_stats": {"totalVectorCount": 1},
             "POST /vectors/upsert": {"upsertedCount": 1},
             "POST /query": {"matches": [{"id": "Doc:1", "score": 0.8, "metadata": {"an5Id": "1"}}]},
             "POST /vectors/delete": {},
         })
-        p = PineconeVectorClient("https://idx.pinecone.io", namespace="ns", api_key="pk", requester=req_p)
+        p = create_vector_store("pinecone://idx.pinecone.io/ns1?apiKey=pk", requester=req_p)
         self.assertTrue(p.health()["ok"])
-        self.assertEqual(p.upsert([{"id": "Doc:1", "vector": [1.0, 0.0]}])["count"], 1)
-        self.assertAlmostEqual(p.search([1.0, 0.0])[0]["distance"], 0.2)
+        self.assertEqual(p.upsert([{"id": "Doc:1", "vector": [1.0, 0.0], "metadata": {"an5Id": "1"}}])["count"], 1)
+        self.assertEqual(calls_p[1]["headers"]["api-key"], "pk")
+        self.assertEqual(calls_p[1]["body"]["namespace"], "ns1")
+        p_hits = p.search([1.0, 0.0])
+        self.assertAlmostEqual(p_hits[0]["distance"], 0.2)
+        self.assertEqual(p_hits[0]["metadata"]["an5Id"], "1")
         self.assertEqual(p.delete(["Doc:1"])["deleted"], 1)
+        self.assertEqual(calls_p[3]["body"]["namespace"], "ns1")
 
-        req_w, _ = make_requester({
+        req_w, calls_w = make_requester({
             "GET /v1/.well-known/ready": {},
             "POST /v1/batch/objects": [],
-            "POST /v1/graphql": {"data": {"Get": {"Article": [{"an5Id": "1", "_additional": {"id": "u1", "distance": 0.05}}]}}},
-            "DELETE /v1/objects/Article/u1": {},
+            "POST /v1/graphql": {"data": {"Get": {"My Class": [{"an5Id": "1", "_additional": {"id": "u1", "distance": 0.05}}]}}},
+            "DELETE /v1/objects/My%20Class/u1": {},
         })
-        w = WeaviateVectorClient("http://localhost:8080", class_name="Article", requester=req_w)
+        w = create_vector_store("weaviate://localhost:8080/My%20Class?token=wk", requester=req_w)
         self.assertTrue(w.health()["ok"])
-        self.assertEqual(w.upsert([{"id": "u1", "vector": [1.0, 0.0]}])["count"], 1)
-        self.assertEqual(w.search([1.0, 0.0])[0]["distance"], 0.05)
+        self.assertEqual(w.upsert([{"id": "u1", "vector": [1.0, 0.0], "metadata": {"an5Id": "1"}}])["count"], 1)
+        self.assertEqual(calls_w[0]["headers"]["Authorization"], "Bearer wk")
+        w_hits = w.search([1.0, 0.0])
+        self.assertEqual(w_hits[0]["distance"], 0.05)
+        self.assertEqual(w_hits[0]["metadata"]["an5Id"], "1")
         self.assertEqual(w.delete(["u1"])["deleted"], 1)
 
-        req_m, _ = make_requester({
+        req_m, calls_m = make_requester({
             "POST /v2/vectordb/collections/list": {"code": 0, "data": ["docs"]},
             "POST /v2/vectordb/entities/upsert": {"code": 0, "data": {"upsertCount": 1}},
             "POST /v2/vectordb/entities/search": {"code": 0, "data": [{"id": "Doc:1", "distance": 0.11, "an5Id": "1"}]},
             "POST /v2/vectordb/entities/delete": {"code": 0},
         })
-        m = MilvusVectorClient("http://localhost:19530", collection="docs", requester=req_m)
+        m = create_vector_store("milvus://localhost:19530/docs?apiKey=mvk&dbName=", requester=req_m)
         self.assertTrue(m.health()["ok"])
-        self.assertEqual(m.upsert([{"id": "Doc:1", "vector": [1.0, 0.0]}])["count"], 1)
-        self.assertEqual(m.search([1.0, 0.0])[0]["distance"], 0.11)
-        self.assertEqual(m.delete(["Doc:1"])["deleted"], 1)
+        self.assertEqual(
+            m.upsert([{"id": "Doc:1", "vector": [1.0, 0.0], "metadata": {"id": "ignored", "vector": [9.0, 9.0], "tag": "alpha"}}])["count"],
+            1,
+        )
+        m_upsert = calls_m[1]["body"]
+        self.assertEqual(calls_m[0]["headers"]["Authorization"], "Bearer mvk")
+        self.assertNotIn("dbName", m_upsert)
+        self.assertEqual(m_upsert["data"][0]["id"], "Doc:1")
+        self.assertEqual(m_upsert["data"][0]["vector"], [1.0, 0.0])
+        self.assertEqual(m_upsert["data"][0]["tag"], "alpha")
+        m_hits = m.search([1.0, 0.0])
+        self.assertEqual(m_hits[0]["distance"], 0.11)
+        self.assertEqual(m_hits[0]["metadata"]["an5Id"], "1")
+        self.assertEqual(m.delete([r'doc\1"a', 42])["deleted"], 2)
+        self.assertEqual(calls_m[3]["body"]["filter"], r'id in ["doc\\1\"a", 42]')
 
         wire_id = to_nbase_id("Doc:1")
         req_n, calls_n = make_requester({
@@ -142,9 +166,10 @@ class TestPythonVectorProviders(unittest.TestCase):
             },
             f"DELETE /api/vectors/{wire_id}": {"deleted": True},
         })
-        n = NBaseVectorClient("http://localhost:1307", requester=req_n)
+        n = create_vector_store("nbase://localhost:1307?apiKey=nbk&method=clustered", requester=req_n)
         self.assertTrue(n.health()["ok"])
-        self.assertEqual(n.upsert([{"id": "Doc:1", "vector": [1.0, 0.0]}])["count"], 1)
+        self.assertEqual(calls_n[0]["headers"]["Authorization"], "Bearer nbk")
+        self.assertEqual(n.upsert([{"id": "Doc:1", "vector": [1.0, 0.0], "metadata": {"an5Id": "1", "an5Model": "Doc"}}])["count"], 1)
         # nbase wants a vectors array of uint64 ids, not a bare array or Model:id.
         add = next(c for c in calls_n if c["key"] == "POST /api/vectors")
         self.assertIsInstance(add["body"]["vectors"], list)
@@ -155,8 +180,18 @@ class TestPythonVectorProviders(unittest.TestCase):
         search = next(c for c in calls_n if c["key"] == "POST /api/search")
         self.assertEqual(search["body"]["query"], [1.0, 0.0])
         self.assertEqual(search["body"]["metric"], "cosine")
+        self.assertEqual(search["body"]["mode"], "auto")
         self.assertNotIn("distanceMetric", search["body"])
+        self.assertEqual(n.delete([])["deleted"], 0)
         self.assertEqual(n.delete(["Doc:1"])["deleted"], 1)
+        self.assertEqual(calls_n[-1]["key"], f"DELETE /api/vectors/{wire_id}")
+
+    def test_null_search_payloads_return_empty_lists(self):
+        self.assertEqual(QdrantVectorClient("http://localhost:6333", requester=lambda *_: {"result": None}).search([1.0, 0.0]), [])
+        self.assertEqual(PineconeVectorClient("https://idx.pinecone.io", requester=lambda *_: {"matches": None}).search([1.0, 0.0]), [])
+        self.assertEqual(WeaviateVectorClient("http://localhost:8080", requester=lambda *_: {"data": {"Get": None}}).search([1.0, 0.0]), [])
+        self.assertEqual(MilvusVectorClient("http://localhost:19530", requester=lambda *_: {"code": 0, "data": None}).search([1.0, 0.0]), [])
+        self.assertEqual(NBaseVectorClient("http://localhost:1307", requester=lambda *_: {"results": None}).search([1.0, 0.0]), [])
 
     def test_nbase_uint64_id_mapping(self):
         wire = to_nbase_id("Doc:1")

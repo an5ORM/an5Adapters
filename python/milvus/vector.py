@@ -39,7 +39,7 @@ class MilvusVectorClient(VectorStoreProvider):
     def upsert(self, vectors: List[Dict[str, Any]], collection: Optional[str] = None, namespace: Optional[str] = None) -> Dict[str, int]:
         if not vectors:
             return {"count": 0}
-        data = [{"id": v["id"], "vector": v["vector"], **(v.get("metadata") or {})} for v in vectors]
+        data = [{**(v.get("metadata") or {}), "id": v["id"], "vector": v["vector"]} for v in vectors]
         body: Dict[str, Any] = {"collectionName": collection or self.collection, "data": data}
         if self.db_name:
             body["dbName"] = self.db_name
@@ -72,7 +72,7 @@ class MilvusVectorClient(VectorStoreProvider):
         res = self._request("POST", "/v2/vectordb/entities/search", body)
         self._check_code(res, "/v2/vectordb/entities/search")
         hits: List[Dict[str, Any]] = []
-        for item in res.get("data", []):
+        for item in res.get("data") or []:
             meta = {k2: v2 for k2, v2 in item.items() if k2 not in ("id", "distance", "vector")}
             hit: Dict[str, Any] = {"id": item.get("id", ""), "distance": float(item.get("distance", 0.0))}
             if meta:
@@ -85,7 +85,7 @@ class MilvusVectorClient(VectorStoreProvider):
     def delete(self, ids: List[Union[str, int]], collection: Optional[str] = None, namespace: Optional[str] = None) -> Dict[str, int]:
         if not ids:
             return {"deleted": 0}
-        quoted = [str(i) if isinstance(i, int) else f'"{str(i).replace(chr(34), chr(92) + chr(34))}"' for i in ids]
+        quoted = [str(i) if isinstance(i, int) and not isinstance(i, bool) else json.dumps(str(i)) for i in ids]
         body: Dict[str, Any] = {
             "collectionName": collection or self.collection,
             "filter": f"id in [{', '.join(quoted)}]",
