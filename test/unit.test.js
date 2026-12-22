@@ -284,6 +284,55 @@ test('TypeScript createAn5Adapter detects mysql, mysql2, mariadb, postgres, sqli
   assert.strictEqual(createAn5Adapter({ connectionString: 'postgresql://localhost:5432/app' }).dialect, 'postgres');
   assert.strictEqual(createAn5Adapter({ connectionString: 'sqlite::memory:' }).dialect, 'sqlite');
   assert.strictEqual(createAn5Adapter({ connectionString: 'sqlserver://localhost:1433;database=app' }).dialect, 'mssql');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'mssql://sa:secret@localhost:1433/app' }).dialect, 'mssql');
+});
+
+test('TypeScript parseMssqlConnectionString supports semicolon, ADO keyword, and RFC URI formats', () => {
+  const { parseMssqlConnectionString } = require(path.join(__dirname, '..', 'dist', 'mssql', 'index.js'));
+
+  const semi = parseMssqlConnectionString(
+    'sqlserver://db.internal,1434;database=app;user=sa;password=p%40ss;encrypt=false;trustServerCertificate=false;connection timeout=30'
+  );
+  assert.strictEqual(semi.server, 'db.internal');
+  assert.strictEqual(semi.port, 1434);
+  assert.strictEqual(semi.database, 'app');
+  assert.strictEqual(semi.user, 'sa');
+  assert.strictEqual(semi.password, 'p@ss');
+  assert.strictEqual(semi.options.encrypt, false);
+  assert.strictEqual(semi.options.trustServerCertificate, false);
+  assert.strictEqual(semi.connectionTimeout, 30000);
+
+  const ado = parseMssqlConnectionString(
+    'Server=ado-host,1435;Initial Catalog=sales;User ID=reader;Password=raw%pw;Encrypt=yes;TrustServerCertificate=0'
+  );
+  assert.strictEqual(ado.server, 'ado-host');
+  assert.strictEqual(ado.port, 1435);
+  assert.strictEqual(ado.database, 'sales');
+  assert.strictEqual(ado.user, 'reader');
+  assert.strictEqual(ado.password, 'raw%pw');
+  assert.strictEqual(ado.options.encrypt, true);
+  assert.strictEqual(ado.options.trustServerCertificate, false);
+
+  const rfc = parseMssqlConnectionString(
+    'mssql://admin:p%40ss%23word@[::1]:1436/analytics?encrypt=false&trustServerCertificate=1&connectTimeout=20'
+  );
+  assert.strictEqual(rfc.server, '::1');
+  assert.strictEqual(rfc.port, 1436);
+  assert.strictEqual(rfc.user, 'admin');
+  assert.strictEqual(rfc.password, 'p@ss#word');
+  assert.strictEqual(rfc.database, 'analytics');
+  assert.strictEqual(rfc.options.encrypt, false);
+  assert.strictEqual(rfc.options.trustServerCertificate, true);
+  assert.strictEqual(rfc.connectionTimeout, 20000);
+
+  const rfcCommaFallback = parseMssqlConnectionString(
+    'sqlserver://sa:secret@localhost,1437;database=comma_db'
+  );
+  assert.strictEqual(rfcCommaFallback.server, 'localhost');
+  assert.strictEqual(rfcCommaFallback.port, 1437);
+  assert.strictEqual(rfcCommaFallback.user, 'sa');
+  assert.strictEqual(rfcCommaFallback.password, 'secret');
+  assert.strictEqual(rfcCommaFallback.database, 'comma_db');
 });
 
 // ─── Config Module (DB-backed config) ─────────────────────────────────────────
