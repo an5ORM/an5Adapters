@@ -8,6 +8,9 @@ const test = (name, fn) => nodeTest(name, { skip: !DatabaseSync && 'SQLite regre
 const { parseWhere, buildHaving, quote, quoteTable } = require('../dist/base/sql.js');
 const { matchWhere, matchHaving } = require('../dist/googlesheets/helpers.js');
 const { SheetsTableClient } = require('../dist/googlesheets/tableClient.js');
+const { substParams } = require('../dist/googlesheets/sqlExecutor.js');
+const { transformPostgresParams } = require('../dist/postgres/engine.js');
+const { transformMysqlParams } = require('../dist/mysql/engine.js');
 
 const rows = [{ id: 1, score: 0 }, { id: 2, score: 10 }, { id: 3, score: 20 }];
 function query(where, ctx) {
@@ -746,4 +749,34 @@ test('AdapterTableClient strips dbo. on SQLite and preserves quoted dotted table
     setAdapterMetadata({});
     db.close();
   }
+});
+
+nodeTest('transformPostgresParams, transformMysqlParams, and substParams preserve literals, comments, identifiers, and @@vars', () => {
+  const pgQuery =
+    `SELECT 'alice@example.com' AS mail, 'it''s @ignored', "col@1", $tag$dollar @id$tag$ /* @c */ -- @line\nFROM users WHERE id = @id AND backup_id = @id AND @missing = 1`;
+  const pgResult = transformPostgresParams(pgQuery, { id: 7, example: 'bad', c: 'bad' });
+  assert.equal(
+    pgResult.text,
+    `SELECT 'alice@example.com' AS mail, 'it''s @ignored', "col@1", $tag$dollar @id$tag$ /* @c */ -- @line\nFROM users WHERE id = $1 AND backup_id = $1 AND @missing = 1`,
+  );
+  assert.deepEqual(pgResult.values, [7]);
+
+  const mysqlQuery =
+    "SELECT @@version, @row_num := @row_num + 1, 'alice@example.com', 'it\\'s @ignored', `col@1` FROM users WHERE id = @id AND name = @name";
+  const mysqlResult = transformMysqlParams(mysqlQuery, { id: 9, name: undefined, example: 'bad', ignored: 'bad' });
+  assert.equal(
+    mysqlResult.text,
+    "SELECT @@version, @row_num := @row_num + 1, 'alice@example.com', 'it\\'s @ignored', `col@1` FROM users WHERE id = ? AND name = ?",
+  );
+  assert.deepEqual(mysqlResult.values, [9, null]);
+
+  const sheetsResult = substParams(
+    "SELECT * FROM [Users] WHERE email = 'alice@example.com' AND id = @id AND @unknown = 1",
+    { id: 42, example: 'bad' },
+  );
+  assert.equal(
+    sheetsResult.text,
+    "SELECT * FROM [Users] WHERE email = 'alice@example.com' AND id = ?0 AND @unknown = 1",
+  );
+  assert.deepEqual(sheetsResult.values, [42]);
 });

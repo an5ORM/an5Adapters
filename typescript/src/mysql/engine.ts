@@ -1,4 +1,5 @@
 import type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle } from '../base/types';
+import { substituteNamedParameters } from '../base/sql';
 
 // ─── MySQL Engine ──────────────────────────────────────────────────────────────────
 
@@ -45,6 +46,22 @@ export function buildMysqlPoolOptions(adapterConfig: An5AdapterConfig): MysqlPoo
   return poolOptions;
 }
 
+/** Convert `@name` placeholders to MySQL `?` while ignoring literals, comments, identifiers, and `@var`/`@@var`. */
+export function transformMysqlParams(query: string, params?: Record<string, any>): { text: string; values: any[] } {
+  if (!params || Object.keys(params).length === 0) return { text: query, values: [] };
+  const values: any[] = [];
+  const text = substituteNamedParameters(
+    query,
+    (name) => {
+      if (!Object.prototype.hasOwnProperty.call(params, name)) return `@${name}`;
+      values.push(params[name] ?? null);
+      return '?';
+    },
+    { allowBackslashEscape: true },
+  );
+  return { text, values };
+}
+
 export class MysqlEngine implements QueryEngine {
   dialect: Dialect = 'mysql';
   private pool: any = null;
@@ -54,25 +71,14 @@ export class MysqlEngine implements QueryEngine {
     this.pool = Mysql2.createPool(buildMysqlPoolOptions(adapterConfig));
   }
 
-  /** Convert @name → ? (positional); return ordered values */
-  private transform(query: string, params?: Record<string, any>): { text: string; values: any[] } {
-    if (!params || Object.keys(params).length === 0) return { text: query, values: [] };
-    const values: any[] = [];
-    const text = query.replace(/@(\w+)/g, (_, name: string) => {
-      values.push(params[name] ?? null);
-      return '?';
-    });
-    return { text, values };
-  }
-
   async exec<T = any>(query: string, params?: Record<string, any>): Promise<T[]> {
-    const { text, values } = this.transform(query, params);
+    const { text, values } = transformMysqlParams(query, params);
     const [rows] = await this.pool.query(text, values);
     return rows as T[];
   }
 
   async executeRaw(query: string, params?: Record<string, any>): Promise<number> {
-    const { text, values } = this.transform(query, params);
+    const { text, values } = transformMysqlParams(query, params);
     const [result] = await this.pool.query(text, values);
     return (result as any).affectedRows ?? 0;
   }
@@ -88,24 +94,14 @@ export class MysqlEngine implements QueryEngine {
     const conn = await this.pool.getConnection();
     await conn.beginTransaction();
 
-    const transform = (query: string, params?: Record<string, any>) => {
-      if (!params || Object.keys(params).length === 0) return { text: query, values: [] };
-      const values: any[] = [];
-      const text = query.replace(/@(\w+)/g, (_, name: string) => {
-        values.push(params[name] ?? null);
-        return '?';
-      });
-      return { text, values };
-    };
-
     return {
       exec: async <T>(q: string, p?: Record<string, any>) => {
-        const { text, values } = transform(q, p);
+        const { text, values } = transformMysqlParams(q, p);
         const [rows] = await conn.query(text, values);
         return rows as T[];
       },
       executeRaw: async (q: string, p?: Record<string, any>) => {
-        const { text, values } = transform(q, p);
+        const { text, values } = transformMysqlParams(q, p);
         const [result] = await conn.query(text, values);
         return (result as any).affectedRows ?? 0;
       },

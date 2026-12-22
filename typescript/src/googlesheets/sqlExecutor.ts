@@ -1,3 +1,4 @@
+import { substituteNamedParameters } from '../base/sql';
 import type { An5SheetsAdapter } from './adapter';
 import { esc } from './helpers';
 import { withRetry } from './retry';
@@ -24,7 +25,7 @@ export async function execQuery(adapter: An5SheetsAdapter, query: string, params
 export function substParams(sql: string, params?: Record<string, any>): { text: string; values: any[] } {
   if (!params) return { text: sql, values: [] };
   const values: any[] = [];
-  const text = sql.replace(/@(\w+)/g, (_, name) => {
+  const text = substituteNamedParameters(sql, (name) => {
     if (params[name] !== undefined) {
       const idx = values.length;
       values.push(params[name]);

@@ -95,6 +95,130 @@ export function quoteTable(name: string, dialect: Dialect): string {
   return parts.map((part) => quote(part, dialect)).join('.');
 }
 
+export interface NamedParamOptions {
+  /** Whether `\` inside single-quoted literals escapes the following character (MySQL). */
+  allowBackslashEscape?: boolean;
+}
+
+/**
+ * Rewrites standalone `@name` placeholders outside SQL literals, quoted identifiers,
+ * comments, and `@@` system/session-variable prefixes.
+ */
+export function substituteNamedParameters(
+  query: string,
+  formatParam: (name: string) => string,
+  options?: NamedParamOptions,
+): string {
+  const allowBackslash = options?.allowBackslashEscape === true;
+  let out = '';
+
+  for (let i = 0; i < query.length;) {
+    const ch = query[i]!;
+
+    // Single-line comment (-- ... \n)
+    if (ch === '-' && query[i + 1] === '-') {
+      const nl = query.indexOf('\n', i + 2);
+      const end = nl === -1 ? query.length : nl + 1;
+      out += query.slice(i, end);
+      i = end;
+      continue;
+    }
+
+    // Block comment (/* ... */)
+    if (ch === '/' && query[i + 1] === '*') {
+      const close = query.indexOf('*/', i + 2);
+      const end = close === -1 ? query.length : close + 2;
+      out += query.slice(i, end);
+      i = end;
+      continue;
+    }
+
+    // Single-quoted string literal ('...')
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < query.length) {
+        if (allowBackslash && query[j] === '\\' && j + 1 < query.length) {
+          j += 2;
+          continue;
+        }
+        if (query[j] === "'") {
+          j++;
+          if (query[j] === "'") {
+            j++;
+            continue;
+          }
+          break;
+        }
+        j++;
+      }
+      out += query.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    // Quoted / bracketed identifiers ("...", `...`, [...])
+    if (ch === '"' || ch === '`' || ch === '[') {
+      const close = ch === '[' ? ']' : ch;
+      let j = i + 1;
+      while (j < query.length) {
+        if (query[j] === close) {
+          j++;
+          if (query[j] === close) {
+            j++;
+            continue;
+          }
+          break;
+        }
+        j++;
+      }
+      out += query.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    // PostgreSQL dollar-quoted string ($tag$...$tag$)
+    if (ch === '$') {
+      const tagMatch = query.slice(i).match(/^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/);
+      if (tagMatch) {
+        const tag = tagMatch[0];
+        const end = query.indexOf(tag, i + tag.length);
+        if (end !== -1) {
+          out += query.slice(i, end + tag.length);
+          i = end + tag.length;
+          continue;
+        }
+      }
+    }
+
+    // @ placeholder: leave @@system_var and word@email tokens untouched
+    if (ch === '@') {
+      const prev = i > 0 ? query[i - 1]! : '';
+      if (query[i + 1] === '@') {
+        let j = i;
+        while (j < query.length && query[j] === '@') j++;
+        while (j < query.length && /\w/.test(query[j]!)) j++;
+        out += query.slice(i, j);
+        i = j;
+        continue;
+      }
+      if (!/\w/.test(prev)) {
+        const nameMatch = query.slice(i + 1).match(/^\w+/);
+        if (nameMatch) {
+          const name = nameMatch[0];
+          out += formatParam(name);
+          i += 1 + name.length;
+          continue;
+        }
+      }
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out;
+}
+
 export function sanitizeParamName(name: string): string {
   const cleaned = String(name).replace(/[^A-Za-z0-9_]/g, '_');
   return /^[A-Za-z]/.test(cleaned) ? cleaned : `p_${cleaned}`;

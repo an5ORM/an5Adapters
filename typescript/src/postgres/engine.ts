@@ -1,9 +1,26 @@
 import type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle } from '../base/types';
+import { substituteNamedParameters } from '../base/sql';
 
 // ─── PostgreSQL Engine ─────────────────────────────────────────────────────────────
 
 let PgPool: any = null;
 try { PgPool = require('pg').Pool; } catch { }
+
+/** Convert `@name` placeholders to PostgreSQL `$N` while ignoring literals, comments, and `@@` tokens. */
+export function transformPostgresParams(query: string, params?: Record<string, any>): { text: string; values: any[] } {
+  if (!params || Object.keys(params).length === 0) return { text: query, values: [] };
+  const values: any[] = [];
+  const seen: Record<string, number> = {};
+  const text = substituteNamedParameters(query, (name) => {
+    if (!Object.prototype.hasOwnProperty.call(params, name)) return `@${name}`;
+    if (seen[name] !== undefined) return `$${seen[name]}`;
+    const idx = values.length + 1;
+    seen[name] = idx;
+    values.push(params[name] ?? null);
+    return `$${idx}`;
+  });
+  return { text, values };
+}
 
 export class PostgresEngine implements QueryEngine {
   dialect: Dialect = 'postgres';
@@ -17,29 +34,14 @@ export class PostgresEngine implements QueryEngine {
     });
   }
 
-  /** Convert @name → $N; identical names reuse the same $N */
-  private transform(query: string, params?: Record<string, any>): { text: string; values: any[] } {
-    if (!params || Object.keys(params).length === 0) return { text: query, values: [] };
-    const values: any[] = [];
-    const seen: Record<string, number> = {};
-    const text = query.replace(/@(\w+)/g, (_, name: string) => {
-      if (seen[name] !== undefined) return `$${seen[name]}`;
-      const idx = values.length + 1;
-      seen[name] = idx;
-      values.push(params[name] ?? null);
-      return `$${idx}`;
-    });
-    return { text, values };
-  }
-
   async exec<T = any>(query: string, params?: Record<string, any>): Promise<T[]> {
-    const { text, values } = this.transform(query, params);
+    const { text, values } = transformPostgresParams(query, params);
     const result = await this.pool.query(text, values);
     return result.rows as T[];
   }
 
   async executeRaw(query: string, params?: Record<string, any>): Promise<number> {
-    const { text, values } = this.transform(query, params);
+    const { text, values } = transformPostgresParams(query, params);
     const result = await this.pool.query(text, values);
     return result.rowCount ?? 0;
   }
@@ -55,28 +57,14 @@ export class PostgresEngine implements QueryEngine {
     const client = await this.pool.connect();
     await client.query('BEGIN');
 
-    const transform = (query: string, params?: Record<string, any>) => {
-      if (!params || Object.keys(params).length === 0) return { text: query, values: [] };
-      const values: any[] = [];
-      const seen: Record<string, number> = {};
-      const text = query.replace(/@(\w+)/g, (_, name: string) => {
-        if (seen[name] !== undefined) return `$${seen[name]}`;
-        const idx = values.length + 1;
-        seen[name] = idx;
-        values.push(params[name] ?? null);
-        return `$${idx}`;
-      });
-      return { text, values };
-    };
-
     return {
       exec: async <T>(q: string, p?: Record<string, any>) => {
-        const { text, values } = transform(q, p);
+        const { text, values } = transformPostgresParams(q, p);
         const r = await client.query(text, values);
         return (r.rows || []) as T[];
       },
       executeRaw: async (q: string, p?: Record<string, any>) => {
-        const { text, values } = transform(q, p);
+        const { text, values } = transformPostgresParams(q, p);
         const r = await client.query(text, values);
         return r.rowCount ?? 0;
       },

@@ -817,7 +817,7 @@ test('$executeRawUnsafe delegates to $executeRaw', () => {
 test('substParams replaces @params in SQL', () => {
   const content = readGoogleSheetsSource();
   assertIncludes(content, 'function substParams');
-  assertIncludes(content, '/@(\\w+)/g');
+  assertIncludes(content, 'substituteNamedParameters');
 });
 
 test('matchRowSQL filters rows in-memory', () => {
