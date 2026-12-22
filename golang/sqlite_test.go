@@ -63,6 +63,24 @@ func TestNormalizeDsn(t *testing.T) {
 	if got := an5adapters.NormalizeSqliteDsn("sqlite::memory:"); got != ":memory:" {
 		t.Errorf("NormalizeSqliteDsn(sqlite::memory:) = %q, want :memory:", got)
 	}
+	if got := an5adapters.NormalizeSqliteDsn("Data Source=./app.db;Mode=ReadWrite"); got != "./app.db" {
+		t.Errorf("NormalizeSqliteDsn(ADO file) = %q, want ./app.db", got)
+	}
+	if got := an5adapters.NormalizeSqliteDsn("Data Source=:memory:"); got != ":memory:" {
+		t.Errorf("NormalizeSqliteDsn(ADO memory) = %q, want :memory:", got)
+	}
+	if got := base.DetectDialect("Host=db.internal;Database=app;SSL Mode=Require"); got != base.DialectPostgres {
+		t.Errorf("DetectDialect(PG ADO SSL Mode) = %v, want postgres", got)
+	}
+	if got := base.DetectDialect("Server=localhost;AllowPublicKeyRetrieval=True;Database=app"); got != base.DialectMysql {
+		t.Errorf("DetectDialect(MySQL ADO flag) = %v, want mysql", got)
+	}
+	if got := base.DetectDialect("Data Source=./app.db;Mode=ReadWrite"); got != base.DialectSqlite {
+		t.Errorf("DetectDialect(SQLite ADO) = %v, want sqlite", got)
+	}
+	if got := base.DetectDialect("Data Source=sqlhost,1433;Initial Catalog=app"); got != base.DialectMssql {
+		t.Errorf("DetectDialect(MSSQL ADO) = %v, want mssql", got)
+	}
 	if got := an5adapters.NormalizePostgresDsn("postgresql://alice:s%40cret@db.internal:5433/app?sslmode=require"); got != "postgres://alice:s%40cret@db.internal:5433/app?sslmode=require" {
 		t.Errorf("NormalizePostgresDsn(postgresql URI) = %q", got)
 	}

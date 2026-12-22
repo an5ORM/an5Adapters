@@ -3,6 +3,7 @@ package an5.adapters.base;
 import java.io.UnsupportedEncodingException;
 import java.net.URI;
 import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.util.Locale;
 import java.util.Properties;
 
@@ -53,8 +54,33 @@ public final class JdbcUrls {
    * only a URI after {@code sqlite:} is gone, so one combined check would miss it.
    */
   private static String sqliteUrl(String value) {
-    String[] prefixes = {"sqlite:///", "sqlite://", "sqlite:"};
     String lower = value.toLowerCase(Locale.ROOT);
+    if (!lower.startsWith("jdbc:")
+        && !lower.startsWith("sqlite:")
+        && !lower.startsWith("file:")
+        && (lower.startsWith("data source=")
+            || lower.startsWith("datasource=")
+            || (value.indexOf(';') >= 0 && value.indexOf('=') >= 0))) {
+      for (String rawPart : value.split(";")) {
+        int eq = rawPart.indexOf('=');
+        if (eq < 0) continue;
+        String key = rawPart.substring(0, eq).trim().toLowerCase(Locale.ROOT).replace(" ", "");
+        if ("datasource".equals(key)) {
+          String extracted = rawPart.substring(eq + 1).trim();
+          if ((extracted.startsWith("\"") && extracted.endsWith("\""))
+              || (extracted.startsWith("'") && extracted.endsWith("'"))) {
+            extracted = extracted.substring(1, extracted.length() - 1);
+          }
+          value = extracted;
+          lower = value.toLowerCase(Locale.ROOT);
+          break;
+        }
+      }
+    }
+    if (lower.startsWith("jdbc:sqlite:")) {
+      return value;
+    }
+    String[] prefixes = {"sqlite:///", "sqlite://", "sqlite:"};
     for (String prefix : prefixes) {
       if (lower.startsWith(prefix)) {
         value = value.substring(prefix.length());
@@ -78,7 +104,7 @@ public final class JdbcUrls {
       return value;
     }
     if (!lower.startsWith("postgres://") && !lower.startsWith("postgresql://")) {
-      return null;
+      return postgresAdoUrl(value);
     }
     String remainder =
         lower.startsWith("postgres://")
@@ -105,6 +131,85 @@ public final class JdbcUrls {
       // Fall back to direct prefix rewrite when host formatting is non-standard.
     }
     return "jdbc:postgresql://" + remainder;
+  }
+
+  private static String postgresAdoUrl(String value) {
+    String host = "";
+    String port = "";
+    String database = "";
+    StringBuilder query = new StringBuilder();
+    for (String rawPart : value.split(";")) {
+      String part = rawPart.trim();
+      if (part.isEmpty()) continue;
+      int eq = part.indexOf('=');
+      if (eq < 0) continue;
+      String key = part.substring(0, eq).trim().toLowerCase(Locale.ROOT).replaceAll("[\\s_-]+", "");
+      String entry = part.substring(eq + 1).trim();
+      if (entry.isEmpty()) continue;
+      if ("host".equals(key) || "server".equals(key) || "datasource".equals(key)) {
+        if (entry.startsWith("[")) {
+          int end = entry.indexOf(']');
+          if (end > 0) {
+            host = entry.substring(0, end + 1);
+            if (end + 1 < entry.length() && entry.charAt(end + 1) == ':') {
+              String maybePort = entry.substring(end + 2).trim();
+              if (isNumeric(maybePort)) port = maybePort;
+            }
+          } else {
+            host = entry;
+          }
+        } else {
+          int sep = Math.max(entry.lastIndexOf(':'), entry.lastIndexOf(','));
+          if (sep > 0 && isNumeric(entry.substring(sep + 1).trim())) {
+            host = entry.substring(0, sep).trim();
+            port = entry.substring(sep + 1).trim();
+          } else {
+            host = entry;
+          }
+        }
+      } else if ("port".equals(key)) {
+        port = entry;
+      } else if ("database".equals(key) || "initialcatalog".equals(key) || "dbname".equals(key)) {
+        database = entry;
+      } else if ("user".equals(key)
+          || "uid".equals(key)
+          || "userid".equals(key)
+          || "username".equals(key)
+          || "password".equals(key)
+          || "pwd".equals(key)) {
+        // Credentials are returned via JdbcUrls.credentials().
+      } else if ("sslmode".equals(key)) {
+        appendQueryParam(query, "sslmode=" + encodeUrl(entry.toLowerCase(Locale.ROOT)));
+      } else if ("searchpath".equals(key)) {
+        appendQueryParam(query, "currentSchema=" + encodeUrl(entry));
+      } else if ("connecttimeout".equals(key) || "connectiontimeout".equals(key) || "timeout".equals(key)) {
+        if (isNumeric(entry)) {
+          appendQueryParam(query, "connectTimeout=" + entry);
+        }
+      }
+    }
+    if (host.isEmpty()) {
+      return null;
+    }
+    StringBuilder url = new StringBuilder("jdbc:postgresql://").append(host);
+    if (!port.isEmpty()) {
+      url.append(':').append(port);
+    }
+    if (!database.isEmpty()) {
+      url.append('/').append(encodeUrl(database));
+    }
+    if (query.length() > 0) {
+      url.append('?').append(query);
+    }
+    return url.toString();
+  }
+
+  private static String encodeUrl(String raw) {
+    try {
+      return URLEncoder.encode(raw, "UTF-8").replace("+", "%20");
+    } catch (UnsupportedEncodingException error) {
+      throw new IllegalStateException(error);
+    }
   }
 
   /**
@@ -481,7 +586,10 @@ public final class JdbcUrls {
     if (value.equals(":memory:")) {
       return true;
     }
-    return value.contains("mode=memory") || value.startsWith("sqlite::memory:");
+    if (value.contains("mode=memory") || value.startsWith("sqlite::memory:")) {
+      return true;
+    }
+    return "jdbc:sqlite::memory:".equals(sqliteUrl(connectionString).toLowerCase(Locale.ROOT));
   }
 
   /** The connection properties for a username and password, either of which may be {@code null}. */

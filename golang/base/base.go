@@ -5,7 +5,16 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"regexp"
 	"strings"
+)
+
+var (
+	sqliteAdoRe   = regexp.MustCompile(`(?i)(?:^|;)\s*(?:data\s*source|datasource)\s*=\s*(?::memory:|[^;]*\.(?:sqlite|sqlite3|db))(?:\s*(?:;|$))`)
+	mysqlAdoRe    = regexp.MustCompile(`(?i)(?:^|;)\s*(?:port\s*=\s*3306\b|(?:allowpublickeyretrieval|allowuservariables)\s*=)`)
+	pgPortRe      = regexp.MustCompile(`(?i)(?:^|;|\s)port\s*=\s*5432\b`)
+	pgHostRe      = regexp.MustCompile(`(?i)(?:^|;|\s)host\s*=`)
+	pgHintRe      = regexp.MustCompile(`(?i)(?:^|;|\s)(?:dbname|sslmode|ssl\s*mode|username|database|user|user\s*id|uid|password|pwd)\s*=`)
 )
 
 // Dialect represents supported database engines.
@@ -20,15 +29,32 @@ const (
 
 // DetectDialect parses connection string to determine database dialect.
 func DetectDialect(connStr string) Dialect {
-	lower := strings.ToLower(strings.TrimSpace(connStr))
-	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") || strings.Contains(lower, "port=5432") {
+	trimmed := strings.TrimSpace(connStr)
+	lower := strings.ToLower(trimmed)
+	if lower == "" {
+		return DialectMssql
+	}
+	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
 		return DialectPostgres
 	}
-	if strings.HasPrefix(lower, "mysql://") || strings.HasPrefix(lower, "mysql2://") || strings.HasPrefix(lower, "mariadb://") || strings.Contains(lower, "port=3306") || strings.Contains(lower, "@tcp(") || strings.Contains(lower, "@unix(") {
+	if strings.HasPrefix(lower, "mysql://") || strings.HasPrefix(lower, "mysql2://") || strings.HasPrefix(lower, "mariadb://") || strings.Contains(lower, "@tcp(") || strings.Contains(lower, "@unix(") {
 		return DialectMysql
 	}
-	if lower == "sqlite" || strings.HasPrefix(lower, "sqlite://") || strings.HasPrefix(lower, "sqlite:") || strings.HasPrefix(lower, "file:") || strings.HasSuffix(lower, ".db") || strings.HasSuffix(lower, ".sqlite") || strings.HasSuffix(lower, ".sqlite3") || lower == ":memory:" {
+	if strings.HasPrefix(lower, "mssql://") || strings.HasPrefix(lower, "sqlserver://") {
+		return DialectMssql
+	}
+	basePath := lower
+	if qIdx := strings.IndexByte(basePath, '?'); qIdx >= 0 {
+		basePath = basePath[:qIdx]
+	}
+	if lower == "sqlite" || lower == ":memory:" || strings.HasPrefix(lower, "sqlite://") || strings.HasPrefix(lower, "sqlite:") || strings.HasPrefix(lower, "file:") || strings.HasSuffix(basePath, ".db") || strings.HasSuffix(basePath, ".sqlite") || strings.HasSuffix(basePath, ".sqlite3") || sqliteAdoRe.MatchString(trimmed) {
 		return DialectSqlite
+	}
+	if mysqlAdoRe.MatchString(trimmed) {
+		return DialectMysql
+	}
+	if pgPortRe.MatchString(trimmed) || (pgHostRe.MatchString(trimmed) && pgHintRe.MatchString(trimmed)) {
+		return DialectPostgres
 	}
 	return DialectMssql
 }
@@ -163,10 +189,27 @@ func NormalizeMysqlDsn(connStr string) string {
 	return dsn
 }
 
-// NormalizeSqliteDsn strips an5 SQLite prefixes such as "sqlite:" and "sqlite:///".
+// NormalizeSqliteDsn strips an5 SQLite prefixes such as "sqlite:", "sqlite:///", and ADO "Data Source=...".
 func NormalizeSqliteDsn(connStr string) string {
 	trimmed := strings.TrimSpace(connStr)
 	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "sqlite:") && !strings.HasPrefix(lower, "file:") && (strings.HasPrefix(lower, "data source=") || strings.HasPrefix(lower, "datasource=") || (strings.Contains(trimmed, ";") && strings.Contains(trimmed, "="))) {
+		for _, rawPart := range strings.Split(trimmed, ";") {
+			part := strings.TrimSpace(rawPart)
+			eq := strings.IndexByte(part, '=')
+			if eq < 0 {
+				continue
+			}
+			key := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(part[:eq])), " ", "")
+			if key == "datasource" {
+				val := strings.TrimSpace(part[eq+1:])
+				val = strings.Trim(val, "\"'")
+				trimmed = val
+				lower = strings.ToLower(trimmed)
+				break
+			}
+		}
+	}
 	if strings.HasPrefix(lower, "sqlite://") {
 		rest := trimmed[len("sqlite://"):]
 		if rest == "/:memory:" || rest == ":memory:" {

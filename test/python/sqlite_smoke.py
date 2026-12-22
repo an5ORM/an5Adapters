@@ -123,8 +123,17 @@ def test_parsing():
         ),
         "DRIVER={ODBC Driver 18 for SQL Server};SERVER=sql.internal,1435;DATABASE=app;UID=sa;PWD=p@ss;Encrypt=no;TrustServerCertificate=yes;",
     )
+    from sqlite.provider import is_memory as is_sqlite_memory, parse_connection_string as parse_sqlite_connection_string  # noqa: E402
     check("mysql dialect detect", detect_dialect("mysql://root:pw@localhost:3306/app"), DIALECT_MYSQL)
     check("mariadb dialect detect", detect_dialect("mariadb://root:pw@localhost:3307/app"), DIALECT_MYSQL)
+    check("mysql ado flag detect", detect_dialect("Server=localhost;AllowPublicKeyRetrieval=True;Database=app"), DIALECT_MYSQL)
+    check("postgres ado detect", detect_dialect("Host=db.internal;Port=5432;Database=app;Username=alice;SSL Mode=Require"), DIALECT_POSTGRES)
+    check("postgres ado host+user detect", detect_dialect("Host=db.internal;Database=app;Username=alice;Password=sec"), DIALECT_POSTGRES)
+    check("sqlite ado detect", detect_dialect("Data Source=./app.db;Mode=ReadWrite"), DIALECT_SQLITE)
+    check("sqlite ado memory detect", detect_dialect("Data Source=:memory:"), DIALECT_SQLITE)
+    check("mssql ado Data Source detect", detect_dialect("Data Source=sqlhost,1433;Initial Catalog=app"), DIALECT_MSSQL)
+    check("sqlite ado parse", parse_sqlite_connection_string("Data Source=./app.db;Mode=ReadWrite"), ("./app.db", False))
+    check("sqlite ado memory", is_sqlite_memory("Data Source=:memory:"), True)
     check(
         "mysql uri parse",
         parse_mysql_connection_string("mysql://alice:s%40cret@db.internal:3307/app?charset=utf8mb4"),

@@ -1,6 +1,7 @@
 package an5.adapters.base;
 
 import java.util.Locale;
+import java.util.regex.Pattern;
 
 /**
  * The database dialects AN5 speaks, together with everything that differs between them.
@@ -32,8 +33,29 @@ public enum Dialect {
    * <p>Lower-cased first: a URI scheme is case-insensitive, so {@code MySQL://} and
    * {@code mysql://} are the same connection.
    */
+  private static final Pattern SQLITE_ADO_PATTERN =
+      Pattern.compile(
+          "(?:^|;)\\s*(?:data\\s*source|datasource)\\s*=\\s*(?::memory:|[^;]*\\.(?:sqlite|sqlite3|db))(?:\\s*(?:;|$))",
+          Pattern.CASE_INSENSITIVE);
+  private static final Pattern MYSQL_ADO_PATTERN =
+      Pattern.compile(
+          "(?:^|;)\\s*(?:port\\s*=\\s*3306\\b|(?:allowpublickeyretrieval|allowuservariables)\\s*=)",
+          Pattern.CASE_INSENSITIVE);
+  private static final Pattern PG_PORT_PATTERN =
+      Pattern.compile("(?:^|;|\\s)port\\s*=\\s*5432\\b", Pattern.CASE_INSENSITIVE);
+  private static final Pattern PG_HOST_PATTERN =
+      Pattern.compile("(?:^|;|\\s)host\\s*=", Pattern.CASE_INSENSITIVE);
+  private static final Pattern PG_HINT_PATTERN =
+      Pattern.compile(
+          "(?:^|;|\\s)(?:dbname|sslmode|ssl\\s*mode|username|database|user|user\\s*id|uid|password|pwd)\\s*=",
+          Pattern.CASE_INSENSITIVE);
+
   public static Dialect detect(String connectionString) {
-    String cs = connectionString == null ? "" : connectionString.trim().toLowerCase(Locale.ROOT);
+    String raw = connectionString == null ? "" : connectionString.trim();
+    String cs = raw.toLowerCase(Locale.ROOT);
+    if (cs.isEmpty()) {
+      return MSSQL;
+    }
     if (cs.startsWith("postgres://")
         || cs.startsWith("postgresql://")
         || cs.startsWith("jdbc:postgresql:")) {
@@ -43,18 +65,33 @@ public enum Dialect {
         || cs.startsWith("mysql2://")
         || cs.startsWith("mariadb://")
         || cs.startsWith("jdbc:mysql:")
-        || cs.startsWith("jdbc:mariadb:")
-        || cs.contains("port=3306")) {
+        || cs.startsWith("jdbc:mariadb:")) {
       return MYSQL;
     }
-    if (cs.startsWith("sqlite://")
+    if (cs.startsWith("mssql://")
+        || cs.startsWith("sqlserver://")
+        || cs.startsWith("jdbc:sqlserver:")) {
+      return MSSQL;
+    }
+    int qIdx = cs.indexOf('?');
+    String basePath = qIdx >= 0 ? cs.substring(0, qIdx) : cs;
+    if (cs.equals(":memory:")
+        || cs.startsWith("sqlite://")
         || cs.startsWith("sqlite:")
         || cs.startsWith("file:")
-        || cs.endsWith(".db")
-        || cs.endsWith(".sqlite")
-        || cs.endsWith(".sqlite3")
-        || cs.equals(":memory:")) {
+        || cs.startsWith("jdbc:sqlite:")
+        || basePath.endsWith(".db")
+        || basePath.endsWith(".sqlite")
+        || basePath.endsWith(".sqlite3")
+        || SQLITE_ADO_PATTERN.matcher(raw).find()) {
       return SQLITE;
+    }
+    if (MYSQL_ADO_PATTERN.matcher(raw).find()) {
+      return MYSQL;
+    }
+    if (PG_PORT_PATTERN.matcher(raw).find()
+        || (PG_HOST_PATTERN.matcher(raw).find() && PG_HINT_PATTERN.matcher(raw).find())) {
+      return POSTGRES;
     }
     return MSSQL;
   }

@@ -14,34 +14,56 @@ pub enum Dialect {
 impl Dialect {
     /// Detect the dialect from a connection string.
     pub fn detect(conn_str: &str) -> Self {
-        let l = conn_str.trim().to_lowercase();
+        let trimmed = conn_str.trim();
+        let l = trimmed.to_lowercase();
+        if l.is_empty() {
+            return Dialect::Mssql;
+        }
         if l.starts_with("mysql://")
             || l.starts_with("mysql2://")
             || l.starts_with("mariadb://")
-            || l.contains("port=3306")
         {
             return Dialect::Mysql;
         }
-        if l.starts_with("postgres://")
-            || l.starts_with("postgresql://")
-            || l.contains("port=5432")
+        if l.starts_with("postgres://") || l.starts_with("postgresql://") {
+            return Dialect::Postgres;
+        }
+        if l.starts_with("mssql://") || l.starts_with("sqlserver://") {
+            return Dialect::Mssql;
+        }
+
+        let base_path = l.split('?').next().unwrap_or(&l);
+        if l == ":memory:"
+            || l.starts_with("sqlite://")
+            || l.starts_with("sqlite:")
+            || l.starts_with("file:")
+            || base_path.ends_with(".db")
+            || base_path.ends_with(".sqlite")
+            || base_path.ends_with(".sqlite3")
+            || has_sqlite_ado_data_source(&l)
+        {
+            return Dialect::Sqlite;
+        }
+        if l.contains("port=3306")
+            || l.contains("allowpublickeyretrieval=")
+            || l.contains("allowuservariables=")
+        {
+            return Dialect::Mysql;
+        }
+        if l.contains("port=5432")
             || (l.contains("host=")
                 && (l.contains("username=")
                     || l.contains("user id=")
+                    || l.contains("uid=")
+                    || l.contains("user=")
                     || l.contains("sslmode=")
-                    || l.contains("ssl mode=")))
+                    || l.contains("ssl mode=")
+                    || l.contains("dbname=")
+                    || l.contains("database=")
+                    || l.contains("password=")
+                    || l.contains("pwd=")))
         {
             return Dialect::Postgres;
-        }
-        if l.starts_with("sqlite://")
-            || l.starts_with("sqlite:")
-            || l.starts_with("file:")
-            || l.ends_with(".db")
-            || l.ends_with(".sqlite")
-            || l.ends_with(".sqlite3")
-            || l == ":memory:"
-        {
-            return Dialect::Sqlite;
         }
         Dialect::Mssql
     }
@@ -129,6 +151,35 @@ impl Dialect {
     pub fn supports_limit_offset(&self) -> bool {
         matches!(self, Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite)
     }
+}
+
+fn has_sqlite_ado_data_source(lower: &str) -> bool {
+    for raw_part in lower.split(';') {
+        let part = raw_part.trim();
+        let Some((raw_key, raw_val)) = part.split_once('=') else {
+            continue;
+        };
+        let key: String = raw_key
+            .trim()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        if key == "datasource" {
+            let val = raw_val
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            let base = val.split('?').next().unwrap_or(val);
+            if val == ":memory:"
+                || base.ends_with(".db")
+                || base.ends_with(".sqlite")
+                || base.ends_with(".sqlite3")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn strip_wrapping<'a>(name: &'a str, left: &str, right: &str) -> &'a str {
@@ -338,7 +389,23 @@ mod tests {
             Dialect::detect("Host=db.internal;Database=app;Username=alice;Password=secret"),
             Dialect::Postgres
         );
+        assert_eq!(
+            Dialect::detect("Host=db.internal;Database=app;SSL Mode=Require"),
+            Dialect::Postgres
+        );
+        assert_eq!(
+            Dialect::detect("Server=localhost;AllowPublicKeyRetrieval=True;Database=app"),
+            Dialect::Mysql
+        );
         assert_eq!(Dialect::detect("app.db"), Dialect::Sqlite);
+        assert_eq!(
+            Dialect::detect("Data Source=./app.db;Mode=ReadWrite"),
+            Dialect::Sqlite
+        );
+        assert_eq!(
+            Dialect::detect("Data Source=sqlhost,1433;Initial Catalog=master"),
+            Dialect::Mssql
+        );
         assert_eq!(
             Dialect::detect("Server=localhost;Database=master;"),
             Dialect::Mssql

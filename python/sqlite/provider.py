@@ -30,11 +30,23 @@ _FILE_PREFIX = "file:"
 def parse_connection_string(url: str) -> Tuple[str, bool]:
     """Returns (path/URI, whether sqlite3 should treat it as a URI).
 
-    Accepts `sqlite:///path`, `sqlite:path`, `file:path` and a bare path.
-    `file:` has to return URI=True because sqlite3 only understands URIs with the
-    `uri` flag on.
+    Accepts `sqlite:///path`, `sqlite:path`, `file:path`, ADO `Data Source=...`,
+    and a bare path. `file:` has to return URI=True because sqlite3 only
+    understands URIs with the `uri` flag on.
     """
     value = (url or "").strip()
+    if value and not value.lower().startswith(("sqlite:", "file:")) and (
+        value.lower().startswith(("data source=", "datasource=")) or (";" in value and "=" in value)
+    ):
+        for raw_part in value.split(";"):
+            part = raw_part.strip()
+            if "=" not in part:
+                continue
+            raw_key, _, raw_val = part.partition("=")
+            if raw_key.strip().lower().replace(" ", "") == "datasource":
+                value = raw_val.strip().strip('"').strip("'")
+                break
+
     for prefix in _SQLITE_PREFIXES:
         if value.lower().startswith(prefix):
             value = value[len(prefix):]

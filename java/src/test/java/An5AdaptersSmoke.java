@@ -263,6 +263,12 @@ public final class An5AdaptersSmoke {
     equals("sqlite scheme", Dialect.SQLITE, Dialect.detect("sqlite:///tmp/app.db"));
     equals("sqlite suffix", Dialect.SQLITE, Dialect.detect("/tmp/app.sqlite3"));
     equals("sqlite memory", Dialect.SQLITE, Dialect.detect(":memory:"));
+    equals("sqlite ado", Dialect.SQLITE, Dialect.detect("Data Source=./app.db;Mode=ReadWrite"));
+    equals("sqlite ado memory", Dialect.SQLITE, Dialect.detect("Data Source=:memory:"));
+    equals("mssql ado data source", Dialect.MSSQL, Dialect.detect("Data Source=sqlhost,1433;Initial Catalog=app"));
+    equals("mysql ado flag", Dialect.MYSQL, Dialect.detect("Server=localhost;AllowPublicKeyRetrieval=True;Database=app"));
+    equals("postgres ado", Dialect.POSTGRES, Dialect.detect("Host=db.internal;Port=5432;Database=app;Username=alice;SSL Mode=Require"));
+    equals("postgres ado host+user", Dialect.POSTGRES, Dialect.detect("Host=db.internal;Database=app;Username=alice"));
   }
 
   private static void checkJdbcUrls() {
@@ -271,9 +277,27 @@ public final class An5AdaptersSmoke {
         "jdbc:sqlite::memory:",
         JdbcUrls.url("sqlite:///:memory:"));
     equals(
+        "sqlite ado url",
+        "jdbc:sqlite:./app.db",
+        JdbcUrls.url("Data Source=./app.db;Mode=ReadWrite"));
+    equals(
+        "sqlite ado memory",
+        "jdbc:sqlite::memory:",
+        JdbcUrls.url("Data Source=:memory:"));
+    equals("sqlite ado isMemory", true, JdbcUrls.isMemory("Data Source=:memory:"));
+    equals(
         "postgres url gains jdbc prefix",
         "jdbc:postgresql://localhost/app",
         JdbcUrls.url("postgres://localhost/app"));
+    equals(
+        "postgres ado url",
+        "jdbc:postgresql://db.internal:5433/app?sslmode=require&currentSchema=reporting",
+        JdbcUrls.url(
+            "Host=db.internal,5433;Database=app;Username=alice;Password=s@cret;SSL Mode=Require;Search Path=reporting"));
+    String[] pgAdoCreds =
+        JdbcUrls.credentials("Host=db.internal,5433;Database=app;Username=alice;Password=s@cret;SSL Mode=Require");
+    equals("postgres ado user", "alice", pgAdoCreds[0]);
+    equals("postgres ado pass", "s@cret", pgAdoCreds[1]);
     equals(
         "postgres uri strips userinfo and preserves search_path as currentSchema",
         "jdbc:postgresql://db.internal:5433/app?sslmode=require&currentSchema=analytics",
