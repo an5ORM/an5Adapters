@@ -29,6 +29,10 @@ object VectorProviders {
     @JvmStatic
     fun nbaseId(id: String): String = VectorStoreProvider.toNBaseId(id)
 
+    /** Builds the NBase uint64 wire id for a model/row-id pair (`Model:id`). */
+    @JvmStatic
+    fun nbaseId(model: String, id: Any): String = VectorStoreProvider.toNBaseId("$model:$id")
+
     /** FNV-1a 64-bit hash of the UTF-8 bytes of `value`, masked to 63 bits. */
     @JvmStatic
     fun nbaseHash(value: String): String = VectorStoreProvider.hashNBaseId(value)
@@ -38,4 +42,13 @@ object VectorProviders {
     @JvmOverloads
     fun nbaseResolve(wireId: String, metadata: Map<String, Any?>? = null): String =
         VectorStoreProvider.resolveNBaseId(wireId, metadata)
+
+    /** Creates a [VectorStoreProvider.VectorRecord] without requiring nested Java imports. */
+    @JvmStatic
+    @JvmOverloads
+    fun record(
+        id: String,
+        vector: List<Double>,
+        metadata: Map<String, Any?>? = null,
+    ): VectorStoreProvider.VectorRecord = VectorStoreProvider.VectorRecord(id, vector, metadata)
 }

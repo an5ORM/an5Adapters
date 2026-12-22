@@ -930,13 +930,17 @@ test('Swift vector client implements health, upsert, search, delete and NBaseIds
   }
 });
 
-test('Kotlin VectorProviders exposes transport overload, nbaseResolve, and Gradle 8/9 compatible build', () => {
+test('Kotlin VectorProviders exposes transport overload, nbaseResolve, record, and hardened offline vector checks', () => {
   const vecKt = fs.readFileSync(path.join(__dirname, '..', 'kotlin', 'src', 'main', 'kotlin', 'an5', 'adapters', 'VectorProviders.kt'), 'utf8');
   const smokeKt = fs.readFileSync(path.join(__dirname, '..', 'kotlin', 'src', 'test', 'kotlin', 'an5', 'adapters', 'An5Smoke.kt'), 'utf8');
   const gradleKts = fs.readFileSync(path.join(__dirname, '..', 'kotlin', 'build.gradle.kts'), 'utf8');
   assertIncludes(vecKt, 'transport: VectorStoreProvider.Transport');
   assertIncludes(vecKt, 'fun nbaseResolve(');
+  assertIncludes(vecKt, 'fun record(');
   assertIncludes(smokeKt, 'vectorProvidersOffline()');
+  assertIncludes(smokeKt, 'kotlin qdrant decoded collection');
+  assertIncludes(smokeKt, 'kotlin milvus non-zero code health false');
+  assertIncludes(smokeKt, 'kotlin weaviate graphql errors throw');
   assertIncludes(gradleKts, 'getFailOnNoDiscoveredTests');
 });
 
