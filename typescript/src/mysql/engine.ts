@@ -9,39 +9,118 @@ try { Mysql2 = require('mysql2/promise'); } catch { }
 const LOOPBACK_MYSQL_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
 export interface MysqlPoolOptions {
-  uri: string;
+  uri?: string;
+  host?: string;
+  port?: number;
+  user?: string;
+  password?: string;
+  database?: string;
+  charset?: string;
+  ssl?: Record<string, unknown>;
   connectionLimit: number;
   connectTimeout: number;
   allowPublicKeyRetrieval?: boolean;
 }
 
+function isTruthyMysqlFlag(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  return normalized === 'true' || normalized === '1' || normalized === 'yes';
+}
+
 /**
- * Builds mysql2 pool options, enabling `allowPublicKeyRetrieval` on unencrypted
- * loopback URLs when no TLS or public-key option is explicitly set (needed by
- * mysql2 >= 3.27 against MySQL 8+ `caching_sha2_password` servers on localhost).
+ * Builds mysql2 pool options from URIs or ADO/ODBC semicolon strings, enabling
+ * `allowPublicKeyRetrieval` on unencrypted loopback connections when no TLS or
+ * public-key option is explicitly set (needed by mysql2 >= 3.27 against MySQL
+ * 8+ `caching_sha2_password` servers on localhost).
  */
 export function buildMysqlPoolOptions(adapterConfig: An5AdapterConfig): MysqlPoolOptions {
-  const uri = adapterConfig.connectionString ?? '';
-  const poolOptions: MysqlPoolOptions = {
-    uri,
-    connectionLimit: adapterConfig.poolMax ?? 10,
-    connectTimeout: adapterConfig.connectionTimeout ?? 15000,
-  };
-  try {
-    const parsed = new URL(uri);
-    const host = parsed.hostname.toLowerCase();
-    let hasExplicitSecuritySetting = false;
-    parsed.searchParams.forEach((_, key) => {
-      const lower = key.toLowerCase();
-      if (lower === 'allowpublickeyretrieval' || lower === 'ssl' || lower === 'serverpublickey') {
-        hasExplicitSecuritySetting = true;
+  const uri = (adapterConfig.connectionString ?? '').trim();
+  const connectionLimit = adapterConfig.poolMax ?? 10;
+  const connectTimeout = adapterConfig.connectionTimeout ?? 15000;
+
+  if (!uri || /^(?:mysql2?|mariadb):\/\//i.test(uri) || !uri.includes('=')) {
+    const poolOptions: MysqlPoolOptions = {
+      uri,
+      connectionLimit,
+      connectTimeout,
+    };
+    try {
+      const parsed = new URL(uri);
+      const host = parsed.hostname.toLowerCase();
+      let hasExplicitSecuritySetting = false;
+      parsed.searchParams.forEach((_, key) => {
+        const lower = key.toLowerCase();
+        if (lower === 'allowpublickeyretrieval' || lower === 'ssl' || lower === 'serverpublickey') {
+          hasExplicitSecuritySetting = true;
+        }
+      });
+      if (LOOPBACK_MYSQL_HOSTS.has(host) && !hasExplicitSecuritySetting) {
+        poolOptions.allowPublicKeyRetrieval = true;
       }
-    });
-    if (LOOPBACK_MYSQL_HOSTS.has(host) && !hasExplicitSecuritySetting) {
-      poolOptions.allowPublicKeyRetrieval = true;
+    } catch {
+      // Non-URL strings are passed through to mysql2 unchanged.
     }
-  } catch {
-    // Non-URL strings are passed through to mysql2 unchanged.
+    return poolOptions;
+  }
+
+  // ADO/keyword-value format (Server=localhost;Port=3306;Database=app;Uid=root;Pwd=secret;...)
+  const poolOptions: MysqlPoolOptions = {
+    connectionLimit,
+    connectTimeout,
+  };
+  let hasExplicitSecuritySetting = false;
+  for (const rawPart of uri.split(';')) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim().toLowerCase().replace(/[\s_-]+/g, '');
+    const value = part.slice(eqIdx + 1).trim();
+    if (!value && key !== 'password' && key !== 'pwd') continue;
+
+    if (key === 'host' || key === 'server' || key === 'datasource' || key === 'address') {
+      const sep = Math.max(value.lastIndexOf(','), value.lastIndexOf(':'));
+      if (!value.startsWith('[') && sep !== -1 && /^\d+$/.test(value.slice(sep + 1).trim())) {
+        poolOptions.host = value.slice(0, sep).trim();
+        poolOptions.port = parseInt(value.slice(sep + 1).trim(), 10);
+      } else {
+        poolOptions.host = value.replace(/^\[|\]$/g, '');
+      }
+    } else if (key === 'port') {
+      const port = parseInt(value, 10);
+      if (!Number.isNaN(port) && port > 0) poolOptions.port = port;
+    } else if (key === 'database' || key === 'initialcatalog') {
+      poolOptions.database = value;
+    } else if (key === 'user' || key === 'uid' || key === 'userid' || key === 'username') {
+      poolOptions.user = value;
+    } else if (key === 'password' || key === 'pwd') {
+      poolOptions.password = value;
+    } else if (key === 'charset') {
+      poolOptions.charset = value;
+    } else if (key === 'allowpublickeyretrieval') {
+      hasExplicitSecuritySetting = true;
+      poolOptions.allowPublicKeyRetrieval = isTruthyMysqlFlag(value);
+    } else if (key === 'sslmode') {
+      hasExplicitSecuritySetting = true;
+      const mode = value.toLowerCase().replace(/[\s_-]+/g, '');
+      if (mode !== 'none' && mode !== 'disabled' && mode !== 'disable') {
+        poolOptions.ssl = mode === 'verifyca' || mode === 'verifyidentity' || mode === 'verifyfull'
+          ? { rejectUnauthorized: true }
+          : { rejectUnauthorized: false };
+      }
+    } else if (key === 'serverpublickey') {
+      hasExplicitSecuritySetting = true;
+    } else if (key === 'connectiontimeout' || key === 'connecttimeout') {
+      const seconds = parseInt(value, 10);
+      if (!Number.isNaN(seconds) && seconds >= 0) {
+        poolOptions.connectTimeout = seconds * 1000;
+      }
+    }
+  }
+
+  const normalizedHost = (poolOptions.host ?? 'localhost').toLowerCase();
+  if (!hasExplicitSecuritySetting && LOOPBACK_MYSQL_HOSTS.has(normalizedHost)) {
+    poolOptions.allowPublicKeyRetrieval = true;
   }
   return poolOptions;
 }

@@ -273,6 +273,63 @@ test('TypeScript MysqlEngine enables allowPublicKeyRetrieval only on unconfigure
     buildMysqlPoolOptions({ connectionString: 'mysql://root:pass@db.internal:3306/app' }).allowPublicKeyRetrieval,
     undefined,
   );
+  const adoLoopback = buildMysqlPoolOptions({
+    connectionString: 'Server=localhost;Port=3306;Database=app;Uid=root;Pwd=secret',
+  });
+  assert.strictEqual(adoLoopback.host, 'localhost');
+  assert.strictEqual(adoLoopback.port, 3306);
+  assert.strictEqual(adoLoopback.database, 'app');
+  assert.strictEqual(adoLoopback.user, 'root');
+  assert.strictEqual(adoLoopback.password, 'secret');
+  assert.strictEqual(adoLoopback.allowPublicKeyRetrieval, true);
+
+  const adoRemoteSsl = buildMysqlPoolOptions({
+    connectionString: 'Server=mysql.internal,3307;Database=app;User ID=reader;Pwd=pw;Charset=utf8mb4;SslMode=VerifyCA;Connect Timeout=20',
+  });
+  assert.strictEqual(adoRemoteSsl.host, 'mysql.internal');
+  assert.strictEqual(adoRemoteSsl.port, 3307);
+  assert.strictEqual(adoRemoteSsl.database, 'app');
+  assert.strictEqual(adoRemoteSsl.user, 'reader');
+  assert.strictEqual(adoRemoteSsl.password, 'pw');
+  assert.strictEqual(adoRemoteSsl.charset, 'utf8mb4');
+  assert.deepStrictEqual(adoRemoteSsl.ssl, { rejectUnauthorized: true });
+  assert.strictEqual(adoRemoteSsl.connectTimeout, 20000);
+  assert.strictEqual(adoRemoteSsl.allowPublicKeyRetrieval, undefined);
+});
+
+test('TypeScript PostgresEngine parses URIs and ADO keyword connection strings', () => {
+  const { buildPostgresPoolConfig } = require(path.join(__dirname, '..', 'dist', 'postgres', 'index.js'));
+
+  const uriCfg = buildPostgresPoolConfig({
+    connectionString: 'postgresql://pg:pw@db.internal:5432/app',
+    poolMax: 20,
+  });
+  assert.strictEqual(uriCfg.connectionString, 'postgresql://pg:pw@db.internal:5432/app');
+  assert.strictEqual(uriCfg.max, 20);
+
+  const adoCfg = buildPostgresPoolConfig({
+    connectionString: 'Host=pg.internal,5433;Database=sales;Username=analyst;Password=sec;SSL Mode=VerifyFull;Timeout=25',
+  });
+  assert.strictEqual(adoCfg.host, 'pg.internal');
+  assert.strictEqual(adoCfg.port, 5433);
+  assert.strictEqual(adoCfg.database, 'sales');
+  assert.strictEqual(adoCfg.user, 'analyst');
+  assert.strictEqual(adoCfg.password, 'sec');
+  assert.deepStrictEqual(adoCfg.ssl, { rejectUnauthorized: true });
+  assert.strictEqual(adoCfg.connectionTimeoutMillis, 25000);
+});
+
+test('TypeScript SqliteEngine normalizes sqlite:, file:, and Data Source paths', () => {
+  const { resolveSqliteFilePath } = require(path.join(__dirname, '..', 'dist', 'sqlite', 'index.js'));
+
+  assert.strictEqual(resolveSqliteFilePath(':memory:'), ':memory:');
+  assert.strictEqual(resolveSqliteFilePath('sqlite::memory:'), ':memory:');
+  assert.strictEqual(resolveSqliteFilePath('sqlite:///:memory:'), ':memory:');
+  assert.strictEqual(resolveSqliteFilePath('file::memory:?cache=shared'), ':memory:');
+  assert.strictEqual(resolveSqliteFilePath('file:./app.db?mode=rwc'), './app.db');
+  assert.strictEqual(resolveSqliteFilePath('file:///tmp/app.sqlite3?mode=ro'), '/tmp/app.sqlite3');
+  assert.strictEqual(resolveSqliteFilePath('Data Source=./data.db;Mode=ReadWrite'), './data.db');
+  assert.strictEqual(resolveSqliteFilePath('data source=:memory:'), ':memory:');
 });
 
 test('TypeScript createAn5Adapter detects mysql, mysql2, mariadb, postgres, sqlite, and mssql dialects consistently', () => {
@@ -281,10 +338,19 @@ test('TypeScript createAn5Adapter detects mysql, mysql2, mariadb, postgres, sqli
   assert.strictEqual(createAn5Adapter({ connectionString: 'mysql2://root:pass@localhost:3306/app' }).dialect, 'mysql');
   assert.strictEqual(createAn5Adapter({ connectionString: 'mariadb://root:pass@localhost:3306/app' }).dialect, 'mysql');
   assert.strictEqual(createAn5Adapter({ connectionString: 'MySQL2://root:pass@localhost:3306/app' }).dialect, 'mysql');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'Server=localhost;Port=3306;Database=app;Uid=root;Pwd=pw' }).dialect, 'mysql');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'Server=localhost;AllowPublicKeyRetrieval=True;Database=app' }).dialect, 'mysql');
   assert.strictEqual(createAn5Adapter({ connectionString: 'postgresql://localhost:5432/app' }).dialect, 'postgres');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'Host=localhost;Port=5432;Database=app;Username=pg;Password=pw' }).dialect, 'postgres');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'Host=db.internal;Database=app;SSL Mode=Require' }).dialect, 'postgres');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'host=localhost dbname=app user=pg' }).dialect, 'postgres');
   assert.strictEqual(createAn5Adapter({ connectionString: 'sqlite::memory:' }).dialect, 'sqlite');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'file:./local.db?mode=rwc' }).dialect, 'sqlite');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'Data Source=./local.sqlite3;Mode=ReadWrite' }).dialect, 'sqlite');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'Data Source=:memory:' }).dialect, 'sqlite');
   assert.strictEqual(createAn5Adapter({ connectionString: 'sqlserver://localhost:1433;database=app' }).dialect, 'mssql');
   assert.strictEqual(createAn5Adapter({ connectionString: 'mssql://sa:secret@localhost:1433/app' }).dialect, 'mssql');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'Data Source=sqlhost,1433;Initial Catalog=app;User ID=sa;Password=pw' }).dialect, 'mssql');
 });
 
 test('TypeScript parseMssqlConnectionString supports semicolon, ADO keyword, and RFC URI formats', () => {

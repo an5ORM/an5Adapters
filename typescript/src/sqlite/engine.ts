@@ -6,6 +6,36 @@ import { SqliteVectorSupport } from './vector';
 let BetterSqlite3: any = null;
 try { BetterSqlite3 = require('better-sqlite3'); } catch { }
 
+/** Normalizes `sqlite:`, `file:`, and `Data Source=...` connection strings to a SQLite path or `:memory:`. */
+export function resolveSqliteFilePath(connectionString?: string): string {
+  let target = (connectionString ?? '').trim();
+  if (/^(?:data\s*source|datasource)\s*=/i.test(target) || (!/^[a-z]+:/i.test(target) && target.includes(';'))) {
+    for (const rawPart of target.split(';')) {
+      const part = rawPart.trim();
+      const eqIdx = part.indexOf('=');
+      if (eqIdx === -1) continue;
+      const key = part.slice(0, eqIdx).trim().toLowerCase().replace(/[\s_-]+/g, '');
+      if (key === 'datasource') {
+        target = part.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
+        break;
+      }
+    }
+  }
+
+  if (/^(?:sqlite|file):/i.test(target)) {
+    const qIdx = target.indexOf('?');
+    if (qIdx !== -1) target = target.slice(0, qIdx);
+    if (/^(?:sqlite|file):(?:\/\/\/?)?:memory:$/i.test(target)) {
+      return ':memory:';
+    }
+  }
+
+  return target
+    .replace(/^(?:sqlite|file):\/\/\//i, '/')
+    .replace(/^(?:sqlite|file):\/\//i, '')
+    .replace(/^(?:sqlite|file):/i, '');
+}
+
 export class SqliteEngine implements QueryEngine {
   dialect: Dialect = 'sqlite';
   /** Registers `an5_vec_*` and loads sqlite-vec for in-database vector search. */
@@ -15,10 +45,7 @@ export class SqliteEngine implements QueryEngine {
 
   constructor(adapterConfig: An5AdapterConfig) {
     if (!BetterSqlite3) throw new Error('better-sqlite3 package is required for SQLite support. Run: npm install better-sqlite3');
-    this.filePath = (adapterConfig.connectionString ?? '')
-      .replace(/^sqlite:\/\/\//i, '/')
-      .replace(/^sqlite:\/\//i, '')
-      .replace(/^sqlite:/i, '');
+    this.filePath = resolveSqliteFilePath(adapterConfig.connectionString);
     this.vectorSupport = new SqliteVectorSupport({
       native: () => this.getDb(),
       registerFunction: (name, fn) => this.getDb().function(name, { deterministic: true }, fn),

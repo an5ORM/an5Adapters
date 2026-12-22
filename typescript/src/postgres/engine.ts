@@ -22,16 +22,108 @@ export function transformPostgresParams(query: string, params?: Record<string, a
   return { text, values };
 }
 
+export interface PostgresPoolOptions {
+  connectionString?: string;
+  host?: string;
+  port?: number;
+  database?: string;
+  user?: string;
+  password?: string;
+  ssl?: boolean | { rejectUnauthorized: boolean };
+  connectionTimeoutMillis?: number;
+  max: number;
+}
+
+function splitHostAndPort(rawValue: string): { host: string; port?: number } {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return { host: '' };
+  if (trimmed.startsWith('[')) {
+    const match = trimmed.match(/^\[([^\]]+)\](?::(\d+))?$/);
+    if (match) {
+      return {
+        host: match[1] ?? '',
+        ...(match[2] ? { port: parseInt(match[2], 10) } : {}),
+      };
+    }
+  }
+  const sep = Math.max(trimmed.lastIndexOf(','), trimmed.lastIndexOf(':'));
+  if (sep !== -1) {
+    const maybePort = trimmed.slice(sep + 1).trim();
+    if (/^\d+$/.test(maybePort)) {
+      return {
+        host: trimmed.slice(0, sep).trim(),
+        port: parseInt(maybePort, 10),
+      };
+    }
+  }
+  return { host: trimmed };
+}
+
+/**
+ * Builds a `pg.Pool` configuration from either a URI (`postgres://` /
+ * `postgresql://`), libpq keyword string, or an ADO/ODBC semicolon string
+ * (`Host=...;Port=5432;Database=...;Username=...;Password=...;SSL Mode=...`).
+ */
+export function buildPostgresPoolConfig(adapterConfig: An5AdapterConfig): PostgresPoolOptions {
+  const raw = (adapterConfig.connectionString ?? '').trim();
+  const max = adapterConfig.poolMax ?? 10;
+  if (!raw || /^postgres(?:ql)?:\/\//i.test(raw) || !raw.includes(';')) {
+    return { connectionString: raw, max };
+  }
+
+  const opts: PostgresPoolOptions = { max };
+  if (adapterConfig.connectionTimeout !== undefined) {
+    opts.connectionTimeoutMillis = adapterConfig.connectionTimeout;
+  }
+
+  for (const rawPart of raw.split(';')) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim().toLowerCase().replace(/[\s_-]+/g, '');
+    const value = part.slice(eqIdx + 1).trim();
+    if (!value) continue;
+
+    if (key === 'host' || key === 'server' || key === 'datasource') {
+      const parsed = splitHostAndPort(value);
+      if (parsed.host) opts.host = parsed.host;
+      if (parsed.port !== undefined) opts.port = parsed.port;
+    } else if (key === 'port') {
+      const port = parseInt(value, 10);
+      if (!Number.isNaN(port) && port > 0) opts.port = port;
+    } else if (key === 'database' || key === 'initialcatalog' || key === 'dbname') {
+      opts.database = value;
+    } else if (key === 'user' || key === 'uid' || key === 'userid' || key === 'username') {
+      opts.user = value;
+    } else if (key === 'password' || key === 'pwd') {
+      opts.password = value;
+    } else if (key === 'sslmode') {
+      const mode = value.toLowerCase().replace(/[\s_-]+/g, '');
+      if (mode === 'disable') {
+        opts.ssl = false;
+      } else if (mode === 'verifyca' || mode === 'verifyfull') {
+        opts.ssl = { rejectUnauthorized: true };
+      } else if (mode === 'require' || mode === 'prefer' || mode === 'allow') {
+        opts.ssl = { rejectUnauthorized: false };
+      }
+    } else if (key === 'connectiontimeout' || key === 'connecttimeout' || key === 'timeout') {
+      const seconds = parseInt(value, 10);
+      if (!Number.isNaN(seconds) && seconds >= 0) {
+        opts.connectionTimeoutMillis = seconds * 1000;
+      }
+    }
+  }
+  return opts;
+}
+
 export class PostgresEngine implements QueryEngine {
   dialect: Dialect = 'postgres';
   private pool: any = null;
 
   constructor(adapterConfig: An5AdapterConfig) {
     if (!PgPool) throw new Error('pg package is required for PostgreSQL support. Run: npm install pg');
-    this.pool = new PgPool({
-      connectionString: adapterConfig.connectionString ?? '',
-      max: adapterConfig.poolMax ?? 10,
-    });
+    this.pool = new PgPool(buildPostgresPoolConfig(adapterConfig));
   }
 
   async exec<T = any>(query: string, params?: Record<string, any>): Promise<T[]> {

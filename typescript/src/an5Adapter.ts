@@ -16,6 +16,54 @@ import type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle } from '
  * two lists differed, a `.sqlite3` file would be pushed as SQL Server DDL.
  */
 const SQLITE_FILE_SUFFIXES = ['.sqlite', '.sqlite3', '.db'];
+
+function detectSqlDialect(connectionString: string): 'mssql' | 'postgres' | 'mysql' | 'sqlite' {
+  const cs = (connectionString || '').trim();
+  const forDialect = cs.toLowerCase();
+  if (!forDialect) return 'mssql';
+
+  // Explicit URL schemes take precedence so query/keyword params inside a
+  // URI (e.g. `sqlserver://...;database=app`) cannot be misclassified.
+  if (forDialect.startsWith('postgres://') || forDialect.startsWith('postgresql://')) {
+    return 'postgres';
+  }
+  if (
+    forDialect.startsWith('mysql://')
+    || forDialect.startsWith('mysql2://')
+    || forDialect.startsWith('mariadb://')
+  ) {
+    return 'mysql';
+  }
+  if (forDialect.startsWith('mssql://') || forDialect.startsWith('sqlserver://')) {
+    return 'mssql';
+  }
+
+  const basePath = forDialect.split('?')[0] ?? forDialect;
+  if (
+    forDialect === ':memory:'
+    || forDialect.startsWith('sqlite:')
+    || forDialect.startsWith('file:')
+    || SQLITE_FILE_SUFFIXES.some((suffix) => basePath.endsWith(suffix))
+    || /(?:^|;)\s*(?:data\s*source|datasource)\s*=\s*(?::memory:|[^;]*\.(?:sqlite|sqlite3|db))(?:\s*(?:;|$))/i.test(cs)
+  ) {
+    return 'sqlite';
+  }
+
+  // ADO/keyword strings without URL schemes
+  if (/(?:^|;)\s*(?:port\s*=\s*3306\b|(?:allowpublickeyretrieval|allowuservariables)\s*=)/i.test(cs)) {
+    return 'mysql';
+  }
+  if (
+    /(?:^|;|\s)port\s*=\s*5432\b/i.test(cs)
+    || (
+      /(?:^|;|\s)host\s*=/i.test(cs)
+      && /(?:^|;|\s)(?:dbname|sslmode|ssl\s*mode|username|database|user|user\s*id|uid|password|pwd)\s*=/i.test(cs)
+    )
+  ) {
+    return 'postgres';
+  }
+  return 'mssql';
+}
 import {
   NBaseError,
   buildVectorId,
@@ -485,23 +533,7 @@ export class An5Adapter {
     }
 
     this._engineConfig = adapterConfig;
-    if (forDialect.startsWith('postgres://') || forDialect.startsWith('postgresql://')) {
-      this._engineType = 'postgres';
-    } else if (
-      forDialect.startsWith('mysql://')
-      || forDialect.startsWith('mysql2://')
-      || forDialect.startsWith('mariadb://')
-    ) {
-      this._engineType = 'mysql';
-    } else if (
-      forDialect === ':memory:'
-      || forDialect.startsWith('sqlite:')
-      || SQLITE_FILE_SUFFIXES.some((suffix) => forDialect.endsWith(suffix))
-    ) {
-      this._engineType = 'sqlite';
-    } else {
-      this._engineType = 'mssql';
-    }
+    this._engineType = detectSqlDialect(cs);
 
     return createAdapterProxy(this, (name) => this.table(name));
   }
