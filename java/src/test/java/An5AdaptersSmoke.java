@@ -53,6 +53,7 @@ public final class An5AdaptersSmoke {
     if (!liveOnly) {
       checkVectors();
       crud();
+      autoIncrementCreateAndDialectContracts();
       relations();
       relationFiltersAndIncludes();
       includePaginationAndFilteredCount();
@@ -875,6 +876,186 @@ public final class An5AdaptersSmoke {
     adapter.table("Post").create(map("id", "p4", "title", "Orphan Post", "published", Integer.valueOf(1)));
   }
 
+  private static void autoIncrementCreateAndDialectContracts() throws Exception {
+    System.out.println("\n[auto-increment create() + dialect contracts]");
+    Map<String, Object> intId = new LinkedHashMap<String, Object>();
+    intId.put("name", "id");
+    intId.put("type", "number");
+    intId.put("sql", "INTEGER");
+    intId.put("isId", Boolean.TRUE);
+    Map<String, Object> intUserId = new LinkedHashMap<String, Object>();
+    intUserId.put("name", "userId");
+    intUserId.put("type", "number");
+    intUserId.put("sql", "INTEGER");
+
+    Map<String, Object> fields = new LinkedHashMap<String, Object>();
+    fields.put("AutoUser", list(intId, field("name", false)));
+    fields.put("AutoOrder", list(intId, intUserId, field("label", false)));
+    Map<String, Object> ordersRel = new LinkedHashMap<String, Object>();
+    ordersRel.put("modelName", "AutoOrder");
+    ordersRel.put("relationType", "many");
+    ordersRel.put("foreignKey", "userId");
+    ordersRel.put("localKey", "id");
+    Metadata.setAdapterMetadata(
+        map(
+            "modelToTable",
+            map("AutoUser", "auto_users", "AutoOrder", "auto_orders"),
+            "modelFields",
+            fields,
+            "relationMap",
+            map("AutoUser", map("orders", ordersRel))));
+
+    An5Adapter sqlite = new An5Adapter(":memory:");
+    try {
+      sqlite.executeRaw(
+          "CREATE TABLE auto_users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT 'anon')");
+      sqlite.executeRaw(
+          "CREATE TABLE auto_orders (id INTEGER PRIMARY KEY AUTOINCREMENT, userId INTEGER NOT NULL, label TEXT NOT NULL)");
+      An5TableClient autoUsers = sqlite.table("AutoUser");
+
+      Map<String, Object> defaulted = autoUsers.create(Collections.<String, Object>emptyMap());
+      equals("sqlite empty DEFAULT VALUES id", 1L, ((Number) defaulted.get("id")).longValue());
+      equals("sqlite empty DEFAULT VALUES name", "anon", String.valueOf(defaulted.get("name")));
+
+      Map<String, Object> firstDup = autoUsers.create(map("name", "Repeat"));
+      equals("sqlite first duplicate non-PK id", 2L, ((Number) firstDup.get("id")).longValue());
+
+      Map<String, Object> secondDup =
+          autoUsers.create(
+              map("name", "Repeat", "orders", map("create", list(map("label", "second-order")))),
+              new An5Query().include(map("orders", Boolean.TRUE)));
+      equals("sqlite second duplicate non-PK id", 3L, ((Number) secondDup.get("id")).longValue());
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> orders = (List<Map<String, Object>>) secondDup.get("orders");
+      equals("sqlite nested order count", 1, orders.size());
+      equals("sqlite nested order fk bound to new PK", 3L, ((Number) orders.get(0).get("userId")).longValue());
+
+      Map<String, Object> explicit = autoUsers.create(map("id", 99, "name", "Explicit"));
+      equals("sqlite explicit integer PK preserved", 99L, ((Number) explicit.get("id")).longValue());
+    } finally {
+      sqlite.close();
+    }
+
+    // Recording stubs verify PostgreSQL RETURNING *, MSSQL OUTPUT INSERTED.* & trigger fallback,
+    // MySQL executeInsert() generated key, and stub ORDER BY id DESC fallback.
+    final List<String> pgQueries = new ArrayList<String>();
+    An5Adapter pgStub =
+        new An5Adapter("postgres://user:pass@localhost:5432/app") {
+          @Override
+          public List<Map<String, Object>> exec(String q, List<Object> params) {
+            pgQueries.add(q);
+            return Collections.singletonList(
+                map("id", 7L, "name", params.isEmpty() ? "anon" : params.get(0)));
+          }
+        };
+    Map<String, Object> pgRow = pgStub.table("AutoUser").create(map("name", "Ada"));
+    equals("postgres RETURNING * id", 7L, ((Number) pgRow.get("id")).longValue());
+    equals(
+        "postgres RETURNING SQL",
+        "INSERT INTO \"auto_users\" (\"name\") VALUES (?) RETURNING *",
+        pgQueries.get(0));
+    pgStub.table("AutoUser").create(Collections.<String, Object>emptyMap());
+    equals(
+        "postgres DEFAULT VALUES RETURNING SQL",
+        "INSERT INTO \"auto_users\" DEFAULT VALUES RETURNING *",
+        pgQueries.get(1));
+
+    final List<String> msQueries = new ArrayList<String>();
+    An5Adapter msOk =
+        new An5Adapter("Server=localhost;Database=app;") {
+          @Override
+          public List<Map<String, Object>> exec(String q, List<Object> params) {
+            msQueries.add(q);
+            return Collections.singletonList(
+                map("id", 12L, "name", params.isEmpty() ? "anon" : params.get(0)));
+          }
+        };
+    equals("mssql OUTPUT INSERTED id", 12L, ((Number) msOk.table("AutoUser").create(map("name", "Grace")).get("id")).longValue());
+    equals(
+        "mssql OUTPUT INSERTED SQL",
+        "INSERT INTO [auto_users] ([name]) OUTPUT INSERTED.* VALUES (?)",
+        msQueries.get(0));
+    msOk.table("AutoUser").create(Collections.<String, Object>emptyMap());
+    equals(
+        "mssql DEFAULT VALUES OUTPUT INSERTED SQL",
+        "INSERT INTO [auto_users] OUTPUT INSERTED.* DEFAULT VALUES",
+        msQueries.get(1));
+
+    final List<String> trigQueries = new ArrayList<String>();
+    final List<String> trigExecs = new ArrayList<String>();
+    An5Adapter msTrigger =
+        new An5Adapter("Server=localhost;Database=app;") {
+          @Override
+          public List<Map<String, Object>> exec(String q, List<Object> params)
+              throws java.sql.SQLException {
+            trigQueries.add(q);
+            if (q.contains("OUTPUT INSERTED.*")) {
+              throw new java.sql.SQLException(
+                  "The target table 'auto_users' of the DML statement cannot have any enabled triggers "
+                      + "if the statement contains an OUTPUT clause without an INTO clause.");
+            }
+            return Collections.singletonList(map("id", 15L, "name", "Triggered"));
+          }
+
+          @Override
+          public int execute(String q, List<Object> params) {
+            trigExecs.add(q);
+            return 1;
+          }
+        };
+    equals(
+        "mssql trigger fallback id",
+        15L,
+        ((Number) msTrigger.table("AutoUser").create(map("name", "Triggered")).get("id")).longValue());
+    equals(
+        "mssql trigger fallback plain INSERT",
+        "INSERT INTO [auto_users] ([name]) VALUES (?)",
+        trigExecs.get(0));
+    equals(
+        "mssql trigger fallback ORDER BY DESC",
+        true,
+        trigQueries.get(1).contains("ORDER BY [id] DESC"));
+
+    final List<String> mysqlExecs = new ArrayList<String>();
+    An5Adapter mysqlStub =
+        new An5Adapter("mysql://root:pass@localhost:3306/app") {
+          @Override
+          public Long executeInsert(String q, List<Object> params) {
+            mysqlExecs.add(q);
+            return q.contains("() VALUES ()") ? Long.valueOf(6L) : Long.valueOf(5L);
+          }
+
+          @Override
+          public List<Map<String, Object>> exec(String q, List<Object> params) {
+            return Collections.singletonList(map("id", params.get(0), "name", "Linus"));
+          }
+        };
+    equals("mysql executeInsert id", 5L, ((Number) mysqlStub.table("AutoUser").create(map("name", "Linus")).get("id")).longValue());
+    equals(
+        "mysql empty create id",
+        6L,
+        ((Number) mysqlStub.table("AutoUser").create(Collections.<String, Object>emptyMap()).get("id")).longValue());
+    equals("mysql empty () VALUES () SQL", "INSERT INTO `auto_users` () VALUES ()", mysqlExecs.get(1));
+
+    final List<String> stubQueries = new ArrayList<String>();
+    An5Adapter sqliteStub =
+        new An5Adapter(":memory:") {
+          @Override
+          public List<Map<String, Object>> exec(String q, List<Object> params) {
+            stubQueries.add(q);
+            if (q.startsWith("SELECT")) {
+              return Collections.singletonList(map("id", 2L, "name", "Dup"));
+            }
+            return Collections.emptyList();
+          }
+        };
+    equals("sqlite stub fallback id", 2L, ((Number) sqliteStub.table("AutoUser").create(map("name", "Dup")).get("id")).longValue());
+    equals(
+        "sqlite stub fallback ORDER BY DESC",
+        true,
+        stubQueries.get(1).contains("ORDER BY \"id\" DESC"));
+  }
+
   private static void runLiveJavaAdapterSuite(
       String label, String connectionString, Dialect expectedDialect) throws Exception {
     System.out.println("\n[live " + label + " adapter]");
@@ -1107,6 +1288,93 @@ public final class An5AdaptersSmoke {
         equals("live " + label + " tx rollback threw", true, true);
       }
       equals("live " + label + " tx rollback count", 4L, users.count(null));
+
+      // 6. Auto-increment create(), nested create FK binding, and empty DEFAULT VALUES
+      String autoSuffix = UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+      String autoUsersTbl = "an5_java_autoinc_users_" + autoSuffix;
+      String autoOrdersTbl = "an5_java_autoinc_orders_" + autoSuffix;
+      String qAutoUsers = expectedDialect.quoteIdentifier(autoUsersTbl);
+      String qAutoOrders = expectedDialect.quoteIdentifier(autoOrdersTbl);
+      try {
+        if (expectedDialect == Dialect.POSTGRES) {
+          adapter.executeRaw(
+              "CREATE TABLE " + qAutoUsers + " (" + expectedDialect.quoteIdentifier("id") + " SERIAL PRIMARY KEY, " + expectedDialect.quoteIdentifier("name") + " TEXT NOT NULL DEFAULT 'anon')");
+          adapter.executeRaw(
+              "CREATE TABLE " + qAutoOrders + " (" + expectedDialect.quoteIdentifier("id") + " SERIAL PRIMARY KEY, " + expectedDialect.quoteIdentifier("userId") + " INT NOT NULL, " + expectedDialect.quoteIdentifier("label") + " TEXT NOT NULL)");
+        } else if (expectedDialect == Dialect.MSSQL) {
+          adapter.executeRaw(
+              "CREATE TABLE " + qAutoUsers + " (" + expectedDialect.quoteIdentifier("id") + " INT IDENTITY(1,1) PRIMARY KEY, " + expectedDialect.quoteIdentifier("name") + " NVARCHAR(255) NOT NULL DEFAULT 'anon')");
+          adapter.executeRaw(
+              "CREATE TABLE " + qAutoOrders + " (" + expectedDialect.quoteIdentifier("id") + " INT IDENTITY(1,1) PRIMARY KEY, " + expectedDialect.quoteIdentifier("userId") + " INT NOT NULL, " + expectedDialect.quoteIdentifier("label") + " NVARCHAR(255) NOT NULL)");
+        } else {
+          adapter.executeRaw(
+              "CREATE TABLE " + qAutoUsers + " (" + expectedDialect.quoteIdentifier("id") + " INT AUTO_INCREMENT PRIMARY KEY, " + expectedDialect.quoteIdentifier("name") + " VARCHAR(191) NOT NULL DEFAULT 'anon')");
+          adapter.executeRaw(
+              "CREATE TABLE " + qAutoOrders + " (" + expectedDialect.quoteIdentifier("id") + " INT AUTO_INCREMENT PRIMARY KEY, " + expectedDialect.quoteIdentifier("userId") + " INT NOT NULL, " + expectedDialect.quoteIdentifier("label") + " VARCHAR(191) NOT NULL)");
+        }
+
+        Map<String, Object> numId = new LinkedHashMap<String, Object>();
+        numId.put("name", "id");
+        numId.put("type", "number");
+        numId.put("sql", "INT");
+        numId.put("isId", Boolean.TRUE);
+        Map<String, Object> numUserId = new LinkedHashMap<String, Object>();
+        numUserId.put("name", "userId");
+        numUserId.put("type", "number");
+        numUserId.put("sql", "INT");
+        Map<String, Object> autoFields = new LinkedHashMap<String, Object>();
+        autoFields.put("AutoUser", list(numId, field("name", false)));
+        autoFields.put("AutoOrder", list(numId, numUserId, field("label", false)));
+        Map<String, Object> autoRel = new LinkedHashMap<String, Object>();
+        autoRel.put("modelName", "AutoOrder");
+        autoRel.put("relationType", "many");
+        autoRel.put("foreignKey", "userId");
+        autoRel.put("localKey", "id");
+        Map<String, Object> autoRels = new LinkedHashMap<String, Object>();
+        autoRels.put("AutoUser", map("orders", autoRel));
+        Metadata.setAdapterMetadata(
+            map(
+                "modelToTable",
+                map("AutoUser", autoUsersTbl, "AutoOrder", autoOrdersTbl),
+                "modelFields",
+                autoFields,
+                "relationMap",
+                autoRels));
+
+        An5TableClient autoUsers = adapter.table("AutoUser");
+        Map<String, Object> firstAuto = autoUsers.create(map("name", "Repeat"));
+        equals("live " + label + " autoinc first id", 1L, ((Number) firstAuto.get("id")).longValue());
+        equals("live " + label + " autoinc first name", "Repeat", String.valueOf(firstAuto.get("name")));
+
+        Map<String, Object> secondAuto =
+            autoUsers.create(
+                map("name", "Repeat", "orders", map("create", list(map("label", "second-order")))),
+                new An5Query().include(map("orders", Boolean.TRUE)));
+        equals("live " + label + " autoinc second id", 2L, ((Number) secondAuto.get("id")).longValue());
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> secondOrders = (List<Map<String, Object>>) secondAuto.get("orders");
+        equals("live " + label + " autoinc nested order count", 1, secondOrders.size());
+        equals(
+            "live " + label + " autoinc nested order fk",
+            2L,
+            ((Number) secondOrders.get(0).get("userId")).longValue());
+
+        Map<String, Object> defaultAuto = autoUsers.create(Collections.<String, Object>emptyMap());
+        equals("live " + label + " autoinc empty data id", 3L, ((Number) defaultAuto.get("id")).longValue());
+        equals("live " + label + " autoinc empty data name", "anon", String.valueOf(defaultAuto.get("name")));
+      } finally {
+        for (String tbl : new String[] {autoOrdersTbl, autoUsersTbl}) {
+          String qt = expectedDialect.quoteIdentifier(tbl);
+          String dropAuto =
+              expectedDialect == Dialect.MSSQL
+                  ? "IF OBJECT_ID('" + tbl + "', 'U') IS NOT NULL DROP TABLE " + qt
+                  : "DROP TABLE IF EXISTS " + qt;
+          try {
+            adapter.executeRaw(dropAuto);
+          } catch (Exception ignored) {
+          }
+        }
+      }
     } finally {
       String dropView =
           expectedDialect == Dialect.MSSQL

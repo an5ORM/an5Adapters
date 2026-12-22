@@ -17,6 +17,7 @@ object An5Smoke {
         val liveOnly = args.contains("--live-only")
         if (!liveOnly) {
             crud()
+            autoIncrementCreate()
             filters()
             aggregates()
             insensitiveGroupByHavingAndValidation()
@@ -865,6 +866,66 @@ object An5Smoke {
                     nestedRejected = true
                 }
                 check("live $label nested transaction rejected") { nestedRejected }
+
+                // Auto-increment create(), nested create FK binding, and empty DEFAULT VALUES
+                val autoSuffix = java.util.UUID.randomUUID().toString().replace("-", "").take(8)
+                val autoUsersTbl = "an5_kt_autoinc_users_$autoSuffix"
+                val autoOrdersTbl = "an5_kt_autoinc_orders_$autoSuffix"
+                try {
+                    when (expectedDialect) {
+                        an5.adapters.base.Dialect.POSTGRES -> {
+                            db.executeRaw("CREATE TABLE ${q(autoUsersTbl)} (${q("id")} SERIAL PRIMARY KEY, ${q("name")} TEXT NOT NULL DEFAULT 'anon')")
+                            db.executeRaw("CREATE TABLE ${q(autoOrdersTbl)} (${q("id")} SERIAL PRIMARY KEY, ${q("userId")} INT NOT NULL, ${q("label")} TEXT NOT NULL)")
+                        }
+                        an5.adapters.base.Dialect.MSSQL -> {
+                            db.executeRaw("CREATE TABLE ${q(autoUsersTbl)} (${q("id")} INT IDENTITY(1,1) PRIMARY KEY, ${q("name")} NVARCHAR(255) NOT NULL DEFAULT 'anon')")
+                            db.executeRaw("CREATE TABLE ${q(autoOrdersTbl)} (${q("id")} INT IDENTITY(1,1) PRIMARY KEY, ${q("userId")} INT NOT NULL, ${q("label")} NVARCHAR(255) NOT NULL)")
+                        }
+                        else -> {
+                            db.executeRaw("CREATE TABLE ${q(autoUsersTbl)} (${q("id")} INT AUTO_INCREMENT PRIMARY KEY, ${q("name")} VARCHAR(191) NOT NULL DEFAULT 'anon')")
+                            db.executeRaw("CREATE TABLE ${q(autoOrdersTbl)} (${q("id")} INT AUTO_INCREMENT PRIMARY KEY, ${q("userId")} INT NOT NULL, ${q("label")} VARCHAR(191) NOT NULL)")
+                        }
+                    }
+
+                    val intId = mapOf("name" to "id", "type" to "number", "sql" to "INT", "isId" to true)
+                    val intUserId = mapOf("name" to "userId", "type" to "number", "sql" to "INT", "isId" to false)
+                    an5.adapters.base.Metadata.setAdapterMetadata(
+                        mutableMapOf<String, Any?>(
+                            "modelToTable" to mutableMapOf("AutoUser" to autoUsersTbl, "AutoOrder" to autoOrdersTbl),
+                            "modelFields" to mutableMapOf(
+                                "AutoUser" to listOf(intId, field("name", false)),
+                                "AutoOrder" to listOf(intId, intUserId, field("label", false)),
+                            ),
+                            "relationMap" to mutableMapOf(
+                                "AutoUser" to mutableMapOf(
+                                    "orders" to mapOf("modelName" to "AutoOrder", "relationType" to "many", "foreignKey" to "userId", "localKey" to "id"),
+                                ),
+                            ),
+                        ),
+                    )
+                    val autoUsers = db.table("AutoUser")
+                    val firstAuto = autoUsers.create(mapOf("name" to "Repeat"))
+                    check("live $label autoinc first id") { firstAuto.long("id") == 1L }
+
+                    val secondAuto = autoUsers.create(
+                        mapOf("name" to "Repeat", "orders" to mapOf("create" to listOf(mapOf("label" to "second-order")))),
+                    ) {
+                        include(mapOf("orders" to true))
+                    }
+                    check("live $label autoinc second id") { secondAuto.long("id") == 2L }
+                    check("live $label autoinc nested order fk") {
+                        secondAuto.related("orders").single().long("userId") == 2L
+                    }
+
+                    val defaultAuto = autoUsers.create(emptyMap())
+                    check("live $label autoinc empty default id") {
+                        defaultAuto.long("id") == 3L && defaultAuto.string("name") == "anon"
+                    }
+                } finally {
+                    for (tbl in listOf(autoOrdersTbl, autoUsersTbl)) {
+                        runCatching { db.executeRaw("DROP TABLE IF EXISTS ${q(tbl)}") }
+                    }
+                }
             } finally {
                 runCatching { db.executeRaw("DROP VIEW IF EXISTS ${q(viewName)}") }
                 for (tbl in listOf(postsTbl, profilesTbl, usersTbl)) {
@@ -876,6 +937,46 @@ object An5Smoke {
     }
 
     // ─── Harness ──────────────────────────────────────────────────────────────────
+
+    private fun autoIncrementCreate() {
+        val intId = mapOf("name" to "id", "type" to "number", "sql" to "INTEGER", "isId" to true)
+        val intUserId = mapOf("name" to "userId", "type" to "number", "sql" to "INTEGER", "isId" to false)
+        an5.adapters.base.Metadata.setAdapterMetadata(
+            mutableMapOf<String, Any?>(
+                "modelToTable" to mutableMapOf("AutoUser" to "auto_users", "AutoOrder" to "auto_orders"),
+                "modelFields" to mutableMapOf(
+                    "AutoUser" to listOf(intId, field("name", false)),
+                    "AutoOrder" to listOf(intId, intUserId, field("label", false)),
+                ),
+                "relationMap" to mutableMapOf(
+                    "AutoUser" to mutableMapOf(
+                        "orders" to mapOf("modelName" to "AutoOrder", "relationType" to "many", "foreignKey" to "userId", "localKey" to "id"),
+                    ),
+                ),
+            ),
+        )
+        An5(":memory:").use { db ->
+            db.executeRaw("CREATE TABLE auto_users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT 'anon')")
+            db.executeRaw("CREATE TABLE auto_orders (id INTEGER PRIMARY KEY AUTOINCREMENT, userId INTEGER NOT NULL, label TEXT NOT NULL)")
+            val autoUsers = db.table("AutoUser")
+
+            val defaulted = autoUsers.create(emptyMap())
+            check("kotlin autoinc empty default id") { defaulted.long("id") == 1L && defaulted.string("name") == "anon" }
+
+            val firstDup = autoUsers.create(mapOf("name" to "Repeat"))
+            check("kotlin autoinc first dup id") { firstDup.long("id") == 2L }
+
+            val secondDup = autoUsers.create(
+                mapOf("name" to "Repeat", "orders" to mapOf("create" to listOf(mapOf("label" to "second-order")))),
+            ) {
+                include(mapOf("orders" to true))
+            }
+            check("kotlin autoinc second dup id") { secondDup.long("id") == 3L }
+            check("kotlin autoinc nested order fk") {
+                secondDup.related("orders").single().long("userId") == 3L
+            }
+        }
+    }
 
     private fun open(): An5 {
         an5.adapters.base.Metadata.setAdapterMetadata(metadata())

@@ -8,6 +8,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.sql.Types;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -229,6 +230,40 @@ public class An5Adapter implements AutoCloseable {
     }
   }
 
+  /** Executes an INSERT statement and returns the first database-generated numeric key, if any. */
+  public Long executeInsert(String query, List<Object> params) throws SQLException {
+    boolean[] owned = new boolean[1];
+    Connection connection = acquire(owned);
+    try {
+      PreparedStatement statement =
+          connection.prepareStatement(query, Statement.RETURN_GENERATED_KEYS);
+      try {
+        bindParams(statement, params);
+        statement.executeUpdate();
+        ResultSet keys = statement.getGeneratedKeys();
+        try {
+          if (keys != null && keys.next()) {
+            Object val = keys.getObject(1);
+            if (val instanceof Number) {
+              return Long.valueOf(((Number) val).longValue());
+            }
+          }
+        } finally {
+          if (keys != null) {
+            keys.close();
+          }
+        }
+        return null;
+      } finally {
+        statement.close();
+      }
+    } finally {
+      if (owned[0]) {
+        connection.close();
+      }
+    }
+  }
+
   public List<Map<String, Object>> queryRaw(String query, Object... params) throws SQLException {
     return exec(query, toList(params));
   }
@@ -321,6 +356,12 @@ public class An5Adapter implements AutoCloseable {
   private PreparedStatement prepare(Connection connection, String query, List<Object> params)
       throws SQLException {
     PreparedStatement statement = connection.prepareStatement(query);
+    bindParams(statement, params);
+    return statement;
+  }
+
+  private static void bindParams(PreparedStatement statement, List<Object> params)
+      throws SQLException {
     if (params != null) {
       for (int i = 0; i < params.size(); i++) {
         Object value = params.get(i);
@@ -331,7 +372,6 @@ public class An5Adapter implements AutoCloseable {
         }
       }
     }
-    return statement;
   }
 
   private static List<Map<String, Object>> readRows(ResultSet results) throws SQLException {

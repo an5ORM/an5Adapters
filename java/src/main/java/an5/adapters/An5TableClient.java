@@ -214,14 +214,65 @@ public class An5TableClient {
     return create(data, new An5Query());
   }
 
-  public Map<String, Object> create(Map<String, Object> data, An5Query query) throws SQLException {
-    Map<String, Object> relationWrites = splitRelationWrites(data);
-    Map<String, Object> scalars = withoutRelations(data);
-
-    FieldMeta idField = FieldMeta.idField(fields());
-    if (idField != null && !scalars.containsKey(idField.name)) {
-      scalars.put(idField.name, UUID.randomUUID().toString());
+  private static FieldMeta resolveIdField(List<FieldMeta> fields) {
+    FieldMeta explicit = FieldMeta.idField(fields);
+    if (explicit != null) {
+      return explicit;
     }
+    if (fields == null || fields.isEmpty()) {
+      return null;
+    }
+    for (FieldMeta field : fields) {
+      if ("id".equals(field.name)) {
+        return field;
+      }
+    }
+    for (FieldMeta field : fields) {
+      if (field.name != null && "id".equalsIgnoreCase(field.name)) {
+        return field;
+      }
+    }
+    for (FieldMeta field : fields) {
+      if (field.name != null && (field.name.endsWith("_id") || field.name.endsWith("Id"))) {
+        return field;
+      }
+    }
+    return null;
+  }
+
+  private static boolean isStringIdField(FieldMeta field) {
+    String rawType = null;
+    if (field.type != null && !field.type.trim().isEmpty()) {
+      rawType = field.type;
+    } else if (field.sqlType != null && !field.sqlType.trim().isEmpty()) {
+      rawType = field.sqlType;
+    }
+    if (rawType == null) {
+      return false;
+    }
+    String normalized = rawType.trim().toLowerCase();
+    return normalized.contains("string")
+        || normalized.contains("uuid")
+        || normalized.contains("uniqueidentifier")
+        || normalized.contains("nvarchar")
+        || normalized.contains("varchar")
+        || normalized.contains("text");
+  }
+
+  public Map<String, Object> create(Map<String, Object> data, An5Query query) throws SQLException {
+    Map<String, Object> input = data == null ? Collections.<String, Object>emptyMap() : data;
+    Map<String, Object> relationWrites = splitRelationWrites(input);
+    Map<String, Object> scalars = withoutRelations(input);
+
+    FieldMeta idField = resolveIdField(fields());
+    String idFieldName = idField != null ? idField.name : null;
+    if (idField != null && idFieldName != null && isStringIdField(idField)) {
+      Object curId = scalars.get(idFieldName);
+      if (curId == null || "".equals(curId)) {
+        scalars.put(idFieldName, UUID.randomUUID().toString());
+      }
+    }
+    boolean hasExplicitOrGeneratedId = idFieldName != null && scalars.get(idFieldName) != null;
     scalars = encodeVectorFields(scalars);
 
     List<String> columns = new ArrayList<String>();
@@ -235,28 +286,86 @@ public class An5TableClient {
       }
     }
 
+    List<String> placeholders = new ArrayList<String>();
+    for (int i = 0; i < columns.size(); i++) {
+      placeholders.add(dialect.placeholder());
+    }
+    String colList = quoteAll(columns);
+    String placeholdersStr = join(placeholders, ", ");
+    String baseInsertSql;
     if (!columns.isEmpty()) {
-      List<String> placeholders = new ArrayList<String>();
-      for (int i = 0; i < columns.size(); i++) {
-        placeholders.add(dialect.placeholder());
-      }
-      adapter.execute(
-          "INSERT INTO "
-              + tableSql()
-              + " ("
-              + quoteAll(columns)
-              + ") VALUES ("
-              + join(placeholders, ", ")
-              + ")",
-          values);
+      baseInsertSql =
+          "INSERT INTO " + tableSql() + " (" + colList + ") VALUES (" + placeholdersStr + ")";
+    } else if (dialect == Dialect.MYSQL) {
+      baseInsertSql = "INSERT INTO " + tableSql() + " () VALUES ()";
+    } else {
+      baseInsertSql = "INSERT INTO " + tableSql() + " DEFAULT VALUES";
     }
 
-    Map<String, Object> created = scalars;
-    if (idField != null) {
+    Map<String, Object> created = null;
+    if (hasExplicitOrGeneratedId) {
+      adapter.execute(baseInsertSql, values);
       Map<String, Object> found =
-          findFirst(new An5Query().where(single(idField.name, scalars.get(idField.name))));
-      if (found != null) {
-        created = found;
+          findFirst(new An5Query().where(single(idFieldName, scalars.get(idFieldName))));
+      created = found != null ? found : scalars;
+    } else {
+      if (dialect == Dialect.POSTGRES || dialect == Dialect.SQLITE) {
+        List<Map<String, Object>> rows =
+            decodeVectorRows(adapter.exec(baseInsertSql + " RETURNING *", values));
+        if (!rows.isEmpty() && rows.get(0) != null) {
+          created = rows.get(0);
+        }
+      } else if (dialect == Dialect.MSSQL) {
+        String mssqlInsert =
+            !columns.isEmpty()
+                ? "INSERT INTO "
+                    + tableSql()
+                    + " ("
+                    + colList
+                    + ") OUTPUT INSERTED.* VALUES ("
+                    + placeholdersStr
+                    + ")"
+                : "INSERT INTO " + tableSql() + " OUTPUT INSERTED.* DEFAULT VALUES";
+        try {
+          List<Map<String, Object>> rows = adapter.exec(mssqlInsert, values);
+          if (!rows.isEmpty() && rows.get(0) != null) {
+            created = rows.get(0);
+          }
+        } catch (SQLException err) {
+          String msg = err.getMessage() == null ? "" : err.getMessage().toLowerCase();
+          if (!msg.contains("output clause without an into clause")) {
+            throw err;
+          }
+          adapter.execute(baseInsertSql, values);
+        }
+      } else if (dialect == Dialect.MYSQL) {
+        Long generatedId = adapter.executeInsert(baseInsertSql, values);
+        if (idFieldName != null && generatedId != null && generatedId.longValue() != 0L) {
+          created = findFirst(new An5Query().where(single(idFieldName, generatedId)));
+        }
+      } else {
+        adapter.execute(baseInsertSql, values);
+      }
+
+      if (created == null) {
+        Map<String, Object> fallbackWhere = new LinkedHashMap<String, Object>();
+        for (int i = 0; i < columns.size(); i++) {
+          Object val = values.get(i);
+          if (!(val instanceof byte[])) {
+            fallbackWhere.put(columns.get(i), val);
+          }
+        }
+        An5Query fallbackQuery = new An5Query();
+        if (!fallbackWhere.isEmpty()) {
+          fallbackQuery.where(fallbackWhere);
+        }
+        if (idFieldName != null) {
+          fallbackQuery.orderBy(idFieldName, "desc");
+        }
+        created = findFirst(fallbackQuery);
+        if (created == null) {
+          created = scalars;
+        }
       }
     }
 
