@@ -94,14 +94,19 @@ internal static class Program
         Check("sqlite://app.db", DialectDetector.Detect("sqlite://app.db"), Dialect.Sqlite);
         Check("sqlite:app.db", DialectDetector.Detect("sqlite:app.db"), Dialect.Sqlite);
         Check("Data Source=app.db", DialectDetector.Detect("Data Source=app.db"), Dialect.Sqlite);
+        Check("Data Source=:memory:", DialectDetector.Detect("Data Source=:memory:"), Dialect.Sqlite);
+        Check("file:app.db?mode=rwc", DialectDetector.Detect("file:app.db?mode=rwc"), Dialect.Sqlite);
+        Check("Data Source=sqlhost,1433;Initial Catalog=app", DialectDetector.Detect("Data Source=sqlhost,1433;Initial Catalog=app"), Dialect.Mssql);
         Check("app.db", DialectDetector.Detect("app.db"), Dialect.Sqlite);
         Check(":memory:", DialectDetector.Detect(":memory:"), Dialect.Sqlite);
         Check("postgres://u:p@h/db", DialectDetector.Detect("postgres://u:p@h/db"), Dialect.Postgres);
         Check("Host=h;Database=d", DialectDetector.Detect("Host=h;Database=d"), Dialect.Postgres);
+        Check("Server=pg.internal;Port=5432;Database=d", DialectDetector.Detect("Server=pg.internal;Port=5432;Database=d"), Dialect.Postgres);
         Check("mysql://u:p@h/db", DialectDetector.Detect("mysql://u:p@h/db"), Dialect.Mysql);
         Check("mysql2://u:p@h/db", DialectDetector.Detect("mysql2://u:p@h/db"), Dialect.Mysql);
         Check("mariadb://u:p@h/db", DialectDetector.Detect("mariadb://u:p@h/db"), Dialect.Mysql);
         Check("Server=s;Port=3306;Database=d", DialectDetector.Detect("Server=s;Port=3306;Database=d"), Dialect.Mysql);
+        Check("Server=s;AllowPublicKeyRetrieval=True;Database=d", DialectDetector.Detect("Server=s;AllowPublicKeyRetrieval=True;Database=d"), Dialect.Mysql);
         Check("Server=s;Database=d", DialectDetector.Detect("Server=s;Database=d"), Dialect.Mssql);
     }
 

@@ -91,23 +91,49 @@ namespace An5Orm
 
     internal static class DialectDetector
     {
+        private static bool IsSqliteDataSource(string cs)
+        {
+            foreach (var rawPart in (cs ?? "").Split(';'))
+            {
+                var part = rawPart.Trim();
+                var eq = part.IndexOf('=');
+                if (eq <= 0) continue;
+                var key = part.Substring(0, eq).Trim().ToLowerInvariant().Replace(" ", "");
+                if (key == "datasource")
+                {
+                    var val = part.Substring(eq + 1).Trim().Trim('"', '\'');
+                    var qIdx = val.IndexOf('?');
+                    var baseVal = qIdx >= 0 ? val.Substring(0, qIdx) : val;
+                    if (val == ":memory:"
+                        || baseVal.EndsWith(".db")
+                        || baseVal.EndsWith(".sqlite")
+                        || baseVal.EndsWith(".sqlite3"))
+                        return true;
+                }
+            }
+            return false;
+        }
+
         public static Dialect Detect(string connectionString)
         {
             var cs = (connectionString ?? "").Trim().ToLowerInvariant();
-            // SQLite first: `Data Source=app.db` and a bare file path would
-            // otherwise fall through, and a Postgres string never looks like
-            // any of these.
-            if (cs.StartsWith("sqlite:") || cs.StartsWith("file:") || cs == ":memory:"
-                || cs.Contains("data source=") || cs.Contains("datasource=")
-                || cs.EndsWith(".db") || cs.EndsWith(".sqlite") || cs.EndsWith(".sqlite3"))
-                return Dialect.Sqlite;
+            if (cs.Length == 0) return Dialect.Mssql;
             if (cs.StartsWith("mysql://") || cs.StartsWith("mysql2://") || cs.StartsWith("mariadb://"))
                 return Dialect.Mysql;
             if (cs.StartsWith("postgres://") || cs.StartsWith("postgresql://"))
                 return Dialect.Postgres;
+            if (cs.StartsWith("mssql://") || cs.StartsWith("sqlserver://"))
+                return Dialect.Mssql;
+
+            var qIdx = cs.IndexOf('?');
+            var basePath = qIdx >= 0 ? cs.Substring(0, qIdx) : cs;
+            if (cs.StartsWith("sqlite:") || cs.StartsWith("file:") || cs == ":memory:"
+                || basePath.EndsWith(".db") || basePath.EndsWith(".sqlite") || basePath.EndsWith(".sqlite3")
+                || IsSqliteDataSource(cs))
+                return Dialect.Sqlite;
             if (cs.Contains("port=3306") || cs.Contains("allowpublickeyretrieval=") || cs.Contains("allowuservariables="))
                 return Dialect.Mysql;
-            if (cs.Contains("host="))
+            if (cs.Contains("port=5432") || cs.Contains("host="))
                 return Dialect.Postgres;
             return Dialect.Mssql;
         }

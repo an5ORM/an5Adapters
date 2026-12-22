@@ -21,8 +21,14 @@ final class RuntimeSmokeTests: XCTestCase {
 
     func testDialectDetection() {
         XCTAssertEqual(Dialect.detect("Server=db;Database=app"), .mssql)
+        XCTAssertEqual(Dialect.detect("Data Source=sqlhost,1433;Initial Catalog=app"), .mssql)
         XCTAssertEqual(Dialect.detect("postgresql://localhost/app"), .postgres)
+        XCTAssertEqual(Dialect.detect("Host=db.internal;Port=5432;Database=app;SSL Mode=Require"), .postgres)
+        XCTAssertEqual(Dialect.detect("Host=db.internal;Database=app;Username=alice"), .postgres)
         XCTAssertEqual(Dialect.detect("sqlite:///tmp/app.db"), .sqlite)
+        XCTAssertEqual(Dialect.detect("file:./app.db?mode=rwc"), .sqlite)
+        XCTAssertEqual(Dialect.detect("Data Source=./app.db;Mode=ReadWrite"), .sqlite)
+        XCTAssertEqual(Dialect.detect("Data Source=:memory:"), .sqlite)
         XCTAssertEqual(Dialect.detect("/tmp/app.sqlite3"), .sqlite)
         XCTAssertEqual(Dialect.detect(":memory:"), .sqlite)
     }

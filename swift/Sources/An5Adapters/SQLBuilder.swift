@@ -14,19 +14,62 @@ public enum Dialect: String, CaseIterable, Sendable {
     ///
     /// Lower-cased first: a URI scheme is case-insensitive, so `MySQL://` and `mysql://` are
     /// the same connection.
+    private static func isSqliteDataSource(_ lower: String) -> Bool {
+        for rawPart in lower.split(separator: ";") {
+            let part = rawPart.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let eq = part.firstIndex(of: "=") else { continue }
+            let key = part[..<eq]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: " ", with: "")
+            if key == "datasource" {
+                let val = part[part.index(after: eq)...]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                let base = val.split(separator: "?", maxSplits: 1).first.map(String.init) ?? val
+                if val == ":memory:"
+                    || base.hasSuffix(".db")
+                    || base.hasSuffix(".sqlite")
+                    || base.hasSuffix(".sqlite3") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     public static func detect(_ connectionString: String) -> Dialect {
         let value = connectionString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if value.isEmpty { return .mssql }
         if value.hasPrefix("postgres://") || value.hasPrefix("postgresql://") {
             return .postgres
         }
+        if value.hasPrefix("mssql://") || value.hasPrefix("sqlserver://") {
+            return .mssql
+        }
+        let basePath = value.split(separator: "?", maxSplits: 1).first.map(String.init) ?? value
         if value.hasPrefix("sqlite://")
             || value.hasPrefix("sqlite:")
             || value.hasPrefix("file:")
-            || value.hasSuffix(".db")
-            || value.hasSuffix(".sqlite")
-            || value.hasSuffix(".sqlite3")
-            || value == ":memory:" {
+            || basePath.hasSuffix(".db")
+            || basePath.hasSuffix(".sqlite")
+            || basePath.hasSuffix(".sqlite3")
+            || value == ":memory:"
+            || isSqliteDataSource(value) {
             return .sqlite
+        }
+        if value.contains("port=5432")
+            || (value.contains("host=")
+                && (value.contains("username=")
+                    || value.contains("user id=")
+                    || value.contains("uid=")
+                    || value.contains("user=")
+                    || value.contains("sslmode=")
+                    || value.contains("ssl mode=")
+                    || value.contains("dbname=")
+                    || value.contains("database=")
+                    || value.contains("password=")
+                    || value.contains("pwd="))) {
+            return .postgres
         }
         return .mssql
     }
