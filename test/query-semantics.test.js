@@ -5,7 +5,7 @@ try { ({ DatabaseSync } = require('node:sqlite')); } catch (error) {
   if (error.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') throw error;
 }
 const test = (name, fn) => nodeTest(name, { skip: !DatabaseSync && 'SQLite regression tests require Node.js 22.13+' }, fn);
-const { parseWhere, buildHaving } = require('../dist/base/sql.js');
+const { parseWhere, buildHaving, quote, quoteTable } = require('../dist/base/sql.js');
 const { matchWhere, matchHaving } = require('../dist/googlesheets/helpers.js');
 const { SheetsTableClient } = require('../dist/googlesheets/tableClient.js');
 
@@ -680,6 +680,68 @@ test('nested not inherits outer mode insensitive and respects inner mode default
       orderBy: { id: 'asc' },
     });
     assert.deepEqual(keepLowercasePaid.map(r => r.id), [2, 3]);
+  } finally {
+    setAdapterMetadata({});
+    db.close();
+  }
+});
+
+nodeTest('quote and quoteTable normalize cross-dialect quoting, strip dbo on SQLite/MySQL, and escape unsafe inputs', () => {
+  assert.equal(quote('`weird``tbl`', 'postgres'), '"weird`tbl"');
+  assert.equal(quote('"a""b"', 'mssql'), '[a"b]');
+  assert.equal(quote('[a]]b]', 'mysql'), '`a]b`');
+  assert.equal(quote('"', 'postgres'), '""""');
+
+  assert.equal(quoteTable('[dbo].[users]', 'mssql'), '[dbo].[users]');
+  assert.equal(quoteTable('[dbo].[users]', 'postgres'), '"dbo"."users"');
+  assert.equal(quoteTable('[dbo].[users]', 'mysql'), '`users`');
+  assert.equal(quoteTable('[dbo].[users]', 'sqlite'), '[users]');
+  assert.equal(quoteTable('dbo.users', 'mysql'), '`users`');
+  assert.equal(quoteTable('dbo.users', 'sqlite'), '[users]');
+  assert.equal(quoteTable('[main].[Catalog]', 'postgres'), '"main"."Catalog"');
+  assert.equal(quoteTable('[odd].[na.me]', 'postgres'), '"odd"."na.me"');
+  assert.equal(quoteTable('[odd].[na.me]', 'mysql'), '`odd`.`na.me`');
+  assert.equal(quoteTable('"a""b"."c.d"', 'mssql'), '[a"b].[c.d]');
+  assert.equal(quoteTable('[users]; DROP TABLE x--', 'mssql'), '[[users]]; DROP TABLE x--]');
+});
+
+test('AdapterTableClient strips dbo. on SQLite and preserves quoted dotted table names', async () => {
+  const { setAdapterMetadata } = require('../dist/base/metadata.js');
+  const { AdapterTableClient } = require('../dist/an5Adapter.js');
+  const db = new DatabaseSync(':memory:');
+  setAdapterMetadata({
+    modelToTable: {
+      User: '[dbo].[users]',
+      Post: '[dbo].[posts]',
+      Odd: '[odd].[na.me]',
+    },
+    modelFields: {
+      User: { id: { ts: 'number', isId: true }, name: { ts: 'string' } },
+      Post: { id: { ts: 'number', isId: true }, userId: { ts: 'number' }, published: { ts: 'boolean' } },
+    },
+    relationMap: {
+      User: { posts: { modelName: 'Post', relationType: 'many', foreignKey: 'userId', localKey: 'id' } },
+    },
+  });
+  try {
+    db.exec(`CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
+      CREATE TABLE posts (id INTEGER PRIMARY KEY, userId INTEGER, published INTEGER);
+      INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');
+      INSERT INTO posts VALUES (10, 1, 1), (11, 2, 0);`);
+    const engine = { dialect: 'sqlite', exec: async (sql, params) => db.prepare(sql).all(params) };
+    const usersTable = new AdapterTableClient(engine, 'User');
+    const oddTable = new AdapterTableClient(engine, 'Odd');
+
+    assert.equal(usersTable.tableName, '[users]');
+    assert.equal(usersTable.rawTableName, 'users');
+    assert.equal(oddTable.tableName, '[odd].[na.me]');
+    assert.equal(oddTable.rawTableName, 'na.me');
+
+    const matched = await usersTable.findMany({
+      where: { posts: { some: { published: 1 } } },
+      orderBy: { id: 'asc' },
+    });
+    assert.deepEqual(matched.map(r => r.name), ['Alice']);
   } finally {
     setAdapterMetadata({});
     db.close();

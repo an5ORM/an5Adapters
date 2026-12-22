@@ -34,7 +34,18 @@ import {
   type VectorHealthResult,
   type VectorStoreProvider,
 } from './vector';
-import { bindParam, buildHaving, buildOrderBy, parseWhere, quote, sanitizeParamName, type WhereContext } from './base/sql';
+import {
+  bindParam,
+  buildHaving,
+  buildOrderBy,
+  parseWhere,
+  quote,
+  quoteTable,
+  sanitizeParamName,
+  splitQualifiedTableName,
+  unwrapIdentifier,
+  type WhereContext,
+} from './base/sql';
 import {
   decodeVector,
   isVectorField,
@@ -927,10 +938,7 @@ export class AdapterTableClient<T = any> {
   public get dialect(): Dialect { return this.adapter.dialect; }
 
   public get tableName(): string {
-    const t = this.mappedTableName;
-    if (t.startsWith('[') || t.startsWith('"') || t.startsWith('`')) return t;
-    if (t.includes('.')) return t.split('.').map(p => quote(p, this.dialect)).join('.');
-    return quote(t, this.dialect);
+    return quoteTable(this.mappedTableName, this.dialect);
   }
 
   /** The table name this model maps to, before any quoting is applied. */
@@ -956,8 +964,9 @@ export class AdapterTableClient<T = any> {
    * accepts, so the last segment is unwrapped here.
    */
   public get rawTableName(): string {
-    const last = this.mappedTableName.split('.').pop() ?? this.mappedTableName;
-    return last.replace(/^[\s]*[\[\]"`]+|[\[\]"`]+[\s]*$/g, '');
+    const parts = splitQualifiedTableName(this.mappedTableName);
+    const last = parts[parts.length - 1] ?? this.mappedTableName;
+    return unwrapIdentifier(last);
   }
 
   private get nolock(): string {

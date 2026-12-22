@@ -11,34 +11,88 @@ import {
 // ─── Quoting ───────────────────────────────────────────────────────────────────────
 
 function stripWrapping(name: string, left: string, right: string): string {
-  return name.startsWith(left) && name.endsWith(right) ? name.slice(left.length, -right.length) : name;
+  return name.length >= left.length + right.length && name.startsWith(left) && name.endsWith(right)
+    ? name.slice(left.length, name.length - right.length)
+    : name;
+}
+
+/** Unwrap outer SQL quoting delimiters (`[...]`, `"..."`, or `` `...` ``) and unescape doubled closers. */
+export function unwrapIdentifier(name: string): string {
+  const raw = String(name ?? '');
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    return stripWrapping(trimmed, '[', ']').replace(/\]\]/g, ']');
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return stripWrapping(trimmed, '"', '"').replace(/""/g, '"');
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith('`') && trimmed.endsWith('`')) {
+    return stripWrapping(trimmed, '`', '`').replace(/``/g, '`');
+  }
+  return raw;
+}
+
+/** Split a schema-qualified table reference on unquoted `.` separators without cutting quoted names. */
+export function splitQualifiedTableName(name: string): string[] {
+  const input = String(name ?? '').trim();
+  if (!input) return [];
+  const parts: string[] = [];
+  let buf = '';
+  let closing: string | null = null;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (closing !== null) {
+      buf += ch;
+      if (ch === closing) {
+        if (input[i + 1] === closing) {
+          buf += input[++i];
+        } else {
+          closing = null;
+        }
+      }
+    } else if (ch === '[' || ch === '"' || ch === '`') {
+      closing = ch === '[' ? ']' : ch;
+      buf += ch;
+    } else if (ch === '.') {
+      const trimmed = buf.trim();
+      if (trimmed) parts.push(trimmed);
+      buf = '';
+    } else {
+      buf += ch;
+    }
+  }
+  const tail = buf.trim();
+  if (tail) parts.push(tail);
+  return parts;
 }
 
 export function quote(name: string, dialect: Dialect): string {
-  const raw = String(name);
+  const unwrapped = unwrapIdentifier(String(name));
   if (dialect === 'postgres') {
-    const unwrapped = stripWrapping(stripWrapping(raw, '[', ']'), '"', '"');
     return `"${unwrapped.replace(/"/g, '""')}"`;
   }
   if (dialect === 'mysql') {
-    const unwrapped = stripWrapping(stripWrapping(raw, '[', ']'), '`', '`');
     return `\`${unwrapped.replace(/`/g, '``')}\``;
   }
   // mssql / sqlite
-  const unwrapped = stripWrapping(raw, '[', ']');
   return `[${unwrapped.replace(/\]/g, ']]')}]`;
 }
 
-/** Quote a full table reference (may already be quoted, and may contain schema parts). */
+/** Quote a full table reference, re-quoting cross-dialect wrappers and dropping `dbo.` on SQLite/MySQL. */
 export function quoteTable(name: string, dialect: Dialect): string {
-  const raw = String(name);
-  if (raw.startsWith('[') || raw.startsWith('"') || raw.startsWith('`')) return raw;
-  if (raw.includes('.')) {
-    const open = dialect === 'mysql' ? '`' : dialect === 'postgres' ? '"' : '[';
-    const close = open === '[' ? ']' : open;
-    return raw.split('.').map(p => `${open}${p.replace(new RegExp(close.replace(/[[\]]/g, '\\$&'), 'g'), close.repeat(2))}${close}`).join('.');
+  const raw = String(name ?? '');
+  let parts = splitQualifiedTableName(raw);
+  if (
+    (dialect === 'sqlite' || dialect === 'mysql') &&
+    parts.length === 2 &&
+    unwrapIdentifier(parts[0] ?? '').toLowerCase() === 'dbo'
+  ) {
+    parts = parts.slice(1);
   }
-  return quote(raw, dialect);
+  if (parts.length === 0) {
+    return quote(raw, dialect);
+  }
+  return parts.map((part) => quote(part, dialect)).join('.');
 }
 
 export function sanitizeParamName(name: string): string {
