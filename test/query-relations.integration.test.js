@@ -173,6 +173,65 @@ async function runGeneratedMetadataOrientationSuite(target) {
     await db.$disconnect().catch(() => {});
   }
 }
+
+async function runAutoIncrementCreateSuite(target) {
+  const db = createAn5Adapter(target);
+  const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const users = `an5_autoinc_users_${suffix}`;
+  const orders = `an5_autoinc_orders_${suffix}`;
+  const q = name => quote(name, target.dialect);
+  const autoPkDef = {
+    sqlite: `${q('id')} INTEGER PRIMARY KEY AUTOINCREMENT, ${q('name')} TEXT NOT NULL DEFAULT 'anon'`,
+    postgres: `${q('id')} SERIAL PRIMARY KEY, ${q('name')} TEXT NOT NULL DEFAULT 'anon'`,
+    mssql: `${q('id')} INT IDENTITY(1,1) PRIMARY KEY, ${q('name')} NVARCHAR(255) NOT NULL DEFAULT 'anon'`,
+    mysql: `${q('id')} INT AUTO_INCREMENT PRIMARY KEY, ${q('name')} VARCHAR(255) NOT NULL DEFAULT 'anon'`,
+  }[target.dialect];
+  const orderColsDef = {
+    sqlite: `${q('id')} INTEGER PRIMARY KEY AUTOINCREMENT, ${q('userId')} INTEGER NOT NULL, ${q('label')} TEXT NOT NULL`,
+    postgres: `${q('id')} SERIAL PRIMARY KEY, ${q('userId')} INTEGER NOT NULL, ${q('label')} TEXT NOT NULL`,
+    mssql: `${q('id')} INT IDENTITY(1,1) PRIMARY KEY, ${q('userId')} INT NOT NULL, ${q('label')} NVARCHAR(255) NOT NULL`,
+    mysql: `${q('id')} INT AUTO_INCREMENT PRIMARY KEY, ${q('userId')} INT NOT NULL, ${q('label')} VARCHAR(255) NOT NULL`,
+  }[target.dialect];
+  setAdapterMetadata({
+    modelToTable: { User: users, Order: orders },
+    modelFields: {
+      User: { id: { ts: 'number', isId: true }, name: { ts: 'string' } },
+      Order: { id: { ts: 'number', isId: true }, userId: { ts: 'number' }, label: { ts: 'string' } },
+    },
+    relationMap: {
+      User: { orders: { modelName: 'Order', relationType: 'many', foreignKey: 'userId', localKey: 'id' } },
+    },
+  });
+  try {
+    await db.$connect();
+    await db._executeRaw(`CREATE TABLE ${q(users)} (${autoPkDef})`);
+    await db._executeRaw(`CREATE TABLE ${q(orders)} (${orderColsDef})`);
+
+    const userTable = db.table('User');
+    const first = await userTable.create({ data: { name: 'Repeat' } });
+    assert.equal(Number(first.id), 1, `${target.dialect}: first auto-increment id`);
+    assert.equal(first.name, 'Repeat');
+
+    const second = await userTable.create({
+      data: { name: 'Repeat', orders: { create: [{ label: 'order-for-second' }] } },
+      include: { orders: true },
+    });
+    assert.equal(Number(second.id), 2, `${target.dialect}: second identical auto-increment id`);
+    assert.equal(second.name, 'Repeat');
+    assert.equal(second.orders.length, 1);
+    assert.equal(Number(second.orders[0].userId), 2, `${target.dialect}: nested create foreign key`);
+
+    const defaulted = await userTable.create({ data: {} });
+    assert.equal(Number(defaulted.id), 3, `${target.dialect}: empty data default auto-increment id`);
+    assert.equal(defaulted.name, 'anon');
+
+    console.log(`Auto-increment create() suite passed: ${target.dialect}`);
+  } finally {
+    setAdapterMetadata({});
+    for (const table of [orders, users]) await db._executeRaw(`DROP TABLE IF EXISTS ${q(table)}`).catch(() => {});
+    await db.$disconnect().catch(() => {});
+  }
+}
 // A missing optional driver must not fail the run: the publish jobs depend on this
 // one, so an absent SQLite driver used to turn a release into a silent skip — the
 // version was tagged, the PyPI and GitHub Release jobs never ran, and nothing
@@ -184,6 +243,7 @@ const MISSING_DRIVER = /better-sqlite3 package is required/;
     try {
       await run(target);
       await runGeneratedMetadataOrientationSuite(target);
+      await runAutoIncrementCreateSuite(target);
     } catch (error) {
       if (target.dialect === 'sqlite' && MISSING_DRIVER.test(error.message)) {
         console.log(`Query/relation contract skipped for sqlite: ${error.message}`);

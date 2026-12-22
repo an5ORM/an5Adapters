@@ -780,3 +780,164 @@ nodeTest('transformPostgresParams, transformMysqlParams, and substParams preserv
   );
   assert.deepEqual(sheetsResult.values, [42]);
 });
+
+nodeTest('AdapterTableClient.create retrieves DB-generated integer PKs and attaches nested relations on SQLite', async () => {
+  const { setAdapterMetadata } = require('../dist/base/metadata.js');
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`
+      CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT 'anon');
+      CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, userId INTEGER NOT NULL, label TEXT NOT NULL);
+    `);
+    setAdapterMetadata({
+      modelToTable: { User: 'users', Order: 'orders' },
+      modelFields: {
+        User: { id: { ts: 'number', isId: true }, name: { ts: 'string' } },
+        Order: { id: { ts: 'number', isId: true }, userId: { ts: 'number' }, label: { ts: 'string' } },
+      },
+      relationMap: {
+        User: { orders: { modelName: 'Order', relationType: 'many', foreignKey: 'userId', localKey: 'id' } },
+      },
+    });
+    const fakeAdapter = {
+      dialect: 'sqlite',
+      exec: async (query, params) => {
+        const sql = query.replace(/@(\w+)/g, ':$1');
+        const bound = {};
+        if (params) {
+          for (const [k, v] of Object.entries(params)) bound[k] = v === undefined ? null : v;
+        }
+        const stmt = db.prepare(sql);
+        if (/^\s*SELECT\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+          return stmt.all(bound);
+        }
+        stmt.run(bound);
+        return [];
+      },
+      table(model) {
+        return new AdapterTableClient(this, model);
+      },
+    };
+    const users = fakeAdapter.table('User');
+
+    const defaultRow = await users.create({ data: {} });
+    assert.equal(Number(defaultRow.id), 1);
+    assert.equal(defaultRow.name, 'anon');
+
+    const firstDup = await users.create({ data: { name: 'Dup' } });
+    assert.equal(Number(firstDup.id), 2);
+    assert.equal(firstDup.name, 'Dup');
+
+    const secondDup = await users.create({
+      data: { name: 'Dup', orders: { create: [{ label: 'second-order' }] } },
+      include: { orders: true },
+    });
+    assert.equal(Number(secondDup.id), 3);
+    assert.equal(secondDup.name, 'Dup');
+    assert.equal(secondDup.orders.length, 1);
+    assert.equal(Number(secondDup.orders[0].userId), 3);
+
+    const explicitId = await users.create({ data: { id: 99, name: 'Explicit' } });
+    assert.equal(Number(explicitId.id), 99);
+    assert.equal(explicitId.name, 'Explicit');
+  } finally {
+    setAdapterMetadata({});
+    db.close();
+  }
+});
+
+nodeTest('AdapterTableClient.create uses RETURNING *, OUTPUT INSERTED.*, insertId, trigger fallback, and DESC fallback per dialect', async () => {
+  const { setAdapterMetadata } = require('../dist/base/metadata.js');
+  try {
+    setAdapterMetadata({
+      modelToTable: { User: 'users' },
+      modelFields: { User: { id: { ts: 'number', isId: true }, name: { ts: 'string' } } },
+    });
+
+    // PostgreSQL: RETURNING * avoids follow-up SELECT and handles DEFAULT VALUES
+    const pgQueries = [];
+    const pgClient = new AdapterTableClient({
+      dialect: 'postgres',
+      exec: async (query, params) => {
+        pgQueries.push({ query, params });
+        return [{ id: 7, name: params?.c_name ?? 'anon' }];
+      },
+    }, 'User');
+    const pgCreated = await pgClient.create({ data: { name: 'Ada' } });
+    assert.equal(pgCreated.id, 7);
+    assert.equal(pgQueries.length, 1);
+    assert.equal(pgQueries[0].query, 'INSERT INTO "users" ("name") VALUES (@c_name) RETURNING *');
+    await pgClient.create({ data: {} });
+    assert.equal(pgQueries[1].query, 'INSERT INTO "users" DEFAULT VALUES RETURNING *');
+
+    // MSSQL: OUTPUT INSERTED.* succeeds directly, and falls back gracefully on trigger tables
+    const mssqlQueries = [];
+    const mssqlClient = new AdapterTableClient({
+      dialect: 'mssql',
+      exec: async (query) => {
+        mssqlQueries.push(query);
+        if (mssqlQueries.length === 1) return [{ id: 12, name: 'Grace' }];
+        return [{ id: 13, name: 'anon' }];
+      },
+    }, 'User');
+    const mssqlCreated = await mssqlClient.create({ data: { name: 'Grace' } });
+    assert.equal(mssqlCreated.id, 12);
+    assert.equal(mssqlQueries[0], 'INSERT INTO [users] ([name]) OUTPUT INSERTED.* VALUES (@c_name)');
+    await mssqlClient.create({ data: {} });
+    assert.equal(mssqlQueries[1], 'INSERT INTO [users] OUTPUT INSERTED.* DEFAULT VALUES');
+
+    const triggerQueries = [];
+    const mssqlTriggerClient = new AdapterTableClient({
+      dialect: 'mssql',
+      exec: async (query) => {
+        triggerQueries.push(query);
+        if (query.includes('OUTPUT INSERTED.*')) {
+          throw new Error("The target table 'users' of the DML statement cannot have any enabled triggers if the statement contains an OUTPUT clause without an INTO clause.");
+        }
+        if (query.startsWith('SELECT')) {
+          return [{ id: 15, name: 'Triggered' }];
+        }
+        return [];
+      },
+    }, 'User');
+    const triggered = await mssqlTriggerClient.create({ data: { name: 'Triggered' } });
+    assert.equal(triggered.id, 15);
+    assert.equal(triggerQueries[1], 'INSERT INTO [users] ([name]) VALUES (@c_name)');
+    assert.ok(triggerQueries[2].includes('ORDER BY [id] DESC'), triggerQueries[2]);
+
+    // MySQL: uses ResultSetHeader.insertId when non-zero, and `() VALUES ()` for empty data
+    const mysqlQueries = [];
+    const mysqlClient = new AdapterTableClient({
+      dialect: 'mysql',
+      exec: async (query, params) => {
+        mysqlQueries.push({ query, params });
+        if (query.startsWith('INSERT')) {
+          return { insertId: query.includes('() VALUES ()') ? 6 : 5, affectedRows: 1 };
+        }
+        return [{ id: Object.values(params)[0], name: 'Linus' }];
+      },
+    }, 'User');
+    const mysqlCreated = await mysqlClient.create({ data: { name: 'Linus' } });
+    assert.equal(mysqlCreated.id, 5);
+    assert.ok(mysqlQueries[1].query.includes('WHERE `id` = @'), mysqlQueries[1].query);
+    const mysqlEmpty = await mysqlClient.create({ data: {} });
+    assert.equal(mysqlEmpty.id, 6);
+    assert.equal(mysqlQueries[2].query, 'INSERT INTO `users` () VALUES ()');
+
+    // Stub SQLite driver returning [] for non-SELECT inserts: fallback orders DESC by PK
+    const stubQueries = [];
+    const stubClient = new AdapterTableClient({
+      dialect: 'sqlite',
+      exec: async (query) => {
+        stubQueries.push(query);
+        if (query.startsWith('SELECT')) return [{ id: 2, name: 'Dup' }];
+        return [];
+      },
+    }, 'User');
+    const stubRow = await stubClient.create({ data: { name: 'Dup' } });
+    assert.equal(stubRow.id, 2);
+    assert.ok(stubQueries[1].includes('ORDER BY [id] DESC'), stubQueries[1]);
+  } finally {
+    setAdapterMetadata({});
+  }
+});

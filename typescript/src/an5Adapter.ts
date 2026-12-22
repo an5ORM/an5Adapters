@@ -1186,6 +1186,7 @@ export class AdapterTableClient<T = any> {
       if (isStringType && !data[idFieldName]) data[idFieldName] = generateUUID();
     }
 
+    const hasExplicitOrGeneratedId = Boolean(idFieldName && data[idFieldName] !== undefined && data[idFieldName] !== null);
     const cols = Object.keys(data).filter(k => data[k] !== undefined);
     const params: Record<string, any> = {};
     const vals: string[] = [];
@@ -1196,10 +1197,61 @@ export class AdapterTableClient<T = any> {
       vals.push(`@${p}`);
     }
 
-    const query = `INSERT INTO ${this.tableName} (${cols.map(c => quote(c, this.dialect)).join(', ')}) VALUES (${vals.join(', ')})`;
-    await this.doExec(query, params);
+    const quotedCols = cols.map(c => quote(c, this.dialect)).join(', ');
+    const baseInsertSql = cols.length > 0
+      ? `INSERT INTO ${this.tableName} (${quotedCols}) VALUES (${vals.join(', ')})`
+      : this.dialect === 'mysql'
+        ? `INSERT INTO ${this.tableName} () VALUES ()`
+        : `INSERT INTO ${this.tableName} DEFAULT VALUES`;
 
-    const createdRecord = (await this.findFirst({ where: idFieldName ? { [idFieldName]: data[idFieldName] } : data })) as any;
+    let createdRecord: any = null;
+    if (hasExplicitOrGeneratedId) {
+      await this.doExec(baseInsertSql, params);
+      createdRecord = (await this.findFirst({ where: { [idFieldName!]: data[idFieldName!] } })) as any;
+    } else if (this.dialect === 'postgres' || this.dialect === 'sqlite') {
+      const rows = this.decodeVectorFields(await this.doExec<any>(`${baseInsertSql} RETURNING *`, params));
+      if (Array.isArray(rows) && rows.length > 0 && rows[0]) {
+        createdRecord = rows[0];
+      }
+    } else if (this.dialect === 'mssql') {
+      const mssqlInsert = cols.length > 0
+        ? `INSERT INTO ${this.tableName} (${quotedCols}) OUTPUT INSERTED.* VALUES (${vals.join(', ')})`
+        : `INSERT INTO ${this.tableName} OUTPUT INSERTED.* DEFAULT VALUES`;
+      try {
+        const rows = await this.doExec<any>(mssqlInsert, params);
+        if (Array.isArray(rows) && rows.length > 0 && rows[0]) {
+          createdRecord = rows[0];
+        }
+      } catch (err: any) {
+        if (!/OUTPUT clause without an INTO clause/i.test(String(err?.message || ''))) {
+          throw err;
+        }
+        await this.doExec(baseInsertSql, params);
+      }
+    } else if (this.dialect === 'mysql') {
+      const execRes: any = await this.doExec(baseInsertSql, params);
+      const insertId = execRes && !Array.isArray(execRes) ? execRes.insertId : undefined;
+      const hasInsertId = insertId !== undefined && insertId !== null && (typeof insertId === 'bigint' ? insertId !== 0n : Number(insertId) !== 0);
+      if (idFieldName && hasInsertId) {
+        createdRecord = (await this.findFirst({ where: { [idFieldName]: insertId } })) as any;
+      }
+    } else {
+      await this.doExec(baseInsertSql, params);
+    }
+
+    if (!createdRecord) {
+      const fallbackWhere: Record<string, any> = {};
+      for (const col of cols) {
+        const val = data[col];
+        if (val !== undefined && !Buffer.isBuffer(val) && !(val instanceof Uint8Array)) {
+          fallbackWhere[col] = val;
+        }
+      }
+      createdRecord = (await this.findFirst({
+        where: Object.keys(fallbackWhere).length > 0 ? fallbackWhere : undefined,
+        ...(idFieldName ? { orderBy: { [idFieldName]: 'desc' } } : {}),
+      })) as any;
+    }
 
     // Handle nested relation writes
     for (const [relKey, relWrite] of Object.entries(relationWrites)) {
