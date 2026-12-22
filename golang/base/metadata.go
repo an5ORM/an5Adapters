@@ -167,6 +167,124 @@ func ModelHasField(modelName, col string) bool {
 	return false
 }
 
+type fieldMetaEntry struct {
+	name    string
+	isId    bool
+	rawType string
+}
+
+func extractFieldMeta(entry map[string]interface{}) (bool, string) {
+	isId, _ := entry["isId"].(bool)
+	for _, key := range []string{"ts", "sql", "type"} {
+		if s, ok := entry[key].(string); ok && strings.TrimSpace(s) != "" {
+			return isId, s
+		}
+	}
+	return isId, ""
+}
+
+func collectModelFieldMeta(modelName string) []fieldMetaEntry {
+	fields := GetFieldsForModel(modelName)
+	if fields == nil {
+		return nil
+	}
+	var out []fieldMetaEntry
+	switch v := fields.(type) {
+	case map[string]interface{}:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			entry := fieldMetaEntry{name: k}
+			switch ft := v[k].(type) {
+			case string:
+				entry.rawType = ft
+			case map[string]interface{}:
+				entry.isId, entry.rawType = extractFieldMeta(ft)
+			}
+			out = append(out, entry)
+		}
+	case map[string]bool:
+		keys := make([]string, 0, len(v))
+		for k, enabled := range v {
+			if enabled {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			out = append(out, fieldMetaEntry{name: k})
+		}
+	case map[string]string:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			out = append(out, fieldMetaEntry{name: k, rawType: v[k]})
+		}
+	case []map[string]interface{}:
+		for _, item := range v {
+			if n, ok := item["name"].(string); ok && n != "" {
+				isId, rawType := extractFieldMeta(item)
+				out = append(out, fieldMetaEntry{name: n, isId: isId, rawType: rawType})
+			}
+		}
+	case []interface{}:
+		for _, raw := range v {
+			switch item := raw.(type) {
+			case string:
+				if item != "" {
+					out = append(out, fieldMetaEntry{name: item})
+				}
+			case map[string]interface{}:
+				if n, ok := item["name"].(string); ok && n != "" {
+					isId, rawType := extractFieldMeta(item)
+					out = append(out, fieldMetaEntry{name: n, isId: isId, rawType: rawType})
+				}
+			}
+		}
+	case []string:
+		for _, n := range v {
+			if n != "" {
+				out = append(out, fieldMetaEntry{name: n})
+			}
+		}
+	}
+	return out
+}
+
+// ResolveIdField returns the primary-key field name and declared type string for
+// modelName across all registered ModelFields shapes, preferring explicit `isId`
+// markers before falling back to `id` / `*_id` / `*Id` naming conventions.
+func ResolveIdField(modelName string) (string, string) {
+	entries := collectModelFieldMeta(modelName)
+	for _, e := range entries {
+		if e.isId {
+			return e.name, e.rawType
+		}
+	}
+	for _, e := range entries {
+		if e.name == "id" {
+			return e.name, e.rawType
+		}
+	}
+	for _, e := range entries {
+		if strings.EqualFold(e.name, "id") {
+			return e.name, e.rawType
+		}
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.name, "_id") || strings.HasSuffix(e.name, "Id") {
+			return e.name, e.rawType
+		}
+	}
+	return "", ""
+}
+
 // GetRelationsForModel returns the relation map for the given model name (read-only snapshot, case-insensitive fallback).
 func GetRelationsForModel(modelName string) map[string]RelationDef {
 	metaMu.RLock()

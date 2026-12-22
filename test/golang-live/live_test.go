@@ -426,4 +426,96 @@ func runLiveAdapterSuite(t *testing.T, label, connStr string, expectedDialect ba
 	if err != nil || cnt != 4 {
 		t.Fatalf("%s count after tx rollback=%d err=%v", label, cnt, err)
 	}
+
+	// 6. Auto-increment Create(), nested create FK binding, and empty DEFAULT VALUES.
+	autoSuffix := randomHex(6)
+	autoUsers := "an5_go_autoinc_users_" + autoSuffix
+	autoOrders := "an5_go_autoinc_orders_" + autoSuffix
+	qAutoUsers, qAutoOrders := q(autoUsers), q(autoOrders)
+	defer func() {
+		if dialect == base.DialectMssql {
+			_, _ = db.ExecContext(ctx, fmt.Sprintf("IF OBJECT_ID('%s', 'U') IS NOT NULL DROP TABLE %s", autoOrders, qAutoOrders))
+			_, _ = db.ExecContext(ctx, fmt.Sprintf("IF OBJECT_ID('%s', 'U') IS NOT NULL DROP TABLE %s", autoUsers, qAutoUsers))
+		} else {
+			_, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS "+qAutoOrders)
+			_, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS "+qAutoUsers)
+		}
+	}()
+
+	var createAutoUsersSql, createAutoOrdersSql string
+	switch dialect {
+	case base.DialectPostgres:
+		createAutoUsersSql = fmt.Sprintf("CREATE TABLE %s (%s SERIAL PRIMARY KEY, %s TEXT NOT NULL DEFAULT 'anon')", qAutoUsers, q("id"), q("name"))
+		createAutoOrdersSql = fmt.Sprintf("CREATE TABLE %s (%s SERIAL PRIMARY KEY, %s INT NOT NULL, %s TEXT NOT NULL)", qAutoOrders, q("id"), q("userId"), q("label"))
+	case base.DialectMssql:
+		createAutoUsersSql = fmt.Sprintf("CREATE TABLE %s (%s INT IDENTITY(1,1) PRIMARY KEY, %s NVARCHAR(255) NOT NULL DEFAULT 'anon')", qAutoUsers, q("id"), q("name"))
+		createAutoOrdersSql = fmt.Sprintf("CREATE TABLE %s (%s INT IDENTITY(1,1) PRIMARY KEY, %s INT NOT NULL, %s NVARCHAR(255) NOT NULL)", qAutoOrders, q("id"), q("userId"), q("label"))
+	case base.DialectMysql:
+		createAutoUsersSql = fmt.Sprintf("CREATE TABLE %s (%s INT AUTO_INCREMENT PRIMARY KEY, %s VARCHAR(191) NOT NULL DEFAULT 'anon')", qAutoUsers, q("id"), q("name"))
+		createAutoOrdersSql = fmt.Sprintf("CREATE TABLE %s (%s INT AUTO_INCREMENT PRIMARY KEY, %s INT NOT NULL, %s VARCHAR(191) NOT NULL)", qAutoOrders, q("id"), q("userId"), q("label"))
+	}
+	if _, err := db.ExecContext(ctx, createAutoUsersSql); err != nil {
+		t.Fatalf("%s create autoinc users: %v", label, err)
+	}
+	if _, err := db.ExecContext(ctx, createAutoOrdersSql); err != nil {
+		t.Fatalf("%s create autoinc orders: %v", label, err)
+	}
+
+	an5adapters.SetAdapterMetadata(an5adapters.AdapterMetadata{
+		ModelToTable: map[string]string{
+			"AutoUser":  autoUsers,
+			"AutoOrder": autoOrders,
+		},
+		ModelFields: map[string]interface{}{
+			"AutoUser": []interface{}{
+				map[string]interface{}{"name": "id", "ts": "number", "isId": true},
+				map[string]interface{}{"name": "name", "ts": "string"},
+			},
+			"AutoOrder": []interface{}{
+				map[string]interface{}{"name": "id", "ts": "number", "isId": true},
+				map[string]interface{}{"name": "userId", "ts": "number"},
+				map[string]interface{}{"name": "label", "ts": "string"},
+			},
+		},
+		RelationMap: map[string]map[string]an5adapters.RelationDef{
+			"AutoUser": {
+				"orders": {ModelName: "AutoOrder", RelationType: "many", ForeignKey: "userId", LocalKey: "id"},
+			},
+		},
+	})
+
+	autoUserTbl := adapter.Table("AutoUser")
+	firstAuto, err := autoUserTbl.Create(ctx, &an5adapters.CreateArgs{Data: map[string]interface{}{"name": "Repeat"}})
+	if err != nil {
+		t.Fatalf("%s first autoinc create: %v", label, err)
+	}
+	if intVal(firstAuto["id"]) != 1 || strVal(firstAuto["name"]) != "Repeat" {
+		t.Fatalf("%s first autoinc got %#v, want id=1 name=Repeat", label, firstAuto)
+	}
+
+	secondAuto, err := autoUserTbl.Create(ctx, &an5adapters.CreateArgs{
+		Data: map[string]interface{}{
+			"name":   "Repeat",
+			"orders": map[string]interface{}{"create": []map[string]interface{}{{"label": "second-user-order"}}},
+		},
+		Include: map[string]interface{}{"orders": true},
+	})
+	if err != nil {
+		t.Fatalf("%s second autoinc create: %v", label, err)
+	}
+	if intVal(secondAuto["id"]) != 2 {
+		t.Fatalf("%s second autoinc id = %#v, want 2", label, secondAuto)
+	}
+	secondOrders, ok := secondAuto["orders"].([]map[string]interface{})
+	if !ok || len(secondOrders) != 1 || intVal(secondOrders[0]["userId"]) != 2 {
+		t.Fatalf("%s second autoinc orders = %#v, want userId=2", label, secondAuto["orders"])
+	}
+
+	defaultAuto, err := autoUserTbl.Create(ctx, &an5adapters.CreateArgs{Data: map[string]interface{}{}})
+	if err != nil {
+		t.Fatalf("%s empty default autoinc create: %v", label, err)
+	}
+	if intVal(defaultAuto["id"]) != 3 || strVal(defaultAuto["name"]) != "anon" {
+		t.Fatalf("%s empty default autoinc got %#v, want id=3 name=anon", label, defaultAuto)
+	}
 }

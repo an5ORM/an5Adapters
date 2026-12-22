@@ -593,77 +593,159 @@ func splitRelationWrites(modelName string, data map[string]interface{}) (scalars
 	return scalars, rels
 }
 
+func isStringIdType(rawType string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(rawType))
+	if normalized == "" {
+		return false
+	}
+	for _, token := range []string{"string", "uuid", "uniqueidentifier", "nvarchar", "varchar", "text"} {
+		if strings.Contains(normalized, token) {
+			return true
+		}
+	}
+	return false
+}
+
 // Create inserts one map row and returns the created record.
 func (t *TableClient) Create(ctx context.Context, args *CreateArgs) (map[string]interface{}, error) {
-	if args == nil || len(args.Data) == 0 {
-		return nil, fmt.Errorf("create requires at least one field")
+	if args == nil {
+		return nil, fmt.Errorf("create requires CreateArgs")
 	}
 
-	fields, _ := base.GetFieldsForModel(t.TableName).(map[string]interface{})
-	idFieldName := ""
-	if fields != nil {
-		if _, has := fields["id"]; has {
-			idFieldName = "id"
-		} else {
-			for name := range fields {
-				if strings.HasSuffix(name, "_id") || strings.HasSuffix(name, "Id") || strings.ToLower(name) == "id" {
-					idFieldName = name
-					break
-				}
-			}
-		}
-	}
-	if fdef, has := fields[idFieldName]; has && fields != nil {
-		rawType := ""
-		switch ft := fdef.(type) {
-		case string:
-			rawType = ft
-		case map[string]interface{}:
-			for _, key := range []string{"ts", "sql", "type"} {
-				if s, ok := ft[key].(string); ok {
-					rawType = s
-					break
-				}
-			}
-		}
-		normalized := strings.ToLower(rawType)
-		isStringType := normalized == "" || strings.Contains(normalized, "string") || strings.Contains(normalized, "uuid") || strings.Contains(normalized, "uniqueidentifier") || strings.Contains(normalized, "nvarchar") || strings.Contains(normalized, "varchar") || strings.Contains(normalized, "text")
-		if idFieldName != "" && isStringType {
-			if _, present := args.Data[idFieldName]; !present || args.Data[idFieldName] == nil {
-				args.Data[idFieldName] = generateUUID()
-			}
-		}
+	rawData := make(map[string]interface{}, len(args.Data))
+	for k, v := range args.Data {
+		rawData[k] = v
 	}
 
-	data, relationWrites := splitRelationWrites(t.TableName, args.Data)
+	idFieldName, idRawType := base.ResolveIdField(t.TableName)
+	if idFieldName != "" && isStringIdType(idRawType) {
+		if val, present := rawData[idFieldName]; !present || val == nil || val == "" {
+			rawData[idFieldName] = generateUUID()
+		}
+	}
+	hasExplicitOrGeneratedId := idFieldName != "" && rawData[idFieldName] != nil
+
+	data, relationWrites := splitRelationWrites(t.TableName, rawData)
 	data = t.encodeVectorFields(data)
+
+	scalarKeys := make([]string, 0, len(data))
+	for k, v := range data {
+		if k == idFieldName && v == nil {
+			continue
+		}
+		scalarKeys = append(scalarKeys, k)
+	}
+	sort.Strings(scalarKeys)
 
 	var cols []string
 	var vals []string
 	var values []interface{}
-	for col, val := range data {
+	for _, col := range scalarKeys {
 		cols = append(cols, base.QuoteIdentifier(col, t.Adapter.Dialect))
 		vals = append(vals, placeholder(t.Adapter.Dialect, len(values)+1))
-		values = append(values, val)
+		values = append(values, data[col])
 	}
 
+	var baseInsertSql string
 	if len(cols) > 0 {
-		query := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)",
+		baseInsertSql = fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)",
 			t.quotedTable(), strings.Join(cols, ", "), strings.Join(vals, ", "))
-		if _, err := t.Adapter.ExecuteRaw(ctx, query, values...); err != nil {
+	} else if t.Adapter.Dialect == base.DialectMysql {
+		baseInsertSql = fmt.Sprintf("INSERT INTO %s () VALUES ()", t.quotedTable())
+	} else {
+		baseInsertSql = fmt.Sprintf("INSERT INTO %s DEFAULT VALUES", t.quotedTable())
+	}
+
+	var created map[string]interface{}
+	var err error
+	if hasExplicitOrGeneratedId {
+		if _, err = t.Adapter.ExecuteRaw(ctx, baseInsertSql, values...); err != nil {
 			return nil, err
+		}
+		created, err = t.FindFirst(ctx, &FindManyArgs{
+			Where: map[string]interface{}{idFieldName: rawData[idFieldName]},
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		switch t.Adapter.Dialect {
+		case base.DialectPostgres, base.DialectSqlite:
+			rows, qErr := t.Adapter.QueryRaw(ctx, baseInsertSql+" RETURNING *", values...)
+			if qErr != nil {
+				return nil, qErr
+			}
+			if len(rows) > 0 && rows[0] != nil {
+				created = t.decodeVectorRows(rows[:1])[0]
+			}
+		case base.DialectMssql:
+			mssqlInsert := fmt.Sprintf("INSERT INTO %s (%s) OUTPUT INSERTED.* VALUES (%s)",
+				t.quotedTable(), strings.Join(cols, ", "), strings.Join(vals, ", "))
+			if len(cols) == 0 {
+				mssqlInsert = fmt.Sprintf("INSERT INTO %s OUTPUT INSERTED.* DEFAULT VALUES", t.quotedTable())
+			}
+			rows, qErr := t.Adapter.QueryRaw(ctx, mssqlInsert, values...)
+			if qErr != nil {
+				if !strings.Contains(strings.ToLower(qErr.Error()), "output clause without an into clause") {
+					return nil, qErr
+				}
+				if _, execErr := t.Adapter.ExecuteRaw(ctx, baseInsertSql, values...); execErr != nil {
+					return nil, execErr
+				}
+			} else if len(rows) > 0 && rows[0] != nil {
+				created = rows[0]
+			}
+		case base.DialectMysql:
+			if t.Adapter.DB == nil {
+				return nil, fmt.Errorf("database connection is nil")
+			}
+			res, execErr := t.Adapter.DB.ExecContext(ctx, baseInsertSql, values...)
+			if execErr != nil {
+				return nil, execErr
+			}
+			if lastID, idErr := res.LastInsertId(); idErr == nil && lastID != 0 && idFieldName != "" {
+				created, err = t.FindFirst(ctx, &FindManyArgs{
+					Where: map[string]interface{}{idFieldName: lastID},
+				})
+				if err != nil {
+					return nil, err
+				}
+			}
+		default:
+			if _, execErr := t.Adapter.ExecuteRaw(ctx, baseInsertSql, values...); execErr != nil {
+				return nil, execErr
+			}
+		}
+
+		if created == nil {
+			fallbackWhere := map[string]interface{}{}
+			for _, col := range scalarKeys {
+				val := data[col]
+				if _, isBytes := val.([]byte); isBytes {
+					continue
+				}
+				fallbackWhere[col] = val
+			}
+			var whereArg interface{}
+			if len(fallbackWhere) > 0 {
+				whereArg = fallbackWhere
+			}
+			var orderBy interface{}
+			if idFieldName != "" {
+				orderBy = map[string]interface{}{idFieldName: "desc"}
+			}
+			created, err = t.FindFirst(ctx, &FindManyArgs{
+				Where:   whereArg,
+				OrderBy: orderBy,
+			})
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
-	where := map[string]interface{}{}
-	if idFieldName != "" && args.Data[idFieldName] != nil {
-		where[idFieldName] = args.Data[idFieldName]
-	} else {
-		where = data
-	}
-	created, err := t.FindFirst(ctx, &FindManyArgs{Where: where})
-	if err != nil || created == nil {
-		return data, err
+	if created == nil {
+		created = data
 	}
 
 	for relKey, relWrite := range relationWrites {

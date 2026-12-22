@@ -18,11 +18,18 @@ type recordedQuery struct {
 	args []interface{}
 }
 
+type mockExecResult int64
+
+func (r mockExecResult) LastInsertId() (int64, error) { return int64(r), nil }
+func (r mockExecResult) RowsAffected() (int64, error) { return 1, nil }
+
 type recordingDriverState struct {
-	mu      sync.Mutex
-	queries []recordedQuery
-	execs   []recordedQuery
-	queryFn func(query string, args []driver.NamedValue) (cols []string, rows [][]driver.Value)
+	mu         sync.Mutex
+	queries    []recordedQuery
+	execs      []recordedQuery
+	queryFn    func(query string, args []driver.NamedValue) (cols []string, rows [][]driver.Value)
+	queryErrFn func(query string) error
+	execFn     func(query string, args []driver.NamedValue) (driver.Result, error)
 }
 
 var mockDriverStates = map[string]*recordingDriverState{}
@@ -55,7 +62,13 @@ func (c *mockConn) QueryContext(_ context.Context, query string, args []driver.N
 	st.mu.Lock()
 	st.queries = append(st.queries, recordedQuery{sql: query, args: vals})
 	fn := st.queryFn
+	errFn := st.queryErrFn
 	st.mu.Unlock()
+	if errFn != nil {
+		if err := errFn(query); err != nil {
+			return nil, err
+		}
+	}
 	if fn != nil {
 		cols, rows := fn(query, args)
 		return &mockRows{cols: cols, rows: rows}, nil
@@ -71,7 +84,11 @@ func (c *mockConn) ExecContext(_ context.Context, query string, args []driver.Na
 	}
 	st.mu.Lock()
 	st.execs = append(st.execs, recordedQuery{sql: query, args: vals})
+	execFn := st.execFn
 	st.mu.Unlock()
+	if execFn != nil {
+		return execFn(query, args)
+	}
 	return driver.RowsAffected(1), nil
 }
 
@@ -530,3 +547,161 @@ func TestIncludePaginationFilteredCountAndSelectPreservation(t *testing.T) {
 		t.Fatal("expected error for unknown _count relation")
 	}
 }
+
+func TestResolveIdFieldAndAutoIncrementCreate(t *testing.T) {
+	defer func() { an5adapters.SetAdapterMetadata(an5adapters.AdapterMetadata{}) }()
+	an5adapters.SetAdapterMetadata(an5adapters.AdapterMetadata{
+		ModelToTable: map[string]string{"User": "users", "Order": "orders", "Custom": "customs"},
+		ModelFields: map[string]interface{}{
+			"Custom": map[string]interface{}{
+				"ownerId": map[string]interface{}{"ts": "string"},
+				"key":     map[string]interface{}{"ts": "string", "isId": true},
+			},
+			"User": []interface{}{
+				map[string]interface{}{"name": "id", "ts": "number", "isId": true},
+				map[string]interface{}{"name": "name", "ts": "string"},
+			},
+			"Order": []interface{}{
+				map[string]interface{}{"name": "id", "ts": "number", "isId": true},
+				map[string]interface{}{"name": "userId", "ts": "number"},
+				map[string]interface{}{"name": "label", "ts": "string"},
+			},
+		},
+		RelationMap: map[string]map[string]an5adapters.RelationDef{
+			"User": {
+				"orders": {ModelName: "Order", RelationType: "many", ForeignKey: "userId", LocalKey: "id"},
+			},
+		},
+	})
+
+	if name, typ := base.ResolveIdField("Custom"); name != "key" || typ != "string" {
+		t.Fatalf("ResolveIdField(Custom) = (%q, %q), want (key, string)", name, typ)
+	}
+	if name, typ := base.ResolveIdField("User"); name != "id" || typ != "number" {
+		t.Fatalf("ResolveIdField(User) = (%q, %q), want (id, number)", name, typ)
+	}
+
+	ctx := context.Background()
+
+	// PostgreSQL: RETURNING * + nested child write + empty DEFAULT VALUES (does not mutate caller map)
+	pgAdapter, pgState := openMockAdapter(t, "autoinc-pg", "postgres://u:p@localhost:5432/db", func(query string, _ []driver.NamedValue) ([]string, [][]driver.Value) {
+		switch {
+		case strings.Contains(query, `"users"`) && strings.Contains(query, "RETURNING *") && strings.Contains(query, "DEFAULT VALUES"):
+			return []string{"id", "name"}, [][]driver.Value{{int64(3), "anon"}}
+		case strings.Contains(query, `"users"`) && strings.Contains(query, "RETURNING *"):
+			return []string{"id", "name"}, [][]driver.Value{{int64(2), "Repeat"}}
+		case strings.Contains(query, `"orders"`) && strings.Contains(query, "RETURNING *"):
+			return []string{"id", "userId", "label"}, [][]driver.Value{{int64(10), int64(2), "second-order"}}
+		case strings.Contains(query, `FROM "orders"`):
+			return []string{"id", "userId", "label"}, [][]driver.Value{{int64(10), int64(2), "second-order"}}
+		default:
+			return []string{"id"}, nil
+		}
+	})
+	inputData := map[string]interface{}{
+		"name":   "Repeat",
+		"orders": map[string]interface{}{"create": []map[string]interface{}{{"label": "second-order"}}},
+	}
+	pgUser, err := pgAdapter.Table("User").Create(ctx, &an5adapters.CreateArgs{
+		Data:    inputData,
+		Include: map[string]interface{}{"orders": true},
+	})
+	if err != nil {
+		t.Fatalf("postgres autoinc Create failed: %v", err)
+	}
+	if pgUser["id"] != int64(2) {
+		t.Fatalf("postgres autoinc id = %#v, want 2", pgUser["id"])
+	}
+	if _, mutated := inputData["id"]; mutated {
+		t.Fatal("Create must not mutate caller input map")
+	}
+	pgDefault, err := pgAdapter.Table("User").Create(ctx, &an5adapters.CreateArgs{Data: map[string]interface{}{}})
+	if err != nil || pgDefault["id"] != int64(3) || pgDefault["name"] != "anon" {
+		t.Fatalf("postgres empty DEFAULT VALUES = %#v, err=%v", pgDefault, err)
+	}
+	if !strings.Contains(pgState.queries[0].sql, `INSERT INTO "users" ("name") VALUES ($1) RETURNING *`) {
+		t.Fatalf("unexpected postgres RETURNING SQL: %s", pgState.queries[0].sql)
+	}
+	if len(pgState.queries) < 2 || len(pgState.queries[1].args) < 2 || pgState.queries[1].args[1] != int64(2) && pgState.queries[1].args[0] != int64(2) {
+		t.Fatalf("expected child insert to bind parent id 2, got args=%#v", pgState.queries[1])
+	}
+
+	// MSSQL: OUTPUT INSERTED.* and trigger fallback -> INSERT + DESC fallback
+	mssqlAdapter, mssqlState := openMockAdapter(t, "autoinc-mssql", "Server=localhost;Database=app;", func(query string, _ []driver.NamedValue) ([]string, [][]driver.Value) {
+		if strings.Contains(query, "OUTPUT INSERTED.*") {
+			return []string{"id", "name"}, [][]driver.Value{{int64(12), "Grace"}}
+		}
+		return []string{"id"}, nil
+	})
+	mssqlUser, err := mssqlAdapter.Table("User").Create(ctx, &an5adapters.CreateArgs{Data: map[string]interface{}{"name": "Grace"}})
+	if err != nil || mssqlUser["id"] != int64(12) {
+		t.Fatalf("mssql OUTPUT INSERTED Create = %#v, err=%v", mssqlUser, err)
+	}
+	if !strings.Contains(mssqlState.queries[0].sql, "OUTPUT INSERTED.* VALUES (@p1)") {
+		t.Fatalf("unexpected mssql OUTPUT INSERTED sql: %s", mssqlState.queries[0].sql)
+	}
+
+	mssqlTriggerAdapter, mssqlTriggerState := openMockAdapter(t, "autoinc-mssql-trigger", "Server=localhost;Database=app;", func(query string, _ []driver.NamedValue) ([]string, [][]driver.Value) {
+		if strings.HasPrefix(query, "SELECT") {
+			return []string{"id", "name"}, [][]driver.Value{{int64(15), "Triggered"}}
+		}
+		return []string{"id"}, nil
+	})
+	mssqlTriggerState.queryErrFn = func(query string) error {
+		if strings.Contains(query, "OUTPUT INSERTED.*") {
+			return contextError("The target table 'users' of the DML statement cannot have any enabled triggers if the statement contains an OUTPUT clause without an INTO clause.")
+		}
+		return nil
+	}
+	triggered, err := mssqlTriggerAdapter.Table("User").Create(ctx, &an5adapters.CreateArgs{Data: map[string]interface{}{"name": "Triggered"}})
+	if err != nil || triggered["id"] != int64(15) {
+		t.Fatalf("mssql trigger fallback Create = %#v, err=%v", triggered, err)
+	}
+	if len(mssqlTriggerState.execs) != 1 || mssqlTriggerState.execs[0].sql != "INSERT INTO [users] ([name]) VALUES (@p1)" {
+		t.Fatalf("unexpected mssql fallback execs: %#v", mssqlTriggerState.execs)
+	}
+	if len(mssqlTriggerState.queries) < 2 || !strings.Contains(mssqlTriggerState.queries[1].sql, "ORDER BY [id] DESC") {
+		t.Fatalf("expected mssql fallback SELECT to order DESC by id: %#v", mssqlTriggerState.queries)
+	}
+
+	// MySQL: LastInsertId() lookup and () VALUES () for empty Data
+	mysqlAdapter, mysqlState := openMockAdapter(t, "autoinc-mysql", "mysql://root:pass@localhost:3306/app", func(query string, args []driver.NamedValue) ([]string, [][]driver.Value) {
+		return []string{"id", "name"}, [][]driver.Value{{args[0].Value, "Linus"}}
+	})
+	mysqlState.execFn = func(query string, _ []driver.NamedValue) (driver.Result, error) {
+		if strings.Contains(query, "() VALUES ()") {
+			return mockExecResult(6), nil
+		}
+		return mockExecResult(5), nil
+	}
+	mysqlUser, err := mysqlAdapter.Table("User").Create(ctx, &an5adapters.CreateArgs{Data: map[string]interface{}{"name": "Linus"}})
+	if err != nil || mysqlUser["id"] != int64(5) {
+		t.Fatalf("mysql LastInsertId Create = %#v, err=%v", mysqlUser, err)
+	}
+	mysqlEmpty, err := mysqlAdapter.Table("User").Create(ctx, &an5adapters.CreateArgs{Data: map[string]interface{}{}})
+	if err != nil || mysqlEmpty["id"] != int64(6) {
+		t.Fatalf("mysql empty Create = %#v, err=%v", mysqlEmpty, err)
+	}
+	if mysqlState.execs[1].sql != "INSERT INTO `users` () VALUES ()" {
+		t.Fatalf("unexpected mysql empty insert sql: %s", mysqlState.execs[1].sql)
+	}
+
+	// SQLite stub returning empty rows on INSERT ... RETURNING * -> falls back with ORDER BY id DESC
+	sqliteStub, sqliteState := openMockAdapter(t, "autoinc-sqlite-stub", "sqlite://test.db", func(query string, _ []driver.NamedValue) ([]string, [][]driver.Value) {
+		if strings.HasPrefix(query, "SELECT") {
+			return []string{"id", "name"}, [][]driver.Value{{int64(2), "Dup"}}
+		}
+		return []string{"id"}, nil
+	})
+	sqliteUser, err := sqliteStub.Table("User").Create(ctx, &an5adapters.CreateArgs{Data: map[string]interface{}{"name": "Dup"}})
+	if err != nil || sqliteUser["id"] != int64(2) {
+		t.Fatalf("sqlite stub fallback Create = %#v, err=%v", sqliteUser, err)
+	}
+	if len(sqliteState.queries) < 2 || !strings.Contains(sqliteState.queries[1].sql, `ORDER BY "id" DESC`) {
+		t.Fatalf("expected sqlite fallback SELECT to order DESC by id: %#v", sqliteState.queries)
+	}
+}
+
+type contextError string
+
+func (e contextError) Error() string { return string(e) }
