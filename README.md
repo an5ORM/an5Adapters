@@ -62,15 +62,15 @@ The crate is driver-agnostic — it depends on `sqlx` with `any`, so the app ena
 
 `java/` is a Maven module with **no dependencies**: the adapter speaks JDBC through
 `java.sql`, so the app picks the driver it already has — `org.xerial:sqlite-jdbc`,
-`org.postgresql:postgresql` or `com.microsoft.sqlserver:mssql-jdbc`. That is what lets one
-runtime serve all three engines and what keeps it usable on Android, where an adapter that
-dragged in three drivers would not fit.
+`org.postgresql:postgresql`, `com.mysql:mysql-connector-j`, or `com.microsoft.sqlserver:mssql-jdbc`. That is what lets one
+runtime serve all four engines and what keeps it usable on Android, where an adapter that
+dragged in four drivers would not fit.
 
 ```xml
 <dependency>
   <groupId>io.github.an5orm</groupId>
   <artifactId>an5-adapters-java</artifactId>
-  <version>0.2.14</version>
+  <version>0.3.2</version>
 </dependency>
 ```
 
@@ -93,7 +93,7 @@ rather than reimplementing it, so the dialect rules and the where builder exist 
 
 ```kotlin
 dependencies {
-    implementation("io.github.an5orm:an5-adapters-kotlin:0.2.14")
+    implementation("io.github.an5orm:an5-adapters-kotlin:0.3.2")
 }
 ```
 
@@ -117,7 +117,7 @@ input. It needs the repository secrets `MAVEN_CENTRAL_USERNAME` and `MAVEN_CENTR
 ### Swift
 
 ```swift
-.package(url: "https://github.com/an5ORM/an5Adapters.git", from: "0.2.14")
+.package(url: "https://github.com/an5ORM/an5Adapters.git", from: "0.3.2")
 ```
 
 A SwiftPM package that links the **system** SQLite — the database every Apple platform
