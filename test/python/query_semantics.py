@@ -550,6 +550,145 @@ class QuerySemantics(unittest.TestCase):
         finally:
             db.close()
 
+    def test_auto_increment_create_sqlite_and_dialect_contracts(self):
+        from table_client import AdapterTableClient  # noqa: E402
+        from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE  # noqa: E402
+
+        set_adapter_metadata(
+            {
+                "model_to_table": {"User": "users", "Order": "orders"},
+                "model_fields": {
+                    "User": [
+                        {"name": "id", "type": "number", "isId": True},
+                        {"name": "name", "type": "string"},
+                    ],
+                    "Order": [
+                        {"name": "id", "type": "number", "isId": True},
+                        {"name": "userId", "type": "number"},
+                        {"name": "label", "type": "string"},
+                    ],
+                },
+                "relation_map": {
+                    "User": {
+                        "orders": {
+                            "modelName": "Order",
+                            "relationType": "many",
+                            "foreignKey": "userId",
+                            "localKey": "id",
+                        }
+                    }
+                },
+            }
+        )
+        try:
+            db = create_an5_adapter(":memory:")
+            try:
+                db.execute('CREATE TABLE "users" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "name" TEXT NOT NULL DEFAULT \'anon\')')
+                db.execute('CREATE TABLE "orders" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "userId" INTEGER NOT NULL, "label" TEXT NOT NULL)')
+
+                defaulted = db.table("User").create({})
+                self.assertEqual(defaulted["id"], 1)
+                self.assertEqual(defaulted["name"], "anon")
+
+                first_dup = db.table("User").create({"name": "Repeat"})
+                self.assertEqual(first_dup["id"], 2)
+
+                second_dup = db.table("User").create(
+                    {"name": "Repeat", "orders": {"create": [{"label": "second-order"}]}},
+                    include={"orders": True},
+                )
+                self.assertEqual(second_dup["id"], 3)
+                self.assertEqual(len(second_dup["orders"]), 1)
+                self.assertEqual(second_dup["orders"][0]["userId"], 3)
+
+                explicit = db.table("User").create({"id": 99, "name": "Explicit"})
+                self.assertEqual(explicit["id"], 99)
+            finally:
+                db.close()
+
+            class FakeAdapter:
+                def __init__(self, dialect, exec_fn=None, execute_fn=None, insert_fn=None):
+                    self._dialect = dialect
+                    self.queries = []
+                    self.executes = []
+                    self._exec_fn = exec_fn
+                    self._execute_fn = execute_fn
+                    self._insert_fn = insert_fn
+
+                def exec(self, query, params=None):
+                    self.queries.append((query, list(params or [])))
+                    if self._exec_fn:
+                        return self._exec_fn(query, params or [])
+                    return []
+
+                def execute(self, query, params=None):
+                    self.executes.append((query, list(params or [])))
+                    if self._execute_fn:
+                        return self._execute_fn(query, params or [])
+                    return 1
+
+                def _execute_insert(self, query, params=None):
+                    self.executes.append((query, list(params or [])))
+                    if self._insert_fn:
+                        return self._insert_fn(query, params or [])
+                    return None
+
+                def table(self, model_name):
+                    return AdapterTableClient(self, model_name)
+
+            pg = FakeAdapter(
+                DIALECT_POSTGRES,
+                exec_fn=lambda q, p: [{"id": 7, "name": p[0] if p else "anon"}],
+            )
+            pg_created = pg.table("User").create({"name": "Ada"})
+            self.assertEqual(pg_created["id"], 7)
+            self.assertEqual(pg.queries[0][0], 'INSERT INTO "users" ("name") VALUES (%s) RETURNING *')
+            pg.table("User").create({})
+            self.assertEqual(pg.queries[1][0], 'INSERT INTO "users" DEFAULT VALUES RETURNING *')
+
+            def mssql_trigger_exec(q, _p):
+                if "OUTPUT INSERTED.*" in q:
+                    raise RuntimeError(
+                        "The target table 'users' of the DML statement cannot have any enabled triggers "
+                        "if the statement contains an OUTPUT clause without an INTO clause."
+                    )
+                if q.startswith("SELECT"):
+                    return [{"id": 15, "name": "Triggered"}]
+                return []
+
+            ms_ok = FakeAdapter(
+                DIALECT_MSSQL,
+                exec_fn=lambda q, _p: [{"id": 12, "name": "Grace"}],
+            )
+            self.assertEqual(ms_ok.table("User").create({"name": "Grace"})["id"], 12)
+            self.assertEqual(ms_ok.queries[0][0], "INSERT INTO [users] ([name]) OUTPUT INSERTED.* VALUES (?)")
+            ms_ok.table("User").create({})
+            self.assertEqual(ms_ok.queries[1][0], "INSERT INTO [users] OUTPUT INSERTED.* DEFAULT VALUES")
+
+            ms_trig = FakeAdapter(DIALECT_MSSQL, exec_fn=mssql_trigger_exec)
+            self.assertEqual(ms_trig.table("User").create({"name": "Triggered"})["id"], 15)
+            self.assertEqual(ms_trig.executes[0][0], "INSERT INTO [users] ([name]) VALUES (?)")
+            self.assertIn("ORDER BY [id] DESC", ms_trig.queries[1][0])
+
+            mysql = FakeAdapter(
+                DIALECT_MYSQL,
+                insert_fn=lambda q, _p: 6 if "() VALUES ()" in q else 5,
+                exec_fn=lambda _q, p: [{"id": p[0], "name": "Linus"}],
+            )
+            self.assertEqual(mysql.table("User").create({"name": "Linus"})["id"], 5)
+            self.assertEqual(mysql.executes[0][0], "INSERT INTO `users` (`name`) VALUES (%s)")
+            self.assertEqual(mysql.table("User").create({})["id"], 6)
+            self.assertEqual(mysql.executes[1][0], "INSERT INTO `users` () VALUES ()")
+
+            stub = FakeAdapter(
+                DIALECT_SQLITE,
+                exec_fn=lambda q, _p: [{"id": 2, "name": "Dup"}] if q.startswith("SELECT") else [],
+            )
+            self.assertEqual(stub.table("User").create({"name": "Dup"})["id"], 2)
+            self.assertIn('ORDER BY "id" DESC', stub.queries[1][0])
+        finally:
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()

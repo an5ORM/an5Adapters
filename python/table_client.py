@@ -682,11 +682,45 @@ class AdapterTableClient(Generic[T]):
         rows = self._adapter.exec(query, list(params.values()))
         return int(rows[0]["cnt"]) if rows else 0
 
+    def _resolve_id_field(self) -> Optional[Dict[str, Any]]:
+        fields = [f for f in self._fields if isinstance(f, dict) and f.get("name")]
+        explicit = next((f for f in fields if f.get("isId")), None)
+        if explicit is not None:
+            return explicit
+        exact_id = next((f for f in fields if f["name"] == "id"), None)
+        if exact_id is not None:
+            return exact_id
+        lower_id = next((f for f in fields if f["name"].lower() == "id"), None)
+        if lower_id is not None:
+            return lower_id
+        return next(
+            (f for f in fields if f["name"].endswith("_id") or f["name"].endswith("Id")),
+            None,
+        )
+
+    @staticmethod
+    def _is_string_id_field(id_field: Dict[str, Any]) -> bool:
+        raw_type = str(
+            id_field.get("type")
+            or id_field.get("ts")
+            or id_field.get("py")
+            or id_field.get("sql")
+            or ""
+        ).strip().lower()
+        if not raw_type:
+            return False
+        return any(
+            token in raw_type
+            for token in ("string", "str", "uuid", "uniqueidentifier", "nvarchar", "varchar", "text")
+        )
+
     def create(self, data: Any, include=None, select=None) -> T:
-        id_field = next((f for f in self._fields if f.get("isId")), None)
+        id_field = self._resolve_id_field()
+        id_name = id_field["name"] if id_field else None
         data = _normalize_write_data(self._model, data)
-        if id_field and id_field["name"] not in data:
-            data = {**data, id_field["name"]: str(uuid.uuid4())}
+        if id_field and id_name and self._is_string_id_field(id_field) and not data.get(id_name):
+            data = {**data, id_name: str(uuid.uuid4())}
+        has_explicit_or_generated_id = bool(id_name and data.get(id_name) is not None)
 
         select = _resolve_select(self._model, select)
         include = _resolve_include(self._model, include)
@@ -695,15 +729,56 @@ class AdapterTableClient(Generic[T]):
 
         cols = [k for k, v in data.items() if v is not None]
         values = [data[c] for c in cols]
-        placeholders = ", ".join(["%s" if self._dialect in (DIALECT_POSTGRES, DIALECT_MYSQL) else "?"] * len(cols))
+        ph = "%s" if self._dialect in (DIALECT_POSTGRES, DIALECT_MYSQL) else "?"
+        placeholders = ", ".join([ph] * len(cols))
         col_list = ", ".join(_quote(c, self._dialect) for c in cols)
-        query = f"INSERT INTO {self._table_sql} ({col_list}) VALUES ({placeholders})"
-        self._adapter.execute(query, values)
-
-        if id_field:
-            created = self.find_first(where={id_field["name"]: data[id_field["name"]]}) or data
+        if cols:
+            base_insert_sql = f"INSERT INTO {self._table_sql} ({col_list}) VALUES ({placeholders})"
+        elif self._dialect == DIALECT_MYSQL:
+            base_insert_sql = f"INSERT INTO {self._table_sql} () VALUES ()"
         else:
-            created = data
+            base_insert_sql = f"INSERT INTO {self._table_sql} DEFAULT VALUES"
+
+        created = None
+        if has_explicit_or_generated_id:
+            self._adapter.execute(base_insert_sql, values)
+            created = self.find_first(where={id_name: data[id_name]}) or data
+        else:
+            if self._dialect in (DIALECT_POSTGRES, DIALECT_SQLITE):
+                rows = self._decode_vector_fields(self._adapter.exec(f"{base_insert_sql} RETURNING *", values))
+                created = rows[0] if rows else None
+            elif self._dialect == DIALECT_MSSQL:
+                mssql_insert = (
+                    f"INSERT INTO {self._table_sql} ({col_list}) OUTPUT INSERTED.* VALUES ({placeholders})"
+                    if cols
+                    else f"INSERT INTO {self._table_sql} OUTPUT INSERTED.* DEFAULT VALUES"
+                )
+                try:
+                    rows = self._adapter.exec(mssql_insert, values)
+                    created = rows[0] if rows else None
+                except Exception as err:
+                    if "output clause without an into clause" not in str(err).lower():
+                        raise
+                    self._adapter.execute(base_insert_sql, values)
+            elif self._dialect == DIALECT_MYSQL:
+                if hasattr(self._adapter, "_execute_insert"):
+                    last_id = self._adapter._execute_insert(base_insert_sql, values)
+                else:
+                    self._adapter.execute(base_insert_sql, values)
+                    last_id = None
+                if id_name and last_id is not None and last_id != 0:
+                    created = self.find_first(where={id_name: last_id})
+            else:
+                self._adapter.execute(base_insert_sql, values)
+
+            if created is None:
+                fallback_where = {
+                    c: data[c]
+                    for c in cols
+                    if not isinstance(data[c], (bytes, bytearray, memoryview))
+                }
+                order_by = {id_name: "desc"} if id_name else None
+                created = self.find_first(where=fallback_where or None, order_by=order_by) or data
 
         # Handle nested relation writes
         relations = get_relations_for_model(self._model)

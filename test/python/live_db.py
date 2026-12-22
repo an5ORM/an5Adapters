@@ -168,6 +168,68 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
             pass
         if users.count() != 4:
             raise AssertionError(f"{label}: expected count 4 after tx rollback, got {users.count()}")
+
+        # 6. Auto-increment Create(), nested create FK binding, and empty DEFAULT VALUES.
+        auto_suffix = uuid.uuid4().hex[:12]
+        auto_users_tbl = f"an5_py_autoinc_users_{auto_suffix}"
+        auto_orders_tbl = f"an5_py_autoinc_orders_{auto_suffix}"
+        q_auto_users, q_auto_orders = q(auto_users_tbl), q(auto_orders_tbl)
+        try:
+            if expected_dialect == DIALECT_POSTGRES:
+                adapter.execute_raw(f"CREATE TABLE {q_auto_users} ({q('id')} SERIAL PRIMARY KEY, {q('name')} TEXT NOT NULL DEFAULT 'anon')")
+                adapter.execute_raw(f"CREATE TABLE {q_auto_orders} ({q('id')} SERIAL PRIMARY KEY, {q('userId')} INT NOT NULL, {q('label')} TEXT NOT NULL)")
+            elif expected_dialect == DIALECT_MSSQL:
+                adapter.execute_raw(f"CREATE TABLE {q_auto_users} ({q('id')} INT IDENTITY(1,1) PRIMARY KEY, {q('name')} NVARCHAR(255) NOT NULL DEFAULT 'anon')")
+                adapter.execute_raw(f"CREATE TABLE {q_auto_orders} ({q('id')} INT IDENTITY(1,1) PRIMARY KEY, {q('userId')} INT NOT NULL, {q('label')} NVARCHAR(255) NOT NULL)")
+            else:
+                adapter.execute_raw(f"CREATE TABLE {q_auto_users} ({q('id')} INT AUTO_INCREMENT PRIMARY KEY, {q('name')} VARCHAR(191) NOT NULL DEFAULT 'anon')")
+                adapter.execute_raw(f"CREATE TABLE {q_auto_orders} ({q('id')} INT AUTO_INCREMENT PRIMARY KEY, {q('userId')} INT NOT NULL, {q('label')} VARCHAR(191) NOT NULL)")
+
+            set_adapter_metadata(
+                {
+                    "model_to_table": {"AutoUser": auto_users_tbl, "AutoOrder": auto_orders_tbl},
+                    "model_fields": {
+                        "AutoUser": [{"name": "id", "type": "number", "isId": True}, {"name": "name", "type": "string"}],
+                        "AutoOrder": [
+                            {"name": "id", "type": "number", "isId": True},
+                            {"name": "userId", "type": "number"},
+                            {"name": "label", "type": "string"},
+                        ],
+                    },
+                    "relation_map": {
+                        "AutoUser": {
+                            "orders": {"modelName": "AutoOrder", "relationType": "many", "foreignKey": "userId", "localKey": "id"}
+                        }
+                    },
+                }
+            )
+            auto_users = adapter.table("AutoUser")
+            first_auto = auto_users.create({"name": "Repeat"})
+            if int(first_auto["id"]) != 1 or first_auto["name"] != "Repeat":
+                raise AssertionError(f"{label}: expected id=1 Repeat, got {first_auto!r}")
+
+            second_auto = auto_users.create(
+                {"name": "Repeat", "orders": {"create": [{"label": "second-user-order"}]}},
+                include={"orders": True},
+            )
+            if int(second_auto["id"]) != 2:
+                raise AssertionError(f"{label}: expected second auto id=2, got {second_auto!r}")
+            if len(second_auto.get("orders") or []) != 1 or int(second_auto["orders"][0]["userId"]) != 2:
+                raise AssertionError(f"{label}: expected nested order attached to userId=2, got {second_auto!r}")
+
+            default_auto = auto_users.create({})
+            if int(default_auto["id"]) != 3 or default_auto["name"] != "anon":
+                raise AssertionError(f"{label}: expected default auto id=3 name='anon', got {default_auto!r}")
+        finally:
+            for drop_auto in (
+                f"IF OBJECT_ID('{auto_orders_tbl}', 'U') IS NOT NULL DROP TABLE {q_auto_orders}" if expected_dialect == DIALECT_MSSQL else f"DROP TABLE IF EXISTS {q_auto_orders}",
+                f"IF OBJECT_ID('{auto_users_tbl}', 'U') IS NOT NULL DROP TABLE {q_auto_users}" if expected_dialect == DIALECT_MSSQL else f"DROP TABLE IF EXISTS {q_auto_users}",
+            ):
+                try:
+                    adapter.execute_raw(drop_auto)
+                except Exception:
+                    pass
+
         print(f"  ok   live {label} adapter checks passed")
     finally:
         for drop_sql in (

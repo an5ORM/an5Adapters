@@ -158,6 +158,16 @@ class An5Adapter:
             if owned:
                 conn.close()
 
+    def _execute_insert(self, query: str, params: Optional[List] = None) -> Any:
+        conn, owned = self._acquire()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(query, params or [])
+            return getattr(cursor, "lastrowid", None)
+        finally:
+            if owned:
+                conn.close()
+
     def query_raw(self, query: str, *values) -> List[Dict]:
         return self.exec(query, list(values))
 
