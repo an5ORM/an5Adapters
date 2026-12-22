@@ -275,6 +275,17 @@ test('TypeScript MysqlEngine enables allowPublicKeyRetrieval only on unconfigure
   );
 });
 
+test('TypeScript createAn5Adapter detects mysql, mysql2, mariadb, postgres, sqlite, and mssql dialects consistently', () => {
+  const { createAn5Adapter } = require(path.join(__dirname, '..', 'dist', 'index.js'));
+  assert.strictEqual(createAn5Adapter({ connectionString: 'mysql://root:pass@localhost:3306/app' }).dialect, 'mysql');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'mysql2://root:pass@localhost:3306/app' }).dialect, 'mysql');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'mariadb://root:pass@localhost:3306/app' }).dialect, 'mysql');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'MySQL2://root:pass@localhost:3306/app' }).dialect, 'mysql');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'postgresql://localhost:5432/app' }).dialect, 'postgres');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'sqlite::memory:' }).dialect, 'sqlite');
+  assert.strictEqual(createAn5Adapter({ connectionString: 'sqlserver://localhost:1433;database=app' }).dialect, 'mssql');
+});
+
 // ─── Config Module (DB-backed config) ─────────────────────────────────────────
 
 console.log('\nConfig Module:');

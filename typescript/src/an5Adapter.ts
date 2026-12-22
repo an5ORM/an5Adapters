@@ -476,7 +476,11 @@ export class An5Adapter {
     this._engineConfig = adapterConfig;
     if (forDialect.startsWith('postgres://') || forDialect.startsWith('postgresql://')) {
       this._engineType = 'postgres';
-    } else if (forDialect.startsWith('mysql://') || forDialect.startsWith('mariadb://')) {
+    } else if (
+      forDialect.startsWith('mysql://')
+      || forDialect.startsWith('mysql2://')
+      || forDialect.startsWith('mariadb://')
+    ) {
       this._engineType = 'mysql';
     } else if (
       forDialect === ':memory:'
