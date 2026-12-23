@@ -57,6 +57,9 @@ namespace An5Orm
         public int ExecuteRaw(string sql, Dictionary<string, object> parameters = null)
             => _engine.ExecuteRaw(sql, parameters);
 
+        internal long? ExecuteInsert(string sql, Dictionary<string, object> parameters = null)
+            => _engine.ExecuteInsert(sql, parameters);
+
         // ── Stored Procedure Execution ────────────────────────────────────────
 
         private void ThrowIfNoStoredProcedures()
@@ -1285,25 +1288,179 @@ namespace An5Orm
             return 0;
         }
 
-        public T Create(T entity)
+        private static bool IsStringIdType(string rawType)
         {
-            var props = typeof(T).GetProperties(BindingFlags.Public | BindingFlags.Instance);
+            if (string.IsNullOrWhiteSpace(rawType)) return false;
+            var normalized = rawType.Trim().ToLowerInvariant();
+            return normalized.Contains("string")
+                || normalized.Contains("uuid")
+                || normalized.Contains("uniqueidentifier")
+                || normalized.Contains("nvarchar")
+                || normalized.Contains("varchar")
+                || normalized.Contains("text");
+        }
+
+        private static bool TryFindKeyIgnoreCase(Dictionary<string, object> dict, string targetKey, out string matchedKey, out object value)
+        {
+            matchedKey = null;
+            value = null;
+            if (dict == null || string.IsNullOrEmpty(targetKey)) return false;
+            if (dict.TryGetValue(targetKey, out value))
+            {
+                matchedKey = targetKey;
+                return true;
+            }
+            foreach (var kv in dict)
+            {
+                if (string.Equals(kv.Key, targetKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    matchedKey = kv.Key;
+                    value = kv.Value;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private T ExecuteCreateAndFetch(Dictionary<string, object> rawScalars, string idFieldName, string idRawType)
+        {
+            var data = new Dictionary<string, object>(rawScalars);
+            var effectiveIdField = !string.IsNullOrEmpty(idFieldName) ? idFieldName : null;
+
+            bool hasIdEntry = TryFindKeyIgnoreCase(data, effectiveIdField ?? "id", out var existingIdKey, out var existingIdVal);
+            if (!string.IsNullOrEmpty(effectiveIdField) && IsStringIdType(idRawType))
+            {
+                if (!hasIdEntry || existingIdVal == null || (existingIdVal is string s && s.Length == 0))
+                {
+                    var generated = Guid.NewGuid().ToString();
+                    var targetKey = existingIdKey ?? effectiveIdField;
+                    data[targetKey] = generated;
+                    existingIdKey = targetKey;
+                    existingIdVal = generated;
+                    hasIdEntry = true;
+                }
+            }
+            bool hasExplicitOrGeneratedId = hasIdEntry && existingIdVal != null;
+
+            var sortedKeys = new List<string>(data.Keys);
+            sortedKeys.Sort(StringComparer.Ordinal);
             var cols = new List<string>();
             var vals = new List<string>();
             var parameters = new Dictionary<string, object>();
 
-            foreach (var prop in props)
+            foreach (var key in sortedKeys)
             {
-                var val = prop.GetValue(entity);
+                var val = data[key];
                 if (val == null) continue;
-                cols.Add(SqlQuote.QuoteName(prop.Name, _dialect));
-                vals.Add("@" + prop.Name);
-                parameters["@" + prop.Name] = val;
+                cols.Add(SqlQuote.QuoteName(key, _dialect));
+                var p = "@c_" + SqlBuilder.SanitizeParamName(key);
+                vals.Add(p);
+                parameters[p] = val;
             }
 
-            var sql = $"INSERT INTO {_tableName} ({string.Join(", ", cols)}) VALUES ({string.Join(", ", vals)})";
-            _adapter.ExecuteRaw(sql, parameters);
-            return entity;
+            var baseInsertSql = cols.Count > 0
+                ? $"INSERT INTO {_tableName} ({string.Join(", ", cols)}) VALUES ({string.Join(", ", vals)})"
+                : (_dialect == Dialect.Mysql
+                    ? $"INSERT INTO {_tableName} () VALUES ()"
+                    : $"INSERT INTO {_tableName} DEFAULT VALUES");
+
+            T createdRecord = default;
+            if (hasExplicitOrGeneratedId)
+            {
+                _adapter.ExecuteRaw(baseInsertSql, parameters);
+                var lookupKey = existingIdKey ?? effectiveIdField ?? "Id";
+                createdRecord = FindFirst(new FindManyArgs
+                {
+                    Where = new Dictionary<string, object> { { lookupKey, existingIdVal } },
+                });
+            }
+            else
+            {
+                if (_dialect == Dialect.Postgres || _dialect == Dialect.Sqlite)
+                {
+                    var rows = _adapter.QueryRaw<T>($"{baseInsertSql} RETURNING *", parameters);
+                    if (rows != null && rows.Count > 0) createdRecord = rows[0];
+                }
+                else if (_dialect == Dialect.Mssql)
+                {
+                    var mssqlInsert = cols.Count > 0
+                        ? $"INSERT INTO {_tableName} ({string.Join(", ", cols)}) OUTPUT INSERTED.* VALUES ({string.Join(", ", vals)})"
+                        : $"INSERT INTO {_tableName} OUTPUT INSERTED.* DEFAULT VALUES";
+                    try
+                    {
+                        var rows = _adapter.QueryRaw<T>(mssqlInsert, parameters);
+                        if (rows != null && rows.Count > 0) createdRecord = rows[0];
+                    }
+                    catch (Exception err) when (err.Message != null && err.Message.IndexOf("OUTPUT clause without an INTO clause", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        _adapter.ExecuteRaw(baseInsertSql, parameters);
+                    }
+                }
+                else if (_dialect == Dialect.Mysql)
+                {
+                    var generatedId = _adapter.ExecuteInsert(baseInsertSql, parameters);
+                    if (!string.IsNullOrEmpty(effectiveIdField) && generatedId.HasValue && generatedId.Value != 0)
+                    {
+                        createdRecord = FindFirst(new FindManyArgs
+                        {
+                            Where = new Dictionary<string, object> { { effectiveIdField, generatedId.Value } },
+                        });
+                    }
+                }
+                else
+                {
+                    _adapter.ExecuteRaw(baseInsertSql, parameters);
+                }
+
+                if (EqualityComparer<T>.Default.Equals(createdRecord, default))
+                {
+                    var fallbackWhere = new Dictionary<string, object>();
+                    foreach (var key in sortedKeys)
+                    {
+                        var val = data[key];
+                        if (val == null || val is byte[]) continue;
+                        fallbackWhere[key] = val;
+                    }
+                    var orderBy = !string.IsNullOrEmpty(effectiveIdField)
+                        ? new Dictionary<string, object> { { effectiveIdField, "desc" } }
+                        : null;
+                    createdRecord = FindFirst(new FindManyArgs
+                    {
+                        Where = fallbackWhere.Count > 0 ? fallbackWhere : null,
+                        OrderBy = orderBy,
+                    });
+                }
+            }
+
+            return createdRecord;
+        }
+
+        public T Create(T entity)
+        {
+            if (entity == null) return default;
+            var (idFieldName, idRawType) = An5Metadata.ResolveIdField(_modelName);
+            var modelRelations = An5Metadata.GetRelationsForModel(_modelName);
+            var props = typeof(T).GetProperties(BindingFlags.Public | BindingFlags.Instance);
+            var rawScalars = new Dictionary<string, object>();
+
+            foreach (var prop in props)
+            {
+                if (!prop.CanRead || modelRelations.ContainsKey(prop.Name) || prop.Name == "_count") continue;
+                var val = prop.GetValue(entity);
+                if (val == null) continue;
+                bool isIdProp = !string.IsNullOrEmpty(idFieldName)
+                    ? prop.Name.Equals(idFieldName, StringComparison.OrdinalIgnoreCase)
+                    : prop.Name.Equals("Id", StringComparison.OrdinalIgnoreCase);
+                if (isIdProp && !IsStringIdType(idRawType))
+                {
+                    if ((val is int iv && iv == 0) || (val is long lv && lv == 0L))
+                        continue;
+                }
+                rawScalars[prop.Name] = val;
+            }
+
+            var created = ExecuteCreateAndFetch(rawScalars, idFieldName, idRawType);
+            return !EqualityComparer<T>.Default.Equals(created, default) ? created : entity;
         }
 
         public T Update(T entity, string idColumnName = "Id")
@@ -1405,9 +1562,9 @@ namespace An5Orm
 
         public T Create(CreateArgs args)
         {
-            if (args == null || args.Data == null) return default;
+            if (args == null) return default;
             var modelRelations = An5Metadata.GetRelationsForModel(_modelName);
-            var rawData = new Dictionary<string, object>(args.Data);
+            var rawData = args.Data != null ? new Dictionary<string, object>(args.Data) : new Dictionary<string, object>();
             var relationWrites = new Dictionary<string, object>();
 
             foreach (var kv in rawData)
@@ -1419,31 +1576,8 @@ namespace An5Orm
             }
             foreach (var k in relationWrites.Keys) rawData.Remove(k);
 
-            var cols = new List<string>();
-            var vals = new List<string>();
-            var parameters = new Dictionary<string, object>();
-
-            foreach (var kv in rawData)
-            {
-                if (kv.Value == null) continue;
-                cols.Add(SqlQuote.QuoteName(kv.Key, _dialect));
-                var p = "@c_" + SqlBuilder.SanitizeParamName(kv.Key);
-                vals.Add(p);
-                parameters[p] = kv.Value;
-            }
-
-            var sql = $"INSERT INTO {_tableName} ({string.Join(", ", cols)}) VALUES ({string.Join(", ", vals)})";
-            _adapter.ExecuteRaw(sql, parameters);
-
-            T createdRecord = default;
-            if (rawData.TryGetValue("id", out var idVal) || rawData.TryGetValue("Id", out idVal))
-            {
-                createdRecord = FindUnique(idVal);
-            }
-            else
-            {
-                createdRecord = FindFirst(new FindManyArgs { Where = rawData });
-            }
+            var (idFieldName, idRawType) = An5Metadata.ResolveIdField(_modelName);
+            T createdRecord = ExecuteCreateAndFetch(rawData, idFieldName, idRawType);
 
             if (createdRecord != null && relationWrites.Count > 0)
             {

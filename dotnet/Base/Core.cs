@@ -40,6 +40,7 @@ namespace An5Orm
         List<Dictionary<string, object>> QueryRaw(string sql, Dictionary<string, object> parameters);
         List<T> QueryRaw<T>(string sql, Dictionary<string, object> parameters) where T : new();
         int ExecuteRaw(string sql, Dictionary<string, object> parameters);
+        long? ExecuteInsert(string sql, Dictionary<string, object> parameters);
         An5TransactionBase BeginTransaction();
 
         /// <summary>SQLite only: extension loading and distance-function registration.</summary>
@@ -622,6 +623,83 @@ namespace An5Orm
                 default:
                     return false;
             }
+        }
+
+        private static string ExtractFieldRawType(System.Collections.IDictionary dict)
+        {
+            foreach (var key in new[] { "ts", "sql", "type", "cs" })
+            {
+                if (dict.Contains(key) && dict[key] is string s && !string.IsNullOrWhiteSpace(s))
+                    return s;
+            }
+            return "";
+        }
+
+        private static bool IsTruthyFlag(System.Collections.IDictionary dict, string key)
+        {
+            if (!dict.Contains(key) || dict[key] == null) return false;
+            if (dict[key] is bool b) return b;
+            return string.Equals(dict[key].ToString(), "true", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static (string Name, string RawType) ResolveIdField(string modelName)
+        {
+            var fields = GetFieldsForModel(modelName);
+            if (fields == null) return ("", "");
+
+            var entries = new List<(string Name, bool IsId, string RawType)>();
+            switch (fields)
+            {
+                case IDictionary<string, bool> boolDict:
+                {
+                    var keys = new List<string>();
+                    foreach (var kv in boolDict)
+                        if (kv.Value) keys.Add(kv.Key);
+                    keys.Sort(StringComparer.Ordinal);
+                    foreach (var k in keys) entries.Add((k, false, ""));
+                    break;
+                }
+                case System.Collections.IDictionary dict:
+                {
+                    var keys = new List<string>();
+                    foreach (System.Collections.DictionaryEntry entry in dict)
+                        if (entry.Key is string keyStr && !string.IsNullOrEmpty(keyStr)) keys.Add(keyStr);
+                    keys.Sort(StringComparer.Ordinal);
+                    foreach (var k in keys)
+                    {
+                        var val = dict[k];
+                        if (val is string strType)
+                            entries.Add((k, false, strType));
+                        else if (val is System.Collections.IDictionary metaDict)
+                            entries.Add((k, IsTruthyFlag(metaDict, "isId") || IsTruthyFlag(metaDict, "id"), ExtractFieldRawType(metaDict)));
+                        else if (!(val is bool bv) || bv)
+                            entries.Add((k, false, ""));
+                    }
+                    break;
+                }
+                case System.Collections.IEnumerable seq when !(fields is string):
+                {
+                    foreach (var item in seq)
+                    {
+                        if (item is string str && !string.IsNullOrEmpty(str))
+                            entries.Add((str, false, ""));
+                        else if (item is System.Collections.IDictionary itemDict && itemDict.Contains("name") && itemDict["name"] is string n && !string.IsNullOrEmpty(n))
+                            entries.Add((n, IsTruthyFlag(itemDict, "isId") || IsTruthyFlag(itemDict, "id"), ExtractFieldRawType(itemDict)));
+                    }
+                    break;
+                }
+            }
+
+            foreach (var e in entries)
+                if (e.IsId) return (e.Name, e.RawType);
+            foreach (var e in entries)
+                if (string.Equals(e.Name, "id", StringComparison.Ordinal)) return (e.Name, e.RawType);
+            foreach (var e in entries)
+                if (string.Equals(e.Name, "id", StringComparison.OrdinalIgnoreCase)) return (e.Name, e.RawType);
+            foreach (var e in entries)
+                if (e.Name.EndsWith("_id", StringComparison.Ordinal) || e.Name.EndsWith("Id", StringComparison.Ordinal))
+                    return (e.Name, e.RawType);
+            return ("", "");
         }
 
         public static bool ModelHasField(string modelName, string col)

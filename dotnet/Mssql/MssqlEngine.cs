@@ -155,7 +155,8 @@ namespace An5Orm
                                 continue;
                             }
                         }
-                        try { prop.SetValue(item, Convert.ChangeType(val, prop.PropertyType)); } catch { }
+                        var targetType = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+                        try { prop.SetValue(item, Convert.ChangeType(val, targetType)); } catch { }
                     }
                     results.Add(item);
                 }
@@ -173,6 +174,12 @@ namespace An5Orm
                 return cmd.ExecuteNonQuery();
             }
             finally { if (!isTx) conn.Dispose(); }
+        }
+
+        public long? ExecuteInsert(string sql, Dictionary<string, object> parameters)
+        {
+            ExecuteRaw(sql, parameters);
+            return null;
         }
 
         private static bool HasColumn(SqlDataReader reader, string name)

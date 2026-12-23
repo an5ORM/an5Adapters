@@ -53,6 +53,20 @@ public class GrpOrder
     public string Note { get; set; }
 }
 
+public class AutoUser
+{
+    public int Id { get; set; }
+    public string Name { get; set; }
+    public List<Dictionary<string, object>> Orders { get; set; }
+}
+
+public class AutoOrder
+{
+    public int Id { get; set; }
+    public int UserId { get; set; }
+    public string Label { get; set; }
+}
+
 internal static class Program
 {
     private static int _failed;
@@ -204,6 +218,99 @@ internal static class Program
             1
         );
         Check("count after delete", table.Count(), 2);
+        AutoIncrementCreate(adapter);
+    }
+
+    private static void AutoIncrementCreate(An5Adapter adapter)
+    {
+        Console.WriteLine("\n[auto-increment create()]");
+        try
+        {
+            An5AdapterMetadata.Set(new AdapterMetadata
+            {
+                ModelToTable = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    { "Custom", "customs" },
+                    { "AutoUser", "auto_users" },
+                    { "AutoOrder", "auto_orders" },
+                },
+                ModelFields = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
+                {
+                    {
+                        "Custom",
+                        new Dictionary<string, object>
+                        {
+                            { "ownerId", new Dictionary<string, object> { { "ts", "string" } } },
+                            { "key", new Dictionary<string, object> { { "ts", "string" }, { "isId", true } } },
+                        }
+                    },
+                    {
+                        "AutoUser",
+                        new List<object>
+                        {
+                            new Dictionary<string, object> { { "name", "id" }, { "ts", "number" }, { "isId", true } },
+                            new Dictionary<string, object> { { "name", "name" }, { "ts", "string" } },
+                        }
+                    },
+                    {
+                        "AutoOrder",
+                        new List<object>
+                        {
+                            new Dictionary<string, object> { { "name", "id" }, { "ts", "number" }, { "isId", true } },
+                            new Dictionary<string, object> { { "name", "userId" }, { "ts", "number" } },
+                            new Dictionary<string, object> { { "name", "label" }, { "ts", "string" } },
+                        }
+                    },
+                },
+                RelationMap = new Dictionary<string, Dictionary<string, RelationDef>>(StringComparer.OrdinalIgnoreCase)
+                {
+                    {
+                        "AutoUser",
+                        new Dictionary<string, RelationDef>(StringComparer.OrdinalIgnoreCase)
+                        {
+                            { "orders", new RelationDef { ModelName = "AutoOrder", RelationType = "many", ForeignKey = "userId", LocalKey = "id" } },
+                        }
+                    },
+                },
+            });
+
+            var customId = An5Metadata.ResolveIdField("Custom");
+            Check("ResolveIdField custom isId name", customId.Name, "key");
+            Check("ResolveIdField custom isId type", customId.RawType, "string");
+
+            adapter.ExecuteRaw("CREATE TABLE \"auto_users\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"name\" TEXT NOT NULL DEFAULT 'anon')");
+            adapter.ExecuteRaw("CREATE TABLE \"auto_orders\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"userId\" INTEGER NOT NULL, \"label\" TEXT NOT NULL)");
+
+            var autoUsers = adapter.Table<AutoUser>("AutoUser");
+            var defaulted = autoUsers.Create(new CreateArgs { Data = new Dictionary<string, object>() });
+            Check("sqlite empty DEFAULT VALUES id", defaulted?.Id, 1);
+            Check("sqlite empty DEFAULT VALUES name", defaulted?.Name, "anon");
+
+            var firstDup = autoUsers.Create(new AutoUser { Name = "Repeat" });
+            Check("sqlite entity Create(T) skips Id=0 and returns id=2", firstDup?.Id, 2);
+
+            var secondDup = autoUsers.Create(new CreateArgs
+            {
+                Data = new Dictionary<string, object>
+                {
+                    { "name", "Repeat" },
+                    { "orders", new Dictionary<string, object> { { "create", new List<object> { new Dictionary<string, object> { { "label", "second-order" } } } } } },
+                },
+                Include = new Dictionary<string, object> { { "orders", true } },
+            });
+            Check("sqlite duplicate non-PK id", secondDup?.Id, 3);
+            Check("sqlite nested order count", secondDup?.Orders?.Count, 1);
+            Check("sqlite nested order fk bound to id=3", Convert.ToInt32(secondDup?.Orders?[0]["userId"]), 3);
+
+            var explicitRow = autoUsers.Create(new AutoUser { Id = 99, Name = "Explicit" });
+            Check("sqlite explicit integer id preserved", explicitRow?.Id, 99);
+        }
+        finally
+        {
+            try { adapter.ExecuteRaw("DROP TABLE IF EXISTS \"auto_orders\""); } catch { }
+            try { adapter.ExecuteRaw("DROP TABLE IF EXISTS \"auto_users\""); } catch { }
+            An5AdapterMetadata.Set(new AdapterMetadata());
+        }
     }
 
     private static void Transactions(An5Adapter adapter)
@@ -997,6 +1104,94 @@ INSERT INTO grp_orders VALUES
                 Console.WriteLine($"  ok   live {label} rollback threw");
             }
             Check($"live {label} rollback took effect", usersTblClient.Count(), 3);
+
+            // 6. Auto-increment Create(), nested create FK binding, and empty DEFAULT VALUES
+            var autoUsersTbl = $"an5_net_autoinc_u_{suffix}";
+            var autoOrdersTbl = $"an5_net_autoinc_o_{suffix}";
+            try
+            {
+                if (expectedDialect == Dialect.Postgres)
+                {
+                    adapter.ExecuteRaw($"CREATE TABLE {Q(autoUsersTbl)} ({Q("id")} SERIAL PRIMARY KEY, {Q("name")} TEXT NOT NULL DEFAULT 'anon')");
+                    adapter.ExecuteRaw($"CREATE TABLE {Q(autoOrdersTbl)} ({Q("id")} SERIAL PRIMARY KEY, {Q("userId")} INT NOT NULL, {Q("label")} TEXT NOT NULL)");
+                }
+                else if (expectedDialect == Dialect.Mssql)
+                {
+                    adapter.ExecuteRaw($"CREATE TABLE {Q(autoUsersTbl)} ({Q("id")} INT IDENTITY(1,1) PRIMARY KEY, {Q("name")} NVARCHAR(255) NOT NULL DEFAULT 'anon')");
+                    adapter.ExecuteRaw($"CREATE TABLE {Q(autoOrdersTbl)} ({Q("id")} INT IDENTITY(1,1) PRIMARY KEY, {Q("userId")} INT NOT NULL, {Q("label")} NVARCHAR(255) NOT NULL)");
+                }
+                else
+                {
+                    adapter.ExecuteRaw($"CREATE TABLE {Q(autoUsersTbl)} ({Q("id")} INT AUTO_INCREMENT PRIMARY KEY, {Q("name")} VARCHAR(191) NOT NULL DEFAULT 'anon')");
+                    adapter.ExecuteRaw($"CREATE TABLE {Q(autoOrdersTbl)} ({Q("id")} INT AUTO_INCREMENT PRIMARY KEY, {Q("userId")} INT NOT NULL, {Q("label")} VARCHAR(191) NOT NULL)");
+                }
+
+                An5AdapterMetadata.Set(new AdapterMetadata
+                {
+                    ModelToTable = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        { "AutoUser", autoUsersTbl },
+                        { "AutoOrder", autoOrdersTbl },
+                    },
+                    ModelFields = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        {
+                            "AutoUser",
+                            new List<object>
+                            {
+                                new Dictionary<string, object> { { "name", "id" }, { "ts", "number" }, { "isId", true } },
+                                new Dictionary<string, object> { { "name", "name" }, { "ts", "string" } },
+                            }
+                        },
+                        {
+                            "AutoOrder",
+                            new List<object>
+                            {
+                                new Dictionary<string, object> { { "name", "id" }, { "ts", "number" }, { "isId", true } },
+                                new Dictionary<string, object> { { "name", "userId" }, { "ts", "number" } },
+                                new Dictionary<string, object> { { "name", "label" }, { "ts", "string" } },
+                            }
+                        },
+                    },
+                    RelationMap = new Dictionary<string, Dictionary<string, RelationDef>>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        {
+                            "AutoUser",
+                            new Dictionary<string, RelationDef>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                { "orders", new RelationDef { ModelName = "AutoOrder", RelationType = "many", ForeignKey = "userId", LocalKey = "id" } },
+                            }
+                        },
+                    },
+                });
+
+                var autoUserClient = adapter.Table<AutoUser>("AutoUser");
+                var firstAuto = autoUserClient.Create(new AutoUser { Name = "Repeat" });
+                Check($"live {label} autoinc first id", firstAuto?.Id, 1);
+
+                var secondAuto = autoUserClient.Create(new CreateArgs
+                {
+                    Data = new Dictionary<string, object>
+                    {
+                        { "name", "Repeat" },
+                        { "orders", new Dictionary<string, object> { { "create", new List<object> { new Dictionary<string, object> { { "label", "second-order" } } } } } },
+                    },
+                    Include = new Dictionary<string, object> { { "orders", true } },
+                });
+                Check($"live {label} autoinc second id", secondAuto?.Id, 2);
+                Check($"live {label} autoinc nested order fk", Convert.ToInt32(secondAuto?.Orders?[0]["userId"]), 2);
+
+                var defaultAuto = autoUserClient.Create(new CreateArgs { Data = new Dictionary<string, object>() });
+                Check($"live {label} autoinc empty default id", defaultAuto?.Id, 3);
+                Check($"live {label} autoinc empty default name", defaultAuto?.Name, "anon");
+            }
+            finally
+            {
+                foreach (var tbl in new[] { autoOrdersTbl, autoUsersTbl })
+                {
+                    try { adapter.ExecuteRaw(DropSql(tbl)); } catch { }
+                }
+            }
         }
         finally
         {

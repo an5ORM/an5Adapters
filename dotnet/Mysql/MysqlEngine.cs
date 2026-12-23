@@ -158,6 +158,18 @@ namespace An5Orm
             finally { if (!isTx) conn.Dispose(); }
         }
 
+        public long? ExecuteInsert(string sql, Dictionary<string, object> parameters)
+        {
+            var conn = OpenConnection(out bool isTx);
+            try
+            {
+                using var cmd = BuildCommand(conn, sql, parameters);
+                cmd.ExecuteNonQuery();
+                return cmd.LastInsertedId > 0 ? cmd.LastInsertedId : (long?)null;
+            }
+            finally { if (!isTx) conn.Dispose(); }
+        }
+
         private static bool HasColumn(MySqlDataReader reader, string name)
         {
             for (int i = 0; i < reader.FieldCount; i++)

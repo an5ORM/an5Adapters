@@ -188,7 +188,8 @@ namespace An5Orm
                             continue;
                         }
                     }
-                    try { prop.SetValue(item, Convert.ChangeType(val, prop.PropertyType)); } catch { }
+                    var targetType = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+                    try { prop.SetValue(item, Convert.ChangeType(val, targetType)); } catch { }
                 }
                 results.Add(item);
             }
@@ -200,6 +201,12 @@ namespace An5Orm
             using var scope = Acquire();
             using var cmd = BuildCommand(scope.Connection, sql, parameters);
             return cmd.ExecuteNonQuery();
+        }
+
+        public long? ExecuteInsert(string sql, Dictionary<string, object> parameters)
+        {
+            ExecuteRaw(sql, parameters);
+            return null;
         }
 
         private static bool HasColumn(Microsoft.Data.Sqlite.SqliteDataReader reader, string name)
