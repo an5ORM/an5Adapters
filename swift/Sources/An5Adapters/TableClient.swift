@@ -116,48 +116,135 @@ public struct TableClient {
 
     // ─── Writes ─────────────────────────────────────────────────────────────────
 
-    /// Inserts a row and returns it, re-read so server-side defaults come back with it.
+    /// Resolves the primary key field from explicit `isId` metadata or common naming conventions.
+    private func resolveIdField() -> FieldMeta? {
+        if let explicit = metadata.idField(model) {
+            return explicit
+        }
+        let modelFields = metadata.fields(model)
+        if let exact = modelFields.first(where: { $0.name == "id" }) {
+            return exact
+        }
+        if let insensitive = modelFields.first(where: { $0.name.lowercased() == "id" }) {
+            return insensitive
+        }
+        return modelFields.first { $0.name.hasSuffix("_id") || $0.name.hasSuffix("Id") }
+    }
+
+    private static func isStringIdField(_ field: FieldMeta) -> Bool {
+        let sqlType = (field.sqlType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let baseSqlType = sqlType.split(separator: "(").first.map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        } ?? ""
+        if !baseSqlType.isEmpty {
+            let nonStringTokens = [
+                "int", "serial", "identity", "numeric", "decimal", "real", "float", "double", "bool", "number",
+            ]
+            if nonStringTokens.contains(where: { baseSqlType.contains($0) }) {
+                return false
+            }
+            let stringTokens = ["string", "uuid", "uniqueidentifier", "nvarchar", "varchar", "text", "char"]
+            return stringTokens.contains(where: { baseSqlType.contains($0) })
+        }
+
+        let declaredType = field.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let baseDeclared = declaredType.split(separator: "(").first.map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        } ?? ""
+        let stringTokens = ["string", "uuid", "uniqueidentifier", "nvarchar", "varchar", "text", "char"]
+        return stringTokens.contains(where: { baseDeclared == $0 || baseDeclared.contains($0) })
+    }
+
+    /// Inserts a row and returns it, reading back server-side defaults and DB-generated keys.
     ///
-    /// A model with an `@id` column and no value for it gets a generated identifier, which is
-    /// what makes a client-created row addressable without a database-side default.
+    /// String primary keys without an explicit value receive a generated UUID, whereas
+    /// numeric/auto-increment primary keys are retrieved from the database via `RETURNING *`,
+    /// `OUTPUT INSERTED.*`, or a sorted fallback query.
     @discardableResult
     public func create(_ data: Values, _ query: Query = Query()) throws -> Row {
         var scalars = data
         let relationWrites = splitRelationWrites(scalars)
         for key in relationWrites.keys { scalars.removeValue(forKey: key) }
 
-        if let idField = metadata.idField(model) {
-            let missing = scalars[idField.name].map { $0 == nil || $0 is NSNull } ?? true
+        let idField = resolveIdField()
+        if let idField, Self.isStringIdField(idField) {
+            let currentId = scalars[idField.name] ?? nil
+            let missing = currentId == nil || currentId is NSNull || (currentId as? String) == ""
             if missing { scalars[idField.name] = UUID().uuidString }
         }
+        let resolvedInputId = idField.flatMap { scalars[$0.name] ?? nil }
+        let hasExplicitOrGeneratedId = resolvedInputId != nil && !(resolvedInputId is NSNull)
 
         let encoded = encodeVectorFields(scalars)
         var columns: [String] = []
         var values: [SQLValue] = []
-        for (column, value) in encoded {
+        for column in encoded.keys.sorted() {
             // A null column is left out rather than bound as NULL: an unset column takes the
             // schema's DEFAULT, which is what the caller meant by leaving it out.
-            guard let value, !(value is NSNull) else { continue }
+            guard let rawValue = encoded[column] ?? nil, !(rawValue is NSNull) else { continue }
             columns.append(column)
-            values.append(SQLValue.encode(value) ?? .null)
+            values.append(SQLValue.encode(rawValue) ?? .null)
         }
 
+        let placeholders = columns.map { _ in dialect.placeholder }.joined(separator: ", ")
+        let quotedColumns = columns.map { dialect.quote($0) }.joined(separator: ", ")
+        let baseInsertSQL: String
         if !columns.isEmpty {
-            let placeholders = columns.map { _ in dialect.placeholder }.joined(separator: ", ")
-            let sql = "INSERT INTO \(tableSQL) (\(columns.map { dialect.quote($0) }.joined(separator: ", ")))"
-                + " VALUES (\(placeholders))"
-            try adapter.execute(sql, parameters(values))
+            baseInsertSQL = "INSERT INTO \(tableSQL) (\(quotedColumns)) VALUES (\(placeholders))"
+        } else {
+            baseInsertSQL = "INSERT INTO \(tableSQL) DEFAULT VALUES"
         }
 
-        var created = scalars
-        if let idField = metadata.idField(model) {
-            let found = try findFirst(filter: [idField.name: scalars[idField.name] as Any?])
-            if let found { created = found }
+        var created: Row?
+        if hasExplicitOrGeneratedId, let idField {
+            try adapter.execute(baseInsertSQL, parameters(values))
+            created = try findFirst(filter: [idField.name: resolvedInputId]) ?? scalars
+        } else {
+            switch dialect {
+            case .postgres, .sqlite:
+                let rows = decodeVectorRows(
+                    try adapter.query("\(baseInsertSQL) RETURNING *", parameters(values))
+                )
+                created = rows.first
+            case .mssql:
+                let mssqlInsert = !columns.isEmpty
+                    ? "INSERT INTO \(tableSQL) (\(quotedColumns)) OUTPUT INSERTED.* VALUES (\(placeholders))"
+                    : "INSERT INTO \(tableSQL) OUTPUT INSERTED.* DEFAULT VALUES"
+                do {
+                    let rows = try adapter.query(mssqlInsert, parameters(values))
+                    created = rows.first
+                } catch {
+                    let message = [error.localizedDescription, String(describing: error)]
+                        .joined(separator: " ")
+                        .lowercased()
+                    guard message.contains("output clause without an into clause") else {
+                        throw error
+                    }
+                    try adapter.execute(baseInsertSQL, parameters(values))
+                }
+            }
+
+            if created == nil {
+                var fallbackFilter: Where = [:]
+                for (index, column) in columns.enumerated() {
+                    if case .blob = values[index] { continue }
+                    fallbackFilter[column] = values[index].unwrapped
+                }
+                var fallbackQuery = Query()
+                if !fallbackFilter.isEmpty {
+                    fallbackQuery.filter = fallbackFilter
+                }
+                if let idField {
+                    fallbackQuery.orderBy = [[idField.name: "desc"]]
+                }
+                created = try findFirst(fallbackQuery) ?? scalars
+            }
         }
 
-        try applyRelationCreates(created, relationWrites: relationWrites)
-        // `created` is never nil here, so the projection cannot come back empty either.
-        return try projectAfterWrite(created, query) ?? created
+        let resolved = created ?? scalars
+        try applyRelationCreates(resolved, relationWrites: relationWrites)
+        // `resolved` is never nil here, so the projection cannot come back empty either.
+        return try projectAfterWrite(resolved, query) ?? resolved
     }
 
     /// Inserts many rows, one statement each.

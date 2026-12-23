@@ -1104,6 +1104,204 @@ final class RuntimeSmokeTests: XCTestCase {
         XCTAssertThrowsError(try grp.groupBy(badCountField))
     }
 
+    func testAutoincrementPrimaryKeyAndEmptyDefaultInsert() throws {
+        guard let orderIdMeta = FieldMeta(field: ["name": "id", "sql": "INTEGER", "isId": true]) else {
+            return XCTFail("Expected FieldMeta dict initializer to succeed")
+        }
+        let autoMetadata = Metadata(
+            modelToTable: ["User": "users", "Order": "orders"],
+            modelFields: [
+                "User": [
+                    FieldMeta(name: "id", type: "number", sqlType: "INTEGER", isId: true),
+                    FieldMeta(name: "name", type: "string", sqlType: "TEXT", hasDefault: true),
+                ],
+                "Order": [
+                    orderIdMeta,
+                    FieldMeta(name: "label", type: "string", sqlType: "TEXT"),
+                    FieldMeta(name: "userId", type: "number", sqlType: "INTEGER"),
+                ],
+            ],
+            relationMap: [
+                "User": [
+                    "orders": RelationDef(
+                        modelName: "Order",
+                        relationType: "many",
+                        foreignKey: "userId",
+                        localKey: "id"
+                    ),
+                ],
+            ]
+        )
+
+        let adapter = try An5Adapter(path: ":memory:", metadata: autoMetadata)
+        try adapter.execute(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT 'anon')"
+        )
+        try adapter.execute(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, userId INTEGER NOT NULL)"
+        )
+
+        let users = adapter.table("User")
+        let orders = adapter.table("Order")
+
+        let emptyRow = try users.create([:])
+        XCTAssertEqual((emptyRow["id"] as? NSNumber)?.int64Value, 1)
+        XCTAssertEqual(emptyRow["name"] as? String, "anon")
+
+        let firstRepeat = try users.create(["name": "Repeat"])
+        XCTAssertEqual((firstRepeat["id"] as? NSNumber)?.int64Value, 2)
+        XCTAssertEqual(firstRepeat["name"] as? String, "Repeat")
+
+        let secondRepeat = try users.create([
+            "name": "Repeat",
+            "orders": ["create": [["label": "second-order"]]],
+        ])
+        XCTAssertEqual((secondRepeat["id"] as? NSNumber)?.int64Value, 3)
+        XCTAssertEqual(secondRepeat["name"] as? String, "Repeat")
+
+        let createdOrders = try orders.findMany()
+        XCTAssertEqual(createdOrders.count, 1)
+        let firstOrder = try XCTUnwrap(createdOrders.first)
+        XCTAssertEqual((firstOrder["id"] as? NSNumber)?.int64Value, 1)
+        XCTAssertEqual((firstOrder["userId"] as? NSNumber)?.int64Value, 3)
+        XCTAssertEqual(firstOrder["label"] as? String, "second-order")
+
+        let explicit = try users.create(["id": 99, "name": "Explicit"])
+        XCTAssertEqual((explicit["id"] as? NSNumber)?.int64Value, 99)
+        XCTAssertEqual(explicit["name"] as? String, "Explicit")
+
+        let nullId = try users.create(["id": NSNull(), "name": "NullId"])
+        XCTAssertEqual((nullId["id"] as? NSNumber)?.int64Value, 100)
+        XCTAssertEqual(nullId["name"] as? String, "NullId")
+    }
+
+    func testCreateDbGeneratedKeyDialectContracts() throws {
+        final class RecordingDriver: SQLDriver {
+            var queries: [(sql: String, params: [SQLValue])] = []
+            var executes: [(sql: String, params: [SQLValue])] = []
+            var queryHandler: ((String, [SQLValue]) throws -> [Row]) = { _, _ in [] }
+            var executeHandler: ((String, [SQLValue]) throws -> Int) = { _, _ in 1 }
+
+            func query(_ sql: String, _ parameters: [SQLValue]) throws -> [Row] {
+                queries.append((sql, parameters))
+                return try queryHandler(sql, parameters)
+            }
+
+            @discardableResult
+            func execute(_ sql: String, _ parameters: [SQLValue]) throws -> Int {
+                executes.append((sql, parameters))
+                return try executeHandler(sql, parameters)
+            }
+
+            func beginTransaction() throws {}
+            func commit() throws {}
+            func rollback() throws {}
+        }
+
+        let meta = Metadata(
+            modelToTable: ["User": "users"],
+            modelFields: [
+                "User": [
+                    FieldMeta(name: "id", type: "number", sqlType: "SERIAL", isId: true),
+                    FieldMeta(name: "name", type: "string", sqlType: "TEXT", hasDefault: true),
+                ],
+            ],
+            relationMap: [:]
+        )
+
+        // PostgreSQL: DEFAULT VALUES + RETURNING *
+        let pgDriver = RecordingDriver()
+        pgDriver.queryHandler = { sql, _ in
+            if sql.contains("DEFAULT VALUES RETURNING *") {
+                return [["id": Int64(16), "name": "anon"]]
+            }
+            if sql.contains("RETURNING *") {
+                return [["id": Int64(17), "name": "Ada"]]
+            }
+            return []
+        }
+        let pgUsers = An5Adapter(driver: pgDriver, connectionString: "postgresql://localhost/app", metadata: meta)
+            .table("User")
+        let pgEmpty = try pgUsers.create([:])
+        XCTAssertEqual((pgEmpty["id"] as? NSNumber)?.int64Value, 16)
+        XCTAssertEqual(pgDriver.queries.first?.sql, #"INSERT INTO "users" DEFAULT VALUES RETURNING *"#)
+
+        let pgNamed = try pgUsers.create(["name": "Ada"])
+        XCTAssertEqual((pgNamed["id"] as? NSNumber)?.int64Value, 17)
+        XCTAssertEqual(pgDriver.queries.last?.sql, #"INSERT INTO "users" ("name") VALUES (?) RETURNING *"#)
+
+        // MSSQL: OUTPUT INSERTED.* and trigger-table fallback
+        let mssqlDriver = RecordingDriver()
+        mssqlDriver.queryHandler = { sql, _ in
+            if sql.contains("OUTPUT INSERTED.* DEFAULT VALUES") {
+                return [["id": Int64(41), "name": "anon"]]
+            }
+            if sql.contains("OUTPUT INSERTED.*") {
+                return [["id": Int64(42), "name": "Grace"]]
+            }
+            return []
+        }
+        let mssqlUsers = An5Adapter(driver: mssqlDriver, connectionString: "sqlserver://localhost/app", metadata: meta)
+            .table("User")
+        let mssqlEmpty = try mssqlUsers.create([:])
+        XCTAssertEqual((mssqlEmpty["id"] as? NSNumber)?.int64Value, 41)
+        XCTAssertEqual(mssqlDriver.queries.first?.sql, "INSERT INTO [users] OUTPUT INSERTED.* DEFAULT VALUES")
+
+        let mssqlNamed = try mssqlUsers.create(["name": "Grace"])
+        XCTAssertEqual((mssqlNamed["id"] as? NSNumber)?.int64Value, 42)
+        XCTAssertEqual(mssqlDriver.queries.last?.sql, "INSERT INTO [users] ([name]) OUTPUT INSERTED.* VALUES (?)")
+
+        let triggerDriver = RecordingDriver()
+        triggerDriver.queryHandler = { sql, _ in
+            if sql.contains("OUTPUT INSERTED.*") {
+                throw NSError(
+                    domain: "MSSQL",
+                    code: 334,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "The target table 'users' cannot have any enabled triggers if the statement contains an OUTPUT clause without an into clause.",
+                    ]
+                )
+            }
+            if sql.contains("SELECT * FROM [users]") {
+                return [["id": Int64(77), "name": "TriggerUser"]]
+            }
+            return []
+        }
+        let triggerUsers = An5Adapter(driver: triggerDriver, connectionString: "sqlserver://localhost/app", metadata: meta)
+            .table("User")
+        let triggerRow = try triggerUsers.create(["name": "TriggerUser"])
+        XCTAssertEqual((triggerRow["id"] as? NSNumber)?.int64Value, 77)
+        XCTAssertEqual(triggerDriver.executes.first?.sql, "INSERT INTO [users] ([name]) VALUES (?)")
+        XCTAssertTrue(triggerDriver.queries.last?.sql.contains("ORDER BY [id] DESC") ?? false)
+
+        // Non-trigger MSSQL errors must still propagate.
+        let failingDriver = RecordingDriver()
+        failingDriver.queryHandler = { _, _ in
+            throw NSError(domain: "MSSQL", code: 2627, userInfo: [NSLocalizedDescriptionKey: "Violation of UNIQUE KEY"])
+        }
+        let failingUsers = An5Adapter(driver: failingDriver, connectionString: "sqlserver://localhost/app", metadata: meta)
+            .table("User")
+        XCTAssertThrowsError(try failingUsers.create(["name": "Fail"]))
+
+        // SQLite driver returning empty from RETURNING * falls back to sorted findFirst.
+        let fallbackDriver = RecordingDriver()
+        fallbackDriver.queryHandler = { sql, _ in
+            if sql.hasPrefix("SELECT * FROM ") {
+                return [["id": Int64(11), "name": "Fallback"]]
+            }
+            return []
+        }
+        let fallbackUsers = An5Adapter(driver: fallbackDriver, connectionString: ":memory:", metadata: meta)
+            .table("User")
+        let fallbackRow = try fallbackUsers.create(["name": "Fallback"])
+        XCTAssertEqual((fallbackRow["id"] as? NSNumber)?.int64Value, 11)
+        XCTAssertEqual(fallbackDriver.queries.first?.sql, #"INSERT INTO "users" ("name") VALUES (?) RETURNING *"#)
+        XCTAssertEqual(
+            fallbackDriver.queries.last?.sql,
+            #"SELECT * FROM "users" WHERE "name" = ? ORDER BY "id" DESC LIMIT 1 OFFSET 0"#
+        )
+    }
+
     // MARK: - Fixtures
 
     static let metadata = Metadata(
