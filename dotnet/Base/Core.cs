@@ -642,12 +642,12 @@ namespace An5Orm
             return string.Equals(dict[key].ToString(), "true", StringComparison.OrdinalIgnoreCase);
         }
 
-        public static (string Name, string RawType) ResolveIdField(string modelName)
+        private static List<(string Name, bool IsId, string RawType)> GetFieldEntries(string modelName)
         {
-            var fields = GetFieldsForModel(modelName);
-            if (fields == null) return ("", "");
-
             var entries = new List<(string Name, bool IsId, string RawType)>();
+            var fields = GetFieldsForModel(modelName);
+            if (fields == null) return entries;
+
             switch (fields)
             {
                 case IDictionary<string, bool> boolDict:
@@ -689,7 +689,12 @@ namespace An5Orm
                     break;
                 }
             }
+            return entries;
+        }
 
+        public static (string Name, string RawType) ResolveIdField(string modelName)
+        {
+            var entries = GetFieldEntries(modelName);
             foreach (var e in entries)
                 if (e.IsId) return (e.Name, e.RawType);
             foreach (var e in entries)
@@ -700,6 +705,21 @@ namespace An5Orm
                 if (e.Name.EndsWith("_id", StringComparison.Ordinal) || e.Name.EndsWith("Id", StringComparison.Ordinal))
                     return (e.Name, e.RawType);
             return ("", "");
+        }
+
+        public static string ResolveFieldName(string modelName, string col)
+        {
+            if (string.IsNullOrEmpty(modelName) || string.IsNullOrEmpty(col)) return col;
+            var entries = GetFieldEntries(modelName);
+            if (entries.Count == 0) return col;
+            foreach (var e in entries)
+                if (string.Equals(e.Name, col, StringComparison.Ordinal)) return e.Name;
+            foreach (var e in entries)
+                if (string.Equals(e.Name, col, StringComparison.OrdinalIgnoreCase)) return e.Name;
+            var targetSnake = ToSnakeCase(col);
+            foreach (var e in entries)
+                if (string.Equals(ToSnakeCase(e.Name), targetSnake, StringComparison.Ordinal)) return e.Name;
+            return col;
         }
 
         public static bool ModelHasField(string modelName, string col)

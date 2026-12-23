@@ -1448,15 +1448,16 @@ namespace An5Orm
                 if (!prop.CanRead || modelRelations.ContainsKey(prop.Name) || prop.Name == "_count") continue;
                 var val = prop.GetValue(entity);
                 if (val == null) continue;
+                var colName = An5Metadata.ResolveFieldName(_modelName, prop.Name);
                 bool isIdProp = !string.IsNullOrEmpty(idFieldName)
-                    ? prop.Name.Equals(idFieldName, StringComparison.OrdinalIgnoreCase)
-                    : prop.Name.Equals("Id", StringComparison.OrdinalIgnoreCase);
+                    ? colName.Equals(idFieldName, StringComparison.OrdinalIgnoreCase)
+                    : colName.Equals("Id", StringComparison.OrdinalIgnoreCase);
                 if (isIdProp && !IsStringIdType(idRawType))
                 {
                     if ((val is int iv && iv == 0) || (val is long lv && lv == 0L))
                         continue;
                 }
-                rawScalars[prop.Name] = val;
+                rawScalars[colName] = val;
             }
 
             var created = ExecuteCreateAndFetch(rawScalars, idFieldName, idRawType);
