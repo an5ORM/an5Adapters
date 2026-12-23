@@ -101,12 +101,17 @@ export interface NamedParamOptions {
 }
 
 /**
- * Rewrites standalone `@name` placeholders outside SQL literals, quoted identifiers,
- * comments, and `@@` system/session-variable prefixes.
+ * Walks a SQL string while skipping comments (`--`, `/* *\/`), string literals
+ * (`'...'`), quoted/bracketed identifiers (`"..."`, `` `...` ``, `[...]`), and
+ * PostgreSQL dollar-quoted blocks (`$tag$...$tag$`).
+ *
+ * The callback receives `(query, index)` for each unquoted character/token and
+ * may return `{ replacement, nextIndex }` to substitute a span or `null` to
+ * keep the current character verbatim.
  */
-export function substituteNamedParameters(
+function transformSqlOutsideLiterals(
   query: string,
-  formatParam: (name: string) => string,
+  onToken: (source: string, index: number) => { replacement: string; nextIndex: number } | null,
   options?: NamedParamOptions,
 ): string {
   const allowBackslash = options?.allowBackslashEscape === true;
@@ -190,26 +195,11 @@ export function substituteNamedParameters(
       }
     }
 
-    // @ placeholder: leave @@system_var and word@email tokens untouched
-    if (ch === '@') {
-      const prev = i > 0 ? query[i - 1]! : '';
-      if (query[i + 1] === '@') {
-        let j = i;
-        while (j < query.length && query[j] === '@') j++;
-        while (j < query.length && /\w/.test(query[j]!)) j++;
-        out += query.slice(i, j);
-        i = j;
-        continue;
-      }
-      if (!/\w/.test(prev)) {
-        const nameMatch = query.slice(i + 1).match(/^\w+/);
-        if (nameMatch) {
-          const name = nameMatch[0];
-          out += formatParam(name);
-          i += 1 + name.length;
-          continue;
-        }
-      }
+    const hit = onToken(query, i);
+    if (hit) {
+      out += hit.replacement;
+      i = hit.nextIndex;
+      continue;
     }
 
     out += ch;
@@ -217,6 +207,84 @@ export function substituteNamedParameters(
   }
 
   return out;
+}
+
+/**
+ * Rewrites standalone `@name` placeholders outside SQL literals, quoted identifiers,
+ * comments, and `@@` system/session-variable prefixes.
+ */
+export function substituteNamedParameters(
+  query: string,
+  formatParam: (name: string) => string,
+  options?: NamedParamOptions,
+): string {
+  return transformSqlOutsideLiterals(
+    query,
+    (source, i) => {
+      if (source[i] !== '@') return null;
+      const prev = i > 0 ? source[i - 1]! : '';
+      if (source[i + 1] === '@') {
+        let j = i;
+        while (j < source.length && source[j] === '@') j++;
+        while (j < source.length && /\w/.test(source[j]!)) j++;
+        return { replacement: source.slice(i, j), nextIndex: j };
+      }
+      if (!/\w/.test(prev)) {
+        const nameMatch = source.slice(i + 1).match(/^\w+/);
+        if (nameMatch) {
+          const name = nameMatch[0];
+          return { replacement: formatParam(name), nextIndex: i + 1 + name.length };
+        }
+      }
+      return null;
+    },
+    options,
+  );
+}
+
+/**
+ * Normalizes positional raw SQL placeholders (`$1`, `$2` on PostgreSQL; `?` on
+ * MySQL and SQLite) into `@p_0`, `@p_1`, ... outside string literals, comments,
+ * and quoted identifiers while building the matching parameter map.
+ */
+export function preparePositionalRawQuery(
+  query: string,
+  values: any[],
+  dialect: Dialect,
+): { query: string; params: Record<string, any> } {
+  const params: Record<string, any> = {};
+  values.forEach((v, i) => { params[`p_${i}`] = v; });
+
+  if (values.length === 0) {
+    return { query, params };
+  }
+
+  if (dialect === 'postgres') {
+    const translated = transformSqlOutsideLiterals(query, (source, i) => {
+      if (source[i] !== '$') return null;
+      const match = source.slice(i).match(/^\$([1-9]\d*)(?!\w)/);
+      if (!match) return null;
+      const pos = Number.parseInt(match[1]!, 10) - 1;
+      if (pos < 0 || pos >= values.length) return null;
+      return { replacement: `@p_${pos}`, nextIndex: i + match[0].length };
+    });
+    return { query: translated, params };
+  }
+
+  if (dialect === 'mysql' || dialect === 'sqlite') {
+    let idx = 0;
+    const translated = transformSqlOutsideLiterals(
+      query,
+      (source, i) => {
+        if (source[i] !== '?' || idx >= values.length) return null;
+        return { replacement: `@p_${idx++}`, nextIndex: i + 1 };
+      },
+      { allowBackslashEscape: dialect === 'mysql' },
+    );
+    return { query: translated, params };
+  }
+
+  return { query, params };
 }
 
 export function sanitizeParamName(name: string): string {

@@ -87,6 +87,7 @@ import {
   buildHaving,
   buildOrderBy,
   parseWhere,
+  preparePositionalRawQuery,
   quote,
   quoteTable,
   sanitizeParamName,
@@ -211,6 +212,33 @@ function parseIncludePageBound(value: unknown, field: 'take' | 'skip', relKey: s
     throw new Error(`Include.${field} for relation '${relKey}' must be a non-negative integer`);
   }
   return { has: true, value: n };
+}
+
+const AUTO_STRING_ID_TYPES = new Set([
+  'string',
+  'uuid',
+  'uniqueidentifier',
+  'nvarchar',
+  'varchar',
+  'char',
+  'nchar',
+  'text',
+  'ntext',
+]);
+
+function isAutoStringIdField(fields: Record<string, any>, idFieldName?: string): boolean {
+  if (!idFieldName) return false;
+  const fieldDef: any = fields[idFieldName];
+  const rawType = typeof fieldDef === 'string'
+    ? fieldDef
+    : (fieldDef?.ts || fieldDef?.sql || fieldDef?.type || '');
+  const normalized = String(rawType)
+    .trim()
+    .replace(/\?$/, '')
+    .replace(/\(.*\)$/, '')
+    .trim()
+    .toLowerCase();
+  return AUTO_STRING_ID_TYPES.has(normalized);
 }
 
 function collectIncludeKeys(include: any): string[] {
@@ -602,33 +630,15 @@ export class An5Adapter {
   async $queryRawUnsafe<T = any>(query: string, ...values: any[]): Promise<T[]> {
     if (this.sheetsAdapter) return this.sheetsAdapter.$queryRawUnsafe<T>(query, ...values);
     const engine = await this.requireEngine();
-    const params: Record<string, any> = {};
-    values.forEach((v, i) => { params[`p_${i}`] = v; });
-    let q = query;
-    if (this.dialect === 'postgres') {
-      let idx = 0;
-      q = q.replace(/\$\d+/g, () => `@p_${idx++}`);
-    } else if (this.dialect === 'mysql') {
-      let idx = 0;
-      q = q.replace(/\?/g, () => `@p_${idx++}`);
-    }
-    return engine.exec<T>(q, params);
+    const prepared = preparePositionalRawQuery(query, values, this.dialect);
+    return engine.exec<T>(prepared.query, prepared.params);
   }
 
   async $executeRaw(query: string, ...values: any[]): Promise<number> {
     if (this.sheetsAdapter) return this.sheetsAdapter.$executeRaw(query, ...values);
     const engine = await this.requireEngine();
-    const params: Record<string, any> = {};
-    values.forEach((v, i) => { params[`p_${i}`] = v; });
-    let q = query;
-    if (this.dialect === 'postgres') {
-      let idx = 0;
-      q = q.replace(/\$\d+/g, () => `@p_${idx++}`);
-    } else if (this.dialect === 'mysql') {
-      let idx = 0;
-      q = q.replace(/\?/g, () => `@p_${idx++}`);
-    }
-    return engine.executeRaw(q, params);
+    const prepared = preparePositionalRawQuery(query, values, this.dialect);
+    return engine.executeRaw(prepared.query, prepared.params);
   }
 
   async $executeRawUnsafe(query: string, ...values: any[]): Promise<number> {
@@ -938,6 +948,22 @@ export class An5AdapterTx {
     return this.handle.executeRaw(query, params);
   }
 
+  async $queryRawUnsafe<T = any>(query: string, ...values: any[]): Promise<T[]> {
+    this.ensureOpen();
+    const prepared = preparePositionalRawQuery(query, values, this.dialect);
+    return this.handle.exec<T>(prepared.query, prepared.params);
+  }
+
+  async $executeRaw(query: string, ...values: any[]): Promise<number> {
+    this.ensureOpen();
+    const prepared = preparePositionalRawQuery(query, values, this.dialect);
+    return this.handle.executeRaw(prepared.query, prepared.params);
+  }
+
+  async $executeRawUnsafe(query: string, ...values: any[]): Promise<number> {
+    return this.$executeRaw(query, ...values);
+  }
+
   async $commit(): Promise<void> {
     this.ensureOpen();
     this.closed = true;
@@ -1178,12 +1204,8 @@ export class AdapterTableClient<T = any> {
     const idFieldName = resolveIdField(fields);
 
     const data: any = this.encodeVectorFields(rawData);
-    if (idFieldName) {
-      const fieldDef: any = fields[idFieldName];
-      const rawType = typeof fieldDef === 'string' ? fieldDef : (fieldDef?.ts || fieldDef?.sql || fieldDef?.type || '');
-      const normalizedType = String(rawType).toLowerCase();
-      const isStringType = ['string', 'uuid', 'uniqueidentifier', 'nvarchar', 'varchar', 'text'].includes(normalizedType);
-      if (isStringType && !data[idFieldName]) data[idFieldName] = generateUUID();
+    if (idFieldName && isAutoStringIdField(fields, idFieldName) && !data[idFieldName]) {
+      data[idFieldName] = generateUUID();
     }
 
     const hasExplicitOrGeneratedId = Boolean(idFieldName && data[idFieldName] !== undefined && data[idFieldName] !== null);
@@ -1298,10 +1320,8 @@ export class AdapterTableClient<T = any> {
 
     const fields = getFieldsForModel(this.modelName);
     const idFieldName = resolveIdField(fields);
-    const idDef = idFieldName ? fields[idFieldName] : undefined;
-    const idType = typeof idDef === 'string' ? idDef : (idDef?.ts || idDef?.sql || idDef?.type || '');
-    const generatesId = ['string', 'uuid', 'uniqueidentifier', 'nvarchar', 'varchar', 'text'].includes(String(idType).toLowerCase());
-    const needsGeneratedId = idFieldName && generatesId && args.data.some(row => !(row as any)[idFieldName]);
+    const generatesId = isAutoStringIdField(fields, idFieldName);
+    const needsGeneratedId = Boolean(idFieldName && generatesId && args.data.some(row => !(row as any)[idFieldName]));
 
     // Rows needing generated IDs follow create's default handling.
     if (firstCols.length > 0 && sameColumns && !needsGeneratedId && !args.skipDuplicates) {
@@ -1361,6 +1381,9 @@ export class AdapterTableClient<T = any> {
     }
 
     const updatedRecord = (await this.findFirst({ where: args.where })) as any;
+    if (!updatedRecord) {
+      return null as unknown as T;
+    }
 
     // Handle nested writes
     for (const [relKey, relWrite] of Object.entries(relationWrites)) {
@@ -1425,10 +1448,17 @@ export class AdapterTableClient<T = any> {
     return { count };
   }
 
-  async delete(args: { where: any }): Promise<T> {
-    const existing = await this.findFirst({ where: args.where });
+  async delete(args: { where: any; include?: any; select?: any }): Promise<T> {
     const params: Record<string, any> = {};
     const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, '', this.whereContext());
+    if (!whereSql) {
+      throw new Error('delete requires a non-empty where filter');
+    }
+    const existing = await this.findFirst({
+      where: args.where,
+      ...(args.include ? { include: args.include } : {}),
+      ...(args.select ? { select: args.select } : {}),
+    });
     await this.doExecuteRaw(`DELETE FROM ${this.tableName} WHERE ${whereSql}`, params);
     return existing as T;
   }
@@ -1441,11 +1471,20 @@ export class AdapterTableClient<T = any> {
     return { count };
   }
 
-  async upsert(args: { where: any; create: Partial<T>; update: Partial<T> }): Promise<T> {
+  async upsert(args: { where: any; create: Partial<T> | any; update: Partial<T> | any; include?: any; select?: any }): Promise<T> {
     const existing = await this.findFirst({ where: args.where });
     return existing
-      ? this.update({ where: args.where, data: args.update })
-      : this.create({ data: args.create });
+      ? this.update({
+          where: args.where,
+          data: args.update,
+          ...(args.include ? { include: args.include } : {}),
+          ...(args.select ? { select: args.select } : {}),
+        })
+      : this.create({
+          data: args.create,
+          ...(args.include ? { include: args.include } : {}),
+          ...(args.select ? { select: args.select } : {}),
+        });
   }
 
   async aggregate(args: any): Promise<any> {

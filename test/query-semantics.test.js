@@ -5,7 +5,8 @@ try { ({ DatabaseSync } = require('node:sqlite')); } catch (error) {
   if (error.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') throw error;
 }
 const test = (name, fn) => nodeTest(name, { skip: !DatabaseSync && 'SQLite regression tests require Node.js 22.13+' }, fn);
-const { parseWhere, buildHaving, quote, quoteTable } = require('../dist/base/sql.js');
+const { parseWhere, buildHaving, preparePositionalRawQuery, quote, quoteTable } = require('../dist/base/sql.js');
+const { createAn5Adapter } = require('../dist/an5Adapter.js');
 const { matchWhere, matchHaving } = require('../dist/googlesheets/helpers.js');
 const { SheetsTableClient } = require('../dist/googlesheets/tableClient.js');
 const { substParams } = require('../dist/googlesheets/sqlExecutor.js');
@@ -1046,6 +1047,165 @@ nodeTest('AdapterTableClient.create uses RETURNING *, OUTPUT INSERTED.*, insertI
     assert.equal(stubRow.id, 2);
     assert.ok(stubQueries[1].includes('ORDER BY [id] DESC'), stubQueries[1]);
   } finally {
+    setAdapterMetadata({});
+  }
+});
+
+nodeTest('preparePositionalRawQuery preserves literals and supports repeated or reordered placeholders', () => {
+  const pg = preparePositionalRawQuery(
+    "SELECT * FROM items WHERE b = $2 AND a = $1 OR c = $1 AND note = '$1 $2' /* $1 */ -- $2\nAND tag = $$price $1$$",
+    ['first', 'second'],
+    'postgres',
+  );
+  assert.equal(
+    pg.query,
+    "SELECT * FROM items WHERE b = @p_1 AND a = @p_0 OR c = @p_0 AND note = '$1 $2' /* $1 */ -- $2\nAND tag = $$price $1$$",
+  );
+  assert.deepEqual(pg.params, { p_0: 'first', p_1: 'second' });
+
+  const my = preparePositionalRawQuery(
+    "SELECT * FROM items WHERE a = ? AND note = 'why\\'? ok?' AND b = ?",
+    [1, 2],
+    'mysql',
+  );
+  assert.equal(
+    my.query,
+    "SELECT * FROM items WHERE a = @p_0 AND note = 'why\\'? ok?' AND b = @p_1",
+  );
+  assert.deepEqual(my.params, { p_0: 1, p_1: 2 });
+
+  const sq = preparePositionalRawQuery(
+    "SELECT * FROM items WHERE a = ? AND note = 'what?' AND b = ?",
+    ['x', 'y'],
+    'sqlite',
+  );
+  assert.equal(sq.query, "SELECT * FROM items WHERE a = @p_0 AND note = 'what?' AND b = @p_1");
+  assert.deepEqual(sq.params, { p_0: 'x', p_1: 'y' });
+});
+
+function makeSqliteMockEngine(sqliteDb) {
+  const runSql = (sql, params = {}) => {
+    const stmt = sqliteDb.prepare(sql);
+    if (/^\s*(?:SELECT|WITH|PRAGMA)\b/i.test(sql) || /\bRETURNING\b/i.test(sql)) {
+      return stmt.all(params);
+    }
+    stmt.run(params);
+    return [];
+  };
+  return {
+    dialect: 'sqlite',
+    exec: async (sql, params) => runSql(sql, params),
+    executeRaw: async (sql, params) => sqliteDb.prepare(sql).run(params || {}).changes,
+    connect: async () => {},
+    disconnect: async () => {},
+    beginTransaction: async () => {
+      sqliteDb.exec('BEGIN');
+      let done = false;
+      return {
+        exec: async (sql, params) => runSql(sql, params),
+        executeRaw: async (sql, params) => sqliteDb.prepare(sql).run(params || {}).changes,
+        commit: async () => { if (!done) { sqliteDb.exec('COMMIT'); done = true; } },
+        rollback: async () => { if (!done) { sqliteDb.exec('ROLLBACK'); done = true; } },
+      };
+    },
+  };
+}
+
+test('An5Adapter and An5AdapterTx support positional raw queries on SQLite transactions', async () => {
+  const sqliteDb = new DatabaseSync(':memory:');
+  sqliteDb.exec('CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)');
+  const db = createAn5Adapter({ engine: makeSqliteMockEngine(sqliteDb) });
+  try {
+    const inserted = await db.$executeRaw("INSERT INTO items (id, label) VALUES (?, 'ok?')", 1);
+    assert.equal(inserted, 1);
+
+    await db.$transaction(async (tx) => {
+      const n = await tx.$executeRawUnsafe('INSERT INTO items (id, label) VALUES (?, ?)', 2, 'in-tx?');
+      assert.equal(n, 1);
+      const rows = await tx.$queryRawUnsafe("SELECT label FROM items WHERE id = ? OR label = 'other?'", 2);
+      assert.deepEqual(rows.map(r => r.label), ['in-tx?']);
+    });
+
+    const interactiveTx = await db.$begin();
+    await interactiveTx.$executeRaw('UPDATE items SET label = ? WHERE id = ?', 'updated', 1);
+    await interactiveTx.$rollback();
+
+    const finalRows = await db.$queryRawUnsafe('SELECT id, label FROM items WHERE id >= ? ORDER BY id', 1);
+    assert.deepEqual(finalRows.map(r => ({ id: r.id, label: r.label })), [
+      { id: 1, label: 'ok?' },
+      { id: 2, label: 'in-tx?' },
+    ]);
+  } finally {
+    sqliteDb.close();
+  }
+});
+
+test('SQLite AdapterTableClient handles parameterized string PKs, upsert/delete include+select, and no-match update', async () => {
+  const { setAdapterMetadata } = require('../dist/base/metadata.js');
+  const db = new DatabaseSync(':memory:');
+  setAdapterMetadata({
+    modelToTable: { Author: 'authors', Book: 'books' },
+    modelFields: {
+      Author: { id: { sql: 'NVARCHAR(64)', isId: true }, name: { sql: 'TEXT' } },
+      Book: { id: { ts: 'VARCHAR(36)?', isId: true }, title: { sql: 'TEXT' }, authorId: { sql: 'NVARCHAR(64)' } },
+    },
+    relationMap: {
+      Author: { books: { modelName: 'Book', relationType: 'many', foreignKey: 'authorId', localKey: 'id' } },
+      Book: { author: { modelName: 'Author', relationType: 'one', foreignKey: 'authorId', localKey: 'id' } },
+    },
+  });
+  const adapter = createAn5Adapter({ engine: makeSqliteMockEngine(db) });
+  try {
+    db.exec('CREATE TABLE authors (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL); CREATE TABLE books (id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, authorId TEXT)');
+    const authors = adapter.table('Author');
+    const books = adapter.table('Book');
+
+    const ada = await authors.create({ data: { name: 'Ada' } });
+    assert.match(ada.id, /^[0-9a-f-]{36}$/i);
+
+    assert.deepEqual(await books.createMany({
+      data: [{ title: 'Notes', authorId: ada.id }, { title: 'Engines', authorId: ada.id }],
+    }), { count: 2 });
+    const allBooks = await books.findMany();
+    assert.equal(allBooks.length, 2);
+    for (const b of allBooks) assert.match(b.id, /^[0-9a-f-]{36}$/i);
+
+    const upsertedNew = await authors.upsert({
+      where: { id: 'author-new' },
+      create: { id: 'author-new', name: 'Grace' },
+      update: { name: 'Grace Updated' },
+      select: { name: true },
+    });
+    assert.deepEqual(upsertedNew, { name: 'Grace' });
+
+    const upsertedExisting = await authors.upsert({
+      where: { id: 'author-new' },
+      create: { id: 'author-new', name: 'Grace' },
+      update: { name: 'Grace Updated' },
+      include: { books: true },
+    });
+    assert.equal(upsertedExisting.name, 'Grace Updated');
+    assert.deepEqual(upsertedExisting.books, []);
+
+    const missingUpdate = await authors.update({
+      where: { id: 'missing-id' },
+      data: { name: 'Nobody' },
+      include: { books: true },
+      select: { id: true, name: true },
+    });
+    assert.equal(missingUpdate, null);
+
+    const deletedAuthor = await authors.delete({
+      where: { id: ada.id },
+      include: { books: { orderBy: { title: 'asc' } } },
+    });
+    assert.equal(deletedAuthor.name, 'Ada');
+    assert.deepEqual(deletedAuthor.books.map(b => b.title), ['Engines', 'Notes']);
+    assert.equal(await authors.findFirst({ where: { id: ada.id } }), null);
+
+    await assert.rejects(authors.delete({ where: {} }), /requires a non-empty where filter/);
+  } finally {
+    db.close();
     setAdapterMetadata({});
   }
 });
