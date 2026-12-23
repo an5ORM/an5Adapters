@@ -689,6 +689,93 @@ class QuerySemantics(unittest.TestCase):
         finally:
             set_adapter_metadata({})
 
+    def test_python_sqlite_upsert_delete_projections_skip_duplicates_and_no_match_update(self):
+        from an5_adapter import create_an5_adapter
+
+        set_adapter_metadata({
+            "model_to_table": {"Author": "authors", "Book": "books"},
+            "model_fields": {
+                "Author": [
+                    {"name": "id", "sql": "NVARCHAR(64)", "isId": True},
+                    {"name": "name", "sql": "TEXT"},
+                ],
+                "Book": [
+                    {"name": "id", "type": "Optional[str]", "isId": True},
+                    {"name": "title", "sql": "TEXT"},
+                    {"name": "authorId", "sql": "NVARCHAR(64)"},
+                ],
+            },
+            "relation_map": {
+                "Author": {"books": {"modelName": "Book", "relationType": "many", "foreignKey": "authorId", "localKey": "id"}},
+                "Book": {"author": {"modelName": "Author", "relationType": "one", "foreignKey": "authorId", "localKey": "id"}},
+            },
+        })
+        db = create_an5_adapter("sqlite::memory:")
+        try:
+            db.execute_raw("CREATE TABLE authors (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL UNIQUE)")
+            db.execute_raw("CREATE TABLE books (id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, authorId TEXT)")
+
+            authors = db.table("Author")
+            books = db.table("Book")
+
+            ada = authors.create(data={"name": "Ada"})
+            self.assertEqual(len(ada["id"]), 36)
+
+            res = books.create_many(
+                [
+                    {"id": "b1", "title": "Notes", "authorId": ada["id"]},
+                    {"id": "b1", "title": "Duplicate", "authorId": ada["id"]},
+                    {"title": "Engines", "authorId": ada["id"]},
+                ],
+                skip_duplicates=True,
+            )
+            self.assertEqual(res, {"count": 2})
+
+            # Non-duplicate constraint errors (NOT NULL on name) must propagate even with skip_duplicates=True.
+            with self.assertRaises(Exception):
+                authors.create_many([{"id": "bad-author"}], skip_duplicates=True)
+
+            upserted_new = authors.upsert(
+                where={"id": "grace-id"},
+                create={"id": "grace-id", "name": "Grace"},
+                update={"name": "Grace Updated"},
+                select={"name": True},
+            )
+            self.assertEqual(upserted_new, {"name": "Grace"})
+
+            upserted_existing = authors.upsert(
+                where={"id": "grace-id"},
+                create={"id": "grace-id", "name": "Ignored"},
+                update={"name": "Grace Updated"},
+                include={"books": True},
+            )
+            self.assertEqual(upserted_existing["name"], "Grace Updated")
+            self.assertEqual(upserted_existing["books"], [])
+
+            # No-match update must return None without inserting orphan nested children.
+            missing = authors.update(
+                where={"id": "no-such-author"},
+                data={"name": "Ghost", "books": {"create": {"title": "Orphan"}}},
+                include={"books": True},
+                select={"id": True},
+            )
+            self.assertIsNone(missing)
+            self.assertEqual(books.count(where={"title": "Orphan"}), 0)
+
+            deleted = authors.delete(
+                where={"id": ada["id"]},
+                include={"books": {"order_by": {"title": "asc"}}},
+            )
+            self.assertEqual(deleted["name"], "Ada")
+            self.assertEqual([b["title"] for b in deleted["books"]], ["Engines", "Notes"])
+            self.assertIsNone(authors.find_first(where={"id": ada["id"]}))
+
+            with self.assertRaises(ValueError):
+                authors.delete(where={})
+        finally:
+            db.close()
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()

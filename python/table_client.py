@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import fields as dc_fields, is_dataclass
 import json
+import re
 import uuid
 from typing import Any, Dict, Generic, List, Optional, TypeVar
 try:
@@ -471,6 +472,53 @@ def _append_update_set(set_parts: List[str], values: List[Any], col: str, val: A
 T = TypeVar("T")
 
 
+_AUTO_STRING_ID_TYPES = frozenset({
+    "string",
+    "str",
+    "uuid",
+    "uniqueidentifier",
+    "nvarchar",
+    "varchar",
+    "char",
+    "nchar",
+    "text",
+    "ntext",
+})
+
+
+def _is_duplicate_key_error(err: Exception, dialect: str) -> bool:
+    """Match only unique/primary-key constraint violations for skip_duplicates."""
+    msg = str(err).lower()
+    if dialect == DIALECT_POSTGRES:
+        code = getattr(err, "pgcode", None) or getattr(err, "sqlstate", None)
+        if code == "23505":
+            return True
+        return "duplicate key value violates unique constraint" in msg
+    if dialect == DIALECT_MYSQL:
+        errno = getattr(err, "errno", None)
+        if errno == 1062:
+            return True
+        args = getattr(err, "args", ())
+        if args and args[0] == 1062:
+            return True
+        return "duplicate entry" in msg
+    if dialect == DIALECT_SQLITE:
+        errcode = getattr(err, "sqlite_errorcode", None)
+        errname = getattr(err, "sqlite_errorname", None)
+        if errcode in (1555, 2067) or errname in ("SQLITE_CONSTRAINT_PRIMARYKEY", "SQLITE_CONSTRAINT_UNIQUE"):
+            return True
+        return "unique constraint failed" in msg
+    if dialect == DIALECT_MSSQL:
+        return (
+            "2601" in msg
+            or "2627" in msg
+            or "cannot insert duplicate key" in msg
+            or "violation of primary key constraint" in msg
+            or "violation of unique key constraint" in msg
+        )
+    return False
+
+
 class AdapterTableClient(Generic[T]):
     """Typed table client.
 
@@ -709,10 +757,10 @@ class AdapterTableClient(Generic[T]):
         ).strip().lower()
         if not raw_type:
             return False
-        return any(
-            token in raw_type
-            for token in ("string", "str", "uuid", "uniqueidentifier", "nvarchar", "varchar", "text")
-        )
+        if raw_type.startswith("optional[") and raw_type.endswith("]"):
+            raw_type = raw_type[len("optional["):-1].strip()
+        base = re.sub(r"\(.*\)$", "", raw_type.rstrip("?").strip()).strip()
+        return base in _AUTO_STRING_ID_TYPES
 
     def create(self, data: Any, include=None, select=None) -> T:
         id_field = self._resolve_id_field()
@@ -808,8 +856,8 @@ class AdapterTableClient(Generic[T]):
             try:
                 self.create(row)
                 count += 1
-            except Exception:
-                if not skip_duplicates:
+            except Exception as err:
+                if not skip_duplicates or not _is_duplicate_key_error(err, self._dialect):
                     raise
         return {"count": count}
 
@@ -835,6 +883,8 @@ class AdapterTableClient(Generic[T]):
             self._adapter.execute(query, all_values)
 
         updated = self.find_first(where=where)
+        if updated is None:
+            return None
 
         # Handle nested relation writes
         relations = get_relations_for_model(self._model)
@@ -847,7 +897,7 @@ class AdapterTableClient(Generic[T]):
                 create_items = _to_list(rel_write["create"])
                 for item in create_items:
                     item_dict = _normalize_dataclass_dict(item) if is_dataclass(item) and not isinstance(item, type) else item
-                    merged = {**item_dict, relation["foreignKey"]: (updated or {}).get(relation["localKey"])}
+                    merged = {**item_dict, relation["foreignKey"]: updated.get(relation["localKey"])}
                     child_client.create(data=merged)
             if "update" in rel_write:
                 update_obj = rel_write["update"]
@@ -855,9 +905,9 @@ class AdapterTableClient(Generic[T]):
             if "disconnect" in rel_write:
                 child_client.update_many(where=rel_write["disconnect"], data={relation["foreignKey"]: None})
 
-        if include and updated:
+        if include:
             _resolve_includes(self._model, [updated], include, self._adapter)
-        if select and updated:
+        if select:
             if _has_relation_select(select, relations):
                 _resolve_includes(self._model, [updated], select, self._adapter)
             return _project_fields(updated, select, _collect_include_keys(include))
@@ -884,10 +934,12 @@ class AdapterTableClient(Generic[T]):
         count = self._adapter.execute(query, all_values)
         return {"count": count}
 
-    def delete(self, where: Dict) -> Optional[T]:
-        existing = self.find_first(where=where)
+    def delete(self, where: Dict, include=None, select=None) -> Optional[T]:
         params: Dict = {}
         where_sql = _parse_where(self._model, where, params, self._dialect)
+        if not where_sql:
+            raise ValueError("delete requires a non-empty where filter")
+        existing = self.find_first(where=where, include=include, select=select)
         query = f"DELETE FROM {self._table_sql} WHERE {where_sql}"
         self._adapter.execute(query, list(params.values()))
         return existing
@@ -901,11 +953,11 @@ class AdapterTableClient(Generic[T]):
         count = self._adapter.execute(query, list(params.values()))
         return {"count": count}
 
-    def upsert(self, where: Dict, create: Dict, update: Dict) -> T:
+    def upsert(self, where: Dict, create: Dict, update: Dict, include=None, select=None) -> T:
         existing = self.find_first(where=where)
         if existing:
-            return self.update(where=where, data=update) or existing
-        return self.create(data=create)
+            return self.update(where=where, data=update, include=include, select=select) or existing
+        return self.create(data=create, include=include, select=select)
 
     def aggregate(self, where=None, _count=None, _sum=None, _avg=None, _min=None, _max=None) -> Dict:
         _count = self._resolve_agg_fields(_count, allow_all=True) if isinstance(_count, (str, list, dict)) else _count
