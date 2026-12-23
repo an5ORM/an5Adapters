@@ -124,6 +124,86 @@ export class SheetsTableClient<T = any> {
     );
   }
 
+  private projectRow(row: Record<string, any>, select?: Record<string, any>): T {
+    const { __row, ...rest } = row;
+    if (!select) return rest as T;
+    const selectedKeys = Object.keys(select).filter(k => select[k] === true);
+    if (selectedKeys.length === 0) return rest as T;
+    const out: Record<string, any> = {};
+    for (const k of selectedKeys) {
+      out[k] = rest[k];
+    }
+    return out as T;
+  }
+
+  private resolveIdKind(): { idFieldName: string; kind: 'string' | 'numeric' | 'other' } | null {
+    const fields = this.fields;
+    const idFieldName = resolveIdField(fields);
+    if (!idFieldName) return null;
+    const fieldDef = fields[idFieldName];
+    const normalize = (raw: string) =>
+      raw
+        .trim()
+        .toLowerCase()
+        .replace(/\([^)]*\)/g, '')
+        .replace(/\?$/, '')
+        .trim();
+    const meta = typeof fieldDef === 'string' ? null : (fieldDef as Record<string, any>);
+    const sqlBase = normalize(meta?.sql || '');
+    const tsBase = normalize(typeof fieldDef === 'string' ? fieldDef : (meta?.ts || meta?.type || ''));
+    const numericTokens = ['int', 'integer', 'bigint', 'smallint', 'tinyint', 'serial', 'bigserial', 'smallserial', 'identity', 'numeric', 'decimal', 'real', 'float', 'double', 'number'];
+    const stringTokens = ['string', 'uuid', 'uniqueidentifier', 'nvarchar', 'varchar', 'text', 'char'];
+    const matchesAny = (val: string, tokens: string[]) => val.length > 0 && tokens.some(t => val === t || val.includes(t));
+
+    if (sqlBase.length > 0) {
+      if (matchesAny(sqlBase, numericTokens)) return { idFieldName, kind: 'numeric' };
+      if (matchesAny(sqlBase, stringTokens)) return { idFieldName, kind: 'string' };
+    }
+    if (matchesAny(tsBase, numericTokens)) return { idFieldName, kind: 'numeric' };
+    if (matchesAny(tsBase, stringTokens)) return { idFieldName, kind: 'string' };
+    return { idFieldName, kind: 'other' };
+  }
+
+  private async assignIds(rows: Record<string, any>[]): Promise<void> {
+    const info = this.resolveIdKind();
+    if (!info) return;
+    const { idFieldName, kind } = info;
+    if (kind === 'string') {
+      for (const data of rows) {
+        if (data[idFieldName] === undefined || data[idFieldName] === null || data[idFieldName] === '') {
+          data[idFieldName] = generateUUID();
+        }
+      }
+      return;
+    }
+    if (kind === 'numeric') {
+      const needsId = rows.some(data => data[idFieldName] === undefined || data[idFieldName] === null);
+      if (!needsId) return;
+      let maxId = 0;
+      if (typeof (this.adapter as any).getSheets === 'function') {
+        try {
+          const existing = await this.readAllRows();
+          for (const row of existing.rows) {
+            const parsed = Number(row[idFieldName]);
+            if (Number.isFinite(parsed) && parsed > maxId) maxId = Math.floor(parsed);
+          }
+        } catch {
+          // Empty or uninitialized sheet starts sequence at 1.
+        }
+      }
+      for (const data of rows) {
+        const current = data[idFieldName];
+        if (current !== undefined && current !== null) {
+          const parsed = Number(current);
+          if (Number.isFinite(parsed) && parsed > maxId) maxId = Math.floor(parsed);
+        } else {
+          maxId += 1;
+          data[idFieldName] = maxId;
+        }
+      }
+    }
+  }
+
   // ── CRUD ────────────────────────────────────────────────────────────────────
 
   async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; select?: any }): Promise<T[]> {
@@ -142,19 +222,7 @@ export class SheetsTableClient<T = any> {
     }
 
     const select = args?.select;
-    if (select) {
-      const selectedKeys = Object.keys(select).filter(k => select[k] === true);
-      return filtered.map(r => {
-        const obj: any = {};
-        for (const k of selectedKeys) obj[k] = r[k];
-        return obj as T;
-      });
-    }
-
-    return filtered.map(r => {
-      const { __row, ...rest } = r;
-      return rest as T;
-    });
+    return filtered.map(r => this.projectRow(r, select));
   }
 
   async findFirst(args?: { where?: any; orderBy?: any; select?: any }): Promise<T | null> {
@@ -162,8 +230,8 @@ export class SheetsTableClient<T = any> {
     return rows[0] ?? null;
   }
 
-  async findUnique(args: { where: any }): Promise<T | null> {
-    return this.findFirst({ where: args.where });
+  async findUnique(args: { where: any; select?: any }): Promise<T | null> {
+    return this.findFirst({ where: args.where, select: args.select });
   }
 
   async count(args?: { where?: any }): Promise<number> {
@@ -171,23 +239,20 @@ export class SheetsTableClient<T = any> {
     return rows.length;
   }
 
-  private assignId(data: any, fields: Record<string, any>): void {
-    const idFieldName = resolveIdField(fields);
-    if (!idFieldName) return;
-    const fieldDef = fields[idFieldName];
-    const rawType = typeof fieldDef === 'string' ? fieldDef : (fieldDef?.ts || fieldDef?.sql || '');
-    const isStringType = ['string', 'uuid', 'uniqueidentifier', 'nvarchar', 'varchar', 'text'].includes(rawType.toLowerCase());
-    if (isStringType && !data[idFieldName]) {
-      data[idFieldName] = generateUUID();
+  private mergeHeaderColumns(definedCols: string[]): string[] {
+    const merged = new Set<string>(definedCols);
+    for (const col of Object.keys(this.fields)) {
+      merged.add(col);
     }
+    return merged.size > 0 ? [...merged] : ['id'];
   }
 
-  async create(args: { data: Partial<T> }): Promise<T> {
-    const data: any = { ...args.data } as any;
-    this.assignId(data, this.fields);
+  async create(args: { data: Partial<T>; select?: any }): Promise<T> {
+    const data: Record<string, any> = { ...((args.data || {}) as Record<string, any>) };
+    await this.assignIds([data]);
 
-    const cols = Object.keys(data).filter(k => data[k] !== undefined);
-    const headers = await this.getOrCreateHeaders(cols);
+    const definedCols = Object.keys(data).filter(k => data[k] !== undefined);
+    const headers = await this.getOrCreateHeaders(this.mergeHeaderColumns(definedCols));
 
     for (const h of headers) {
       if (data[h] === undefined) data[h] = null;
@@ -197,24 +262,22 @@ export class SheetsTableClient<T = any> {
       this.rowToValues(data, headers),
     ]);
 
-    return data as T;
+    return this.projectRow(data, args.select);
   }
 
   async createMany(args: { data: Partial<T>[]; skipDuplicates?: boolean }): Promise<{ count: number }> {
     if (args.data.length === 0) return { count: 0 };
 
-    const fields = this.fields;
+    const prepared: Record<string, any>[] = args.data.map(item => ({ ...((item || {}) as Record<string, any>) }));
+    await this.assignIds(prepared);
+
     const allKeys = new Set<string>();
-    for (const row of args.data) Object.keys(row as any).forEach(k => allKeys.add(k));
-    const cols = [...allKeys];
-
-    const prepared: Record<string, any>[] = args.data.map(item => {
-      const data: any = { ...item } as any;
-      this.assignId(data, fields);
-      return data;
-    });
-
-    const headers = await this.getOrCreateHeaders(cols);
+    for (const row of prepared) {
+      for (const k of Object.keys(row)) {
+        if (row[k] !== undefined) allKeys.add(k);
+      }
+    }
+    const headers = await this.getOrCreateHeaders(this.mergeHeaderColumns([...allKeys]));
     const batchValues = prepared.map(data => {
       for (const h of headers) { if (data[h] === undefined) data[h] = null; }
       return this.rowToValues(data, headers);
@@ -226,7 +289,7 @@ export class SheetsTableClient<T = any> {
     return { count: batchValues.length };
   }
 
-  async update(args: { where: any; data: Partial<T> }): Promise<T> {
+  async update(args: { where: any; data: Partial<T>; select?: any }): Promise<T> {
     const { headers, rows } = await this.readAllRows();
     const matching = rows.filter(r => matchWhere(r, args.where));
     if (matching.length === 0) throw new Error('No record found matching where clause');
@@ -238,8 +301,7 @@ export class SheetsTableClient<T = any> {
       this.rowToValues(updated, headers),
     ]);
 
-    const { __row, ...rest } = updated;
-    return rest as T;
+    return this.projectRow(updated, args.select);
   }
 
   async updateMany(args: { where?: any; data: Partial<T> }): Promise<{ count: number }> {
@@ -267,7 +329,7 @@ export class SheetsTableClient<T = any> {
     return { count: matching.length };
   }
 
-  async delete(args: { where: any }): Promise<T> {
+  async delete(args: { where: any; select?: any }): Promise<T> {
     const { rows } = await this.readAllRows();
     const matching = rows.filter(r => matchWhere(r, args.where));
     if (matching.length === 0) throw new Error('No record found matching where clause');
@@ -278,8 +340,7 @@ export class SheetsTableClient<T = any> {
     if (!meta) throw new Error(`Sheet "${this.sheetName}" not found`);
     await this.deleteRowByIndex(target.__row, meta.sheetId);
 
-    const { __row, ...rest } = target;
-    return rest as T;
+    return this.projectRow(target, args.select);
   }
 
   async deleteMany(args?: { where?: any }): Promise<{ count: number }> {
@@ -346,12 +407,12 @@ export class SheetsTableClient<T = any> {
     );
   }
 
-  async upsert(args: { where: any; create: Partial<T>; update: Partial<T> }): Promise<T> {
+  async upsert(args: { where: any; create: Partial<T>; update: Partial<T>; select?: any }): Promise<T> {
     const existing = await this.findFirst({ where: args.where });
     if (existing) {
-      return this.update({ where: args.where, data: args.update });
+      return this.update({ where: args.where, data: args.update, select: args.select });
     }
-    return this.create({ data: args.create });
+    return this.create({ data: args.create, select: args.select });
   }
 
   async aggregate(args: any): Promise<any> {

@@ -323,6 +323,114 @@ nodeTest('Sheets create and createMany assign schema primary keys rather than fo
   } finally { setAdapterMetadata({}); }
 });
 
+nodeTest('Sheets createMany creates headers for auto-generated parameterized string IDs and supports numeric sequence + select', async () => {
+  const { setAdapterMetadata } = require('../dist/base/metadata.js');
+  const { SheetsTableClient } = require('../dist/googlesheets/tableClient.js');
+
+  function makeMemorySheetsAdapter(sheetTitle) {
+    let rows = [];
+    const fakeApi = {
+      spreadsheets: {
+        values: {
+          get: async ({ range }) => {
+            if (range.endsWith('!A1:ZZ1')) {
+              return { data: { values: rows.length > 0 ? [rows[0]] : [] } };
+            }
+            return { data: { values: rows } };
+          },
+          update: async ({ values: _unused, requestBody }) => {
+            if (rows.length === 0) rows.push(requestBody.values[0]);
+            else rows[0] = requestBody.values[0];
+          },
+          batchUpdate: async ({ requestBody }) => {
+            for (const entry of requestBody.data) {
+              const idx = Number(String(entry.range).split('!A')[1]) - 1;
+              rows[idx] = entry.values[0];
+            }
+          },
+        },
+        batchUpdate: async ({ requestBody }) => {
+          for (const req of requestBody.requests) {
+            if (req.deleteDimension) {
+              rows.splice(req.deleteDimension.range.startIndex, 1);
+            }
+          }
+        },
+      },
+    };
+    return {
+      config: { spreadsheetId: 'mem-sheet' },
+      rows: () => rows,
+      invalidateCache: () => {},
+      getSheetMeta: async (name) => (name === sheetTitle ? { sheetId: 1, title: sheetTitle } : null),
+      getSheets: async () => fakeApi,
+      appendRange: async (_range, values) => {
+        for (const v of values) rows.push(v);
+      },
+      writeRange: async (range, values) => {
+        const idx = Number(String(range).split('!A')[1]) - 1;
+        rows[idx] = values[0];
+      },
+    };
+  }
+
+  // 1. Parameterized NVARCHAR(64) PK: createMany must include generated 'token' column in sheet headers
+  setAdapterMetadata({
+    modelFields: {
+      Sessions: {
+        title: { ts: 'string', sql: 'NVARCHAR(100)' },
+        token: { sql: 'NVARCHAR(64)', isId: true },
+      },
+    },
+  });
+  try {
+    const strAdapter = makeMemorySheetsAdapter('Sessions');
+    const sessions = new SheetsTableClient(strAdapter, 'Sessions');
+    const batch = await sessions.createMany({ data: [{ title: 'first' }, { title: 'second' }] });
+    assert.deepEqual(batch, { count: 2 });
+    const storedStr = strAdapter.rows();
+    assert.deepEqual(storedStr[0], ['title', 'token']);
+    assert.match(storedStr[1][1], /^[0-9a-f-]{36}$/i);
+    assert.match(storedStr[2][1], /^[0-9a-f-]{36}$/i);
+    assert.notEqual(storedStr[1][1], storedStr[2][1]);
+  } finally { setAdapterMetadata({}); }
+
+  // 2. Numeric INTEGER PK: empty create({}), sequential batch with explicit override, and select projection across writes
+  setAdapterMetadata({
+    modelFields: {
+      Counters: {
+        seq: { ts: 'number', sql: 'INTEGER', isId: true },
+        label: { ts: 'string', sql: 'TEXT' },
+      },
+    },
+  });
+  try {
+    const numAdapter = makeMemorySheetsAdapter('Counters');
+    const counters = new SheetsTableClient(numAdapter, 'Counters');
+    const emptyCreated = await counters.create({ data: {} });
+    assert.equal(emptyCreated.seq, 1);
+
+    await counters.createMany({ data: [{ label: 'second' }, { seq: 10, label: 'explicit' }, { label: 'eleventh' }] });
+    const all = await counters.findMany();
+    assert.deepEqual(all.map(r => r.seq), [1, 2, 10, 11]);
+
+    const projectedCreate = await counters.create({ data: { label: 'projected' }, select: { seq: true } });
+    assert.deepEqual(projectedCreate, { seq: 12 });
+
+    const projectedUpdate = await counters.update({ where: { seq: 2 }, data: { label: 'renamed' }, select: { seq: true, label: true } });
+    assert.deepEqual(projectedUpdate, { seq: 2, label: 'renamed' });
+
+    const found = await counters.findUnique({ where: { seq: 2 }, select: { label: true } });
+    assert.deepEqual(found, { label: 'renamed' });
+
+    const projectedUpsert = await counters.upsert({ where: { seq: 99 }, create: { seq: 99, label: 'ninety-nine' }, update: { label: 'updated' }, select: { seq: true } });
+    assert.deepEqual(projectedUpsert, { seq: 99 });
+
+    const projectedDelete = await counters.delete({ where: { seq: 99 }, select: { label: true } });
+    assert.deepEqual(projectedDelete, { label: 'ninety-nine' });
+  } finally { setAdapterMetadata({}); }
+});
+
 
 for (const [operation, suffix, operand, expected] of [
   ['increment', 'inc', 2, 12], ['decrement', 'dec', 2, 8],
