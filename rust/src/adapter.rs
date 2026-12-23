@@ -60,39 +60,92 @@ fn generate_uuid() -> String {
     )
 }
 
+fn extract_declared_type(def: &Value) -> String {
+    def.get("sql")
+        .or_else(|| def.get("ts"))
+        .or_else(|| def.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_string_declared_type(declared: &str) -> bool {
+    matches!(
+        declared.split('(').next().unwrap_or("").trim(),
+        "string" | "uuid" | "uniqueidentifier" | "nvarchar" | "varchar" | "text" | "char"
+    )
+}
+
+fn resolve_id_field_meta(model: &str) -> Option<(String, String)> {
+    let fields = get_fields_for_model(model)?;
+    match fields {
+        Value::Object(map) => {
+            for (name, def) in &map {
+                if def.get("isId").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    return Some((name.clone(), extract_declared_type(&def)));
+                }
+            }
+            if let Some(def) = map.get("id") {
+                return Some(("id".to_string(), extract_declared_type(def)));
+            }
+            for (name, def) in &map {
+                if name.eq_ignore_ascii_case("id") {
+                    return Some((name.clone(), extract_declared_type(def)));
+                }
+            }
+            for (name, def) in &map {
+                if name.ends_with("_id") || name.ends_with("Id") {
+                    return Some((name.clone(), extract_declared_type(def)));
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for item in &items {
+                if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                    if item.get("isId").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        return Some((name.to_string(), extract_declared_type(item)));
+                    }
+                }
+            }
+            for item in &items {
+                if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                    if name == "id" {
+                        return Some((name.to_string(), extract_declared_type(item)));
+                    }
+                }
+            }
+            for item in &items {
+                if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                    if name.eq_ignore_ascii_case("id") {
+                        return Some((name.to_string(), extract_declared_type(item)));
+                    }
+                }
+            }
+            for item in &items {
+                if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                    if name.ends_with("_id") || name.ends_with("Id") {
+                        return Some((name.to_string(), extract_declared_type(item)));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Fills in a string primary key with a generated UUID when the caller omitted
 /// it and the schema declares that column as a string.
 fn apply_generated_primary_key(model: &str, data: &mut RowMap) {
-    let Some(fields) = get_fields_for_model(model) else {
+    let Some((id_name, declared)) = resolve_id_field_meta(model) else {
         return;
     };
-    let Some(fields) = fields.as_object() else {
-        return;
-    };
-
-    for (name, def) in fields {
-        let is_id = def
-            .get("isId")
-            .and_then(|v| v.as_bool())
-            .unwrap_or_else(|| name.eq_ignore_ascii_case("id"));
-        if !is_id || data.contains_key(name) {
-            continue;
-        }
-
-        let declared = def
-            .get("sql")
-            .or_else(|| def.get("ts"))
-            .or_else(|| def.get("type"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let is_string = matches!(
-            declared.split('(').next().unwrap_or("").trim(),
-            "string" | "uuid" | "uniqueidentifier" | "nvarchar" | "varchar" | "text" | "char"
-        );
-        if is_string {
-            data.insert(name.clone(), Value::String(generate_uuid()));
-        }
+    let missing = data
+        .get(&id_name)
+        .map_or(true, |v| v.is_null() || v.as_str() == Some(""));
+    if missing && is_string_declared_type(&declared) {
+        data.insert(id_name, Value::String(generate_uuid()));
     }
 }
 
@@ -369,6 +422,15 @@ impl An5Adapter {
             q = bind_value(q, a);
         }
         Ok(q.execute(&self.pool).await?.rows_affected())
+    }
+
+    /// Execute an INSERT statement and return the database-generated insert id if the driver reports one.
+    async fn execute_insert(&self, sql: &str, args: &[Value]) -> Result<Option<i64>> {
+        let mut q = sqlx::query(sql);
+        for a in args {
+            q = bind_value(q, a);
+        }
+        Ok(q.execute(&self.pool).await?.last_insert_id())
     }
 
     /// Run `f` inside a transaction, committing on success and rolling back on
@@ -672,17 +734,17 @@ impl TableClient {
     }
 
     /// Insert one row and return it.
+    /// Insert a single row and return the persisted record.
     ///
-    /// Uses the dialect's returning clause (`OUTPUT INSERTED.*` on SQL Server,
-    /// `RETURNING *` on PostgreSQL/SQLite) so database-generated columns such
-    /// as an auto-increment id come back populated. Falls back to the submitted
-    /// values when the engine does not support it.
+    /// Uses the dialect's returning mechanism (`OUTPUT INSERTED.*` on SQL Server,
+    /// `RETURNING *` on PostgreSQL/SQLite, `last_insert_id()` on MySQL) so
+    /// database-generated columns such as auto-increment primary keys and
+    /// column defaults come back populated even when two rows share identical
+    /// non-key values or `data` is empty.
     pub async fn create(&self, data: &RowMap) -> Result<RowMap> {
-        if data.is_empty() {
-            return Err("create requires at least one field".into());
-        }
         let mut data = data.clone();
         apply_generated_primary_key(&self.table_name, &mut data);
+        let id_field_name = resolve_id_field_meta(&self.table_name).map(|(name, _)| name);
         let data = &self.encode_vector_fields(&data);
         let (scalars, _relations) = split_relation_writes(&self.table_name, data);
 
@@ -690,19 +752,34 @@ impl TableClient {
         let mut placeholders: Vec<String> = Vec::new();
         let mut args: Vec<Value> = Vec::new();
         for (k, v) in &scalars {
+            if id_field_name.as_deref() == Some(k.as_str()) && v.is_null() {
+                continue;
+            }
             cols.push(self.adapter.dialect.quote_identifier(k));
             placeholders.push(self.ph(args.len() + 1));
             args.push(v.clone());
         }
 
-        if self.adapter.dialect == Dialect::Mysql {
-            let sql = format!(
+        let has_explicit_or_generated_id = id_field_name
+            .as_deref()
+            .and_then(|k| scalars.get(k))
+            .is_some_and(|v| !v.is_null());
+
+        let base_insert_sql = if !cols.is_empty() {
+            format!(
                 "INSERT INTO {} ({}) VALUES ({})",
                 self.quoted_table(),
                 cols.join(", "),
                 placeholders.join(", ")
-            );
-            self.adapter.execute_raw(&sql, &args).await?;
+            )
+        } else if self.adapter.dialect == Dialect::Mysql {
+            format!("INSERT INTO {} () VALUES ()", self.quoted_table())
+        } else {
+            format!("INSERT INTO {} DEFAULT VALUES", self.quoted_table())
+        };
+
+        if has_explicit_or_generated_id {
+            self.adapter.execute_raw(&base_insert_sql, &args).await?;
             if let Some(pk_where) = primary_key_filter(&self.table_name, &scalars) {
                 if let Ok(Some(row)) = self
                     .find_first(&FindManyArgs {
@@ -718,40 +795,99 @@ impl TableClient {
             return Ok(scalars);
         }
 
-        let returning = match self.adapter.dialect {
-            Dialect::Mssql => " OUTPUT INSERTED.*",
-            Dialect::Postgres | Dialect::Sqlite => " RETURNING *",
-            Dialect::Mysql => "",
-        };
-        let sql = format!(
-            "INSERT INTO {} ({}) VALUES ({}){}",
-            self.quoted_table(),
-            cols.join(", "),
-            placeholders.join(", "),
-            returning
-        );
-
-        match self.adapter.query_raw(&sql, &args).await {
-            Ok(rows) if !rows.is_empty() => {
-                // The inserted row comes back with the vector still in its stored form,
-                // so it needs the same decoding a `find` would apply. Without it the
-                // caller receives the internal blob envelope where the vector should be.
-                Ok(self
-                    .decode_vector_rows(vec![rows.into_iter().next().unwrap()])
-                    .remove(0))
+        let mut created: Option<RowMap> = None;
+        match self.adapter.dialect {
+            Dialect::Postgres | Dialect::Sqlite => {
+                let sql = format!("{base_insert_sql} RETURNING *");
+                match self.adapter.query_raw(&sql, &args).await {
+                    Ok(rows) if !rows.is_empty() => {
+                        created = Some(
+                            self.decode_vector_rows(vec![rows.into_iter().next().unwrap()])
+                                .remove(0),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let msg = err.to_string().to_ascii_lowercase();
+                        if !msg.contains("returning") {
+                            return Err(err);
+                        }
+                        self.adapter.execute_raw(&base_insert_sql, &args).await?;
+                    }
+                }
             }
-            // The engine rejected the returning clause; insert without it.
-            _ => {
-                let sql = format!(
-                    "INSERT INTO {} ({}) VALUES ({})",
-                    self.quoted_table(),
-                    cols.join(", "),
-                    placeholders.join(", ")
-                );
-                self.adapter.execute_raw(&sql, &args).await?;
-                Ok(scalars)
+            Dialect::Mssql => {
+                let mssql_sql = if !cols.is_empty() {
+                    format!(
+                        "INSERT INTO {} ({}) OUTPUT INSERTED.* VALUES ({})",
+                        self.quoted_table(),
+                        cols.join(", "),
+                        placeholders.join(", ")
+                    )
+                } else {
+                    format!("INSERT INTO {} OUTPUT INSERTED.* DEFAULT VALUES", self.quoted_table())
+                };
+                match self.adapter.query_raw(&mssql_sql, &args).await {
+                    Ok(rows) if !rows.is_empty() => {
+                        created = Some(rows.into_iter().next().unwrap());
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        let msg = err.to_string().to_ascii_lowercase();
+                        if !msg.contains("output clause without an into clause") {
+                            return Err(err);
+                        }
+                        self.adapter.execute_raw(&base_insert_sql, &args).await?;
+                    }
+                }
+            }
+            Dialect::Mysql => {
+                if let Some(last_id) = self.adapter.execute_insert(&base_insert_sql, &args).await? {
+                    if last_id != 0 {
+                        if let Some(id_col) = id_field_name.as_deref() {
+                            created = self
+                                .find_first(&FindManyArgs {
+                                    r#where: Some(serde_json::json!({ id_col: last_id })),
+                                    take: 1,
+                                    ..Default::default()
+                                })
+                                .await?;
+                        }
+                    }
+                }
             }
         }
+
+        if let Some(row) = created {
+            return Ok(row);
+        }
+
+        let mut fallback_where = Map::new();
+        for (k, v) in &scalars {
+            if v.is_null() || v.is_object() {
+                continue;
+            }
+            fallback_where.insert(k.clone(), v.clone());
+        }
+        let order_by = id_field_name
+            .as_deref()
+            .map(|id_col| serde_json::json!({ id_col: "desc" }));
+        if let Some(row) = self
+            .find_first(&FindManyArgs {
+                r#where: if fallback_where.is_empty() {
+                    None
+                } else {
+                    Some(Value::Object(fallback_where))
+                },
+                order_by,
+                take: 1,
+                ..Default::default()
+            })
+            .await?
+        {
+            return Ok(row);
+        }
+        Ok(scalars)
     }
 
     /// Insert many rows, returning the number inserted.
@@ -2006,13 +2142,9 @@ fn skip_only_limit_clause(dialect: Dialect) -> &'static str {
 }
 
 fn primary_key_filter(model: &str, scalars: &RowMap) -> Option<Value> {
-    if let Some(Value::Object(fields)) = get_fields_for_model(model) {
-        for (name, def) in fields {
-            if def.get("isId").and_then(|v| v.as_bool()).unwrap_or(false) {
-                if let Some(v) = scalars.get(&name).filter(|v| !v.is_null()) {
-                    return Some(serde_json::json!({ name: v }));
-                }
-            }
+    if let Some((id_name, _)) = resolve_id_field_meta(model) {
+        if let Some(v) = scalars.get(&id_name).filter(|v| !v.is_null()) {
+            return Some(serde_json::json!({ id_name: v }));
         }
     }
     scalars

@@ -560,6 +560,66 @@ async fn run_live_adapter_suite(expected_dialect: Dialect, db_url: &str, label: 
         1
     );
 
+    // 7. Auto-increment create() and empty DEFAULT VALUES / () VALUES ()
+    let auto_users_tbl = format!("an5_rust_autoinc_{suffix}");
+    let auto_ddl = if expected_dialect == Dialect::Mysql {
+        format!(
+            "CREATE TABLE {} ({} INT AUTO_INCREMENT PRIMARY KEY, {} VARCHAR(191) NOT NULL DEFAULT 'anon')",
+            q(&auto_users_tbl),
+            q("id"),
+            q("name")
+        )
+    } else {
+        format!(
+            "CREATE TABLE {} ({} SERIAL PRIMARY KEY, {} TEXT NOT NULL DEFAULT 'anon')",
+            q(&auto_users_tbl),
+            q("id"),
+            q("name")
+        )
+    };
+    adapter
+        .execute_raw(&auto_ddl, &[])
+        .await
+        .expect("create auto_users");
+
+    adapter.set_metadata(AdapterMetadata {
+        model_to_table: HashMap::from([("AutoUser".to_string(), auto_users_tbl.clone())]),
+        model_fields: HashMap::from([(
+            "AutoUser".to_string(),
+            json!({
+                "id": { "ts": "number", "sql": "INT", "isId": true },
+                "name": { "ts": "string" }
+            }),
+        )]),
+        ..Default::default()
+    });
+    let auto_users = adapter.table("AutoUser");
+    let first_auto = auto_users
+        .create(json!({ "name": "Repeat" }).as_object().unwrap())
+        .await
+        .expect("live first autoinc create");
+    assert_eq!(first_auto.get("id").and_then(|v| v.as_i64()), Some(1));
+
+    let second_auto = auto_users
+        .create(json!({ "name": "Repeat" }).as_object().unwrap())
+        .await
+        .expect("live second identical autoinc create");
+    assert_eq!(second_auto.get("id").and_then(|v| v.as_i64()), Some(2));
+
+    let default_auto = auto_users
+        .create(&serde_json::Map::new())
+        .await
+        .expect("live empty default autoinc create");
+    assert_eq!(default_auto.get("id").and_then(|v| v.as_i64()), Some(3));
+    assert_eq!(
+        default_auto.get("name").and_then(|v| v.as_str()),
+        Some("anon")
+    );
+
+    let _ = adapter
+        .execute_raw(&format!("DROP TABLE IF EXISTS {}", q(&auto_users_tbl)), &[])
+        .await;
+
     // Clean up temporary database objects
     let _ = adapter
         .execute_raw(&format!("DROP VIEW IF EXISTS {}", q(&published_view)), &[])

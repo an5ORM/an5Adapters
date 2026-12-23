@@ -941,3 +941,90 @@ async fn upsert_returns_updated_row_and_include_supports_nested_options_and_coun
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn auto_increment_create_and_defaults() {
+    let _guard = METADATA_GUARD.lock().await;
+    let (db, _tmp) = adapter().await;
+
+    db.execute_raw(
+        "CREATE TABLE auto_users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT 'anon')",
+        &[],
+    )
+    .await
+    .expect("create auto_users");
+    db.execute_raw(
+        "CREATE TABLE customs (\"ownerId\" TEXT NOT NULL, \"key\" TEXT PRIMARY KEY, label TEXT NOT NULL)",
+        &[],
+    )
+    .await
+    .expect("create customs");
+
+    db.set_metadata(AdapterMetadata {
+        model_to_table: HashMap::from([
+            ("AutoUser".to_string(), "auto_users".to_string()),
+            ("Custom".to_string(), "customs".to_string()),
+        ]),
+        model_fields: HashMap::from([
+            (
+                "AutoUser".to_string(),
+                json!({
+                    "id": { "ts": "number", "sql": "INTEGER", "isId": true },
+                    "name": { "ts": "string" }
+                }),
+            ),
+            (
+                "Custom".to_string(),
+                json!([
+                    { "name": "ownerId", "ts": "string" },
+                    { "name": "key", "ts": "string", "isId": true },
+                    { "name": "label", "ts": "string" }
+                ]),
+            ),
+        ]),
+        ..Default::default()
+    });
+
+    let users = db.table("AutoUser");
+    let defaulted = users.create(&serde_json::Map::new()).await.expect("empty DEFAULT VALUES create");
+    assert_eq!(defaulted.get("id").and_then(|v| v.as_i64()), Some(1));
+    assert_eq!(defaulted.get("name").and_then(|v| v.as_str()), Some("anon"));
+
+    let first_dup = users
+        .create(json!({ "name": "Repeat" }).as_object().unwrap())
+        .await
+        .expect("first duplicate create");
+    assert_eq!(first_dup.get("id").and_then(|v| v.as_i64()), Some(2));
+
+    let second_dup = users
+        .create(json!({ "name": "Repeat" }).as_object().unwrap())
+        .await
+        .expect("second duplicate create");
+    assert_eq!(second_dup.get("id").and_then(|v| v.as_i64()), Some(3));
+
+    let null_id = users
+        .create(json!({ "id": null, "name": "NullId" }).as_object().unwrap())
+        .await
+        .expect("null id create");
+    assert_eq!(null_id.get("id").and_then(|v| v.as_i64()), Some(4));
+
+    let explicit = users
+        .create(json!({ "id": 99, "name": "Explicit" }).as_object().unwrap())
+        .await
+        .expect("explicit id create");
+    assert_eq!(explicit.get("id").and_then(|v| v.as_i64()), Some(99));
+
+    let custom_created = db
+        .table("Custom")
+        .create(
+            json!({ "ownerId": "owner-1", "label": "with-custom-pk" })
+                .as_object()
+                .unwrap(),
+        )
+        .await
+        .expect("array-shaped metadata custom isId create");
+    assert!(custom_created
+        .get("key")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty()));
+}
