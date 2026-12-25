@@ -117,14 +117,18 @@ type UpdateManyArgs struct {
 
 // DeleteArgs configures a Delete query.
 type DeleteArgs struct {
-	Where interface{}
+	Where   interface{}
+	Include interface{}
+	Select  interface{}
 }
 
 // UpsertArgs configures an Upsert query.
 type UpsertArgs struct {
-	Where  interface{}
-	Create map[string]interface{}
-	Update map[string]interface{}
+	Where   interface{}
+	Create  map[string]interface{}
+	Update  map[string]interface{}
+	Include interface{}
+	Select  interface{}
 }
 
 // AggregateArgs configures an Aggregate query.
@@ -595,15 +599,44 @@ func splitRelationWrites(modelName string, data map[string]interface{}) (scalars
 
 func isStringIdType(rawType string) bool {
 	normalized := strings.ToLower(strings.TrimSpace(rawType))
-	if normalized == "" {
+	normalized = strings.TrimPrefix(normalized, "*")
+	normalized = strings.TrimSuffix(normalized, "?")
+	if idx := strings.IndexByte(normalized, '('); idx >= 0 {
+		normalized = normalized[:idx]
+	}
+	normalized = strings.TrimSpace(normalized)
+	switch normalized {
+	case "string", "uuid", "uniqueidentifier", "nvarchar", "varchar", "char", "nchar", "text", "ntext":
+		return true
+	default:
 		return false
 	}
-	for _, token := range []string{"string", "uuid", "uniqueidentifier", "nvarchar", "varchar", "text"} {
-		if strings.Contains(normalized, token) {
-			return true
-		}
+}
+
+func isDuplicateKeyError(err error, dialect base.Dialect) bool {
+	if err == nil {
+		return false
 	}
-	return false
+	msg := strings.ToLower(err.Error())
+	switch dialect {
+	case base.DialectPostgres:
+		return strings.Contains(msg, "23505") || strings.Contains(msg, "duplicate key value violates unique constraint")
+	case base.DialectMysql:
+		return strings.Contains(msg, "error 1062") || strings.Contains(msg, "duplicate entry")
+	case base.DialectSqlite:
+		return strings.Contains(msg, "unique constraint failed") ||
+			strings.Contains(msg, "sqlite_constraint_unique") ||
+			strings.Contains(msg, "sqlite_constraint_primarykey") ||
+			strings.Contains(msg, "constraint failed: unique")
+	case base.DialectMssql:
+		return strings.Contains(msg, "2601") ||
+			strings.Contains(msg, "2627") ||
+			strings.Contains(msg, "cannot insert duplicate key") ||
+			strings.Contains(msg, "violation of primary key constraint") ||
+			strings.Contains(msg, "violation of unique key constraint")
+	default:
+		return false
+	}
 }
 
 // Create inserts one map row and returns the created record.
@@ -811,7 +844,7 @@ func normalizeItemList(value interface{}) []interface{} {
 	return nil
 }
 
-// CreateMany inserts rows one by one and optionally skips duplicate errors.
+// CreateMany inserts rows one by one and optionally skips duplicate-key errors.
 func (t *TableClient) CreateMany(ctx context.Context, args *CreateManyArgs) (map[string]interface{}, error) {
 	if args == nil {
 		args = &CreateManyArgs{}
@@ -820,7 +853,7 @@ func (t *TableClient) CreateMany(ctx context.Context, args *CreateManyArgs) (map
 	for _, row := range args.Data {
 		_, err := t.Create(ctx, &CreateArgs{Data: row})
 		if err != nil {
-			if args.SkipDuplicates {
+			if args.SkipDuplicates && isDuplicateKeyError(err, t.Adapter.Dialect) {
 				continue
 			}
 			return map[string]interface{}{"count": count}, err
@@ -1006,11 +1039,18 @@ func (t *TableClient) Delete(ctx context.Context, args *DeleteArgs) (map[string]
 	if args == nil {
 		return nil, fmt.Errorf("delete requires where")
 	}
-	existing, err := t.FindFirst(ctx, &FindManyArgs{Where: args.Where})
+	whereCond, queryArgs, err := t.buildWhereE(args.Where)
 	if err != nil {
 		return nil, err
 	}
-	whereCond, queryArgs, err := t.buildWhereE(args.Where)
+	if strings.TrimSpace(whereCond) == "" {
+		return nil, fmt.Errorf("delete requires a non-empty where filter")
+	}
+	existing, err := t.FindFirst(ctx, &FindManyArgs{
+		Where:   args.Where,
+		Include: args.Include,
+		Select:  args.Select,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1036,9 +1076,18 @@ func (t *TableClient) Upsert(ctx context.Context, args *UpsertArgs) (map[string]
 		return nil, err
 	}
 	if existing != nil {
-		return t.Update(ctx, &UpdateArgs{Where: args.Where, Data: args.Update})
+		return t.Update(ctx, &UpdateArgs{
+			Where:   args.Where,
+			Data:    args.Update,
+			Include: args.Include,
+			Select:  args.Select,
+		})
 	}
-	return t.Create(ctx, &CreateArgs{Data: args.Create})
+	return t.Create(ctx, &CreateArgs{
+		Data:    args.Create,
+		Include: args.Include,
+		Select:  args.Select,
+	})
 }
 
 // AggregateOptions defines aggregation expressions keyed by output alias.

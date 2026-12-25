@@ -702,6 +702,236 @@ func TestResolveIdFieldAndAutoIncrementCreate(t *testing.T) {
 	}
 }
 
+func TestWriteParityProjectionsSkipDuplicatesAndStringIdTypes(t *testing.T) {
+	ctx := context.Background()
+
+	// SkipDuplicates skips only dialect-specific unique/primary-key errors.
+	dupCases := []struct {
+		name string
+		dsn  string
+		dup  string
+		non  string
+	}{
+		{"postgres", "postgres://u:p@localhost:5432/app", "ERROR: duplicate key value violates unique constraint (23505)", "connection reset by peer"},
+		{"mysql", "mysql://u:p@localhost:3306/app", "Error 1062: Duplicate entry 'a' for key 'PRIMARY'", "Error 1048: Column 'name' cannot be null"},
+		{"mssql", "sqlserver://localhost:1433;database=app", "Violation of PRIMARY KEY constraint (2627)", "Cannot insert the value NULL into column 'name'"},
+	}
+	for _, tc := range dupCases {
+		adapter, state := openMockAdapter(t, "dup-"+tc.name, tc.dsn, nil)
+		base.SetAdapterMetadata(base.AdapterMetadata{
+			ModelToTable: map[string]string{"Item": "items"},
+			ModelFields: map[string]interface{}{
+				"Item": []map[string]interface{}{{"name": "id", "sql": "INT", "isId": true}},
+			},
+		})
+		state.execFn = func(string, []driver.NamedValue) (driver.Result, error) {
+			return nil, contextError(tc.dup)
+		}
+		state.queryFn = func(string, []driver.NamedValue) ([]string, [][]driver.Value) {
+			return []string{"id"}, nil
+		}
+		res, err := adapter.Table("Item").CreateMany(ctx, &an5adapters.CreateManyArgs{
+			Data:           []map[string]interface{}{{"id": 1}},
+			SkipDuplicates: true,
+		})
+		if err != nil || res["count"] != int64(0) {
+			t.Fatalf("%s expected duplicate error skipped, got res=%#v err=%v", tc.name, res, err)
+		}
+		state.execFn = func(string, []driver.NamedValue) (driver.Result, error) {
+			return nil, contextError(tc.non)
+		}
+		if _, err := adapter.Table("Item").CreateMany(ctx, &an5adapters.CreateManyArgs{
+			Data:           []map[string]interface{}{{"id": 1}},
+			SkipDuplicates: true,
+		}); err == nil {
+			t.Fatalf("%s expected non-duplicate error %q to propagate", tc.name, tc.non)
+		}
+	}
+
+	// Non-string/substring-only PK types must not trigger UUID generation.
+	base.SetAdapterMetadata(base.AdapterMetadata{
+		ModelToTable: map[string]string{"StructItem": "struct_items"},
+		ModelFields: map[string]interface{}{
+			"StructItem": []map[string]interface{}{
+				{"name": "id", "sql": "struct", "isId": true},
+				{"name": "label", "sql": "TEXT"},
+			},
+		},
+	})
+	nonStrAdapter, nonStrState := openMockAdapter(t, "non-str-pk", "sqlite://test.db", func(string, []driver.NamedValue) ([]string, [][]driver.Value) {
+		return []string{"id", "label"}, [][]driver.Value{{int64(1), "ok"}}
+	})
+	if _, err := nonStrAdapter.Table("StructItem").Create(ctx, &an5adapters.CreateArgs{Data: map[string]interface{}{"label": "ok"}}); err != nil {
+		t.Fatalf("StructItem Create: %v", err)
+	}
+	if len(nonStrState.queries) == 0 || !strings.Contains(nonStrState.queries[0].sql, "RETURNING *") {
+		t.Fatalf("expected non-string PK type 'struct' to use RETURNING * without UUID generation: %#v", nonStrState.queries)
+	}
+
+	base.SetAdapterMetadata(base.AdapterMetadata{
+		ModelToTable: map[string]string{"Author": "authors", "Book": "books"},
+		ModelFields: map[string]interface{}{
+			"Author": []map[string]interface{}{
+				{"name": "id", "sql": "NVARCHAR(64)", "isId": true},
+				{"name": "name", "sql": "TEXT"},
+			},
+			"Book": []map[string]interface{}{
+				{"name": "id", "sql": "CHAR(36)?", "isId": true},
+				{"name": "title", "sql": "TEXT"},
+				{"name": "authorId", "sql": "NVARCHAR(64)"},
+			},
+		},
+		RelationMap: map[string]map[string]base.RelationDef{
+			"Author": {
+				"books": {ModelName: "Book", RelationType: "many", ForeignKey: "authorId", LocalKey: "id"},
+			},
+		},
+	})
+	defer base.SetAdapterMetadata(base.AdapterMetadata{})
+
+	var lastBookInsertArgs []driver.NamedValue
+	var adaID string
+	authorRows := map[string]map[string]interface{}{}
+	adapter, state := openMockAdapter(t, "write-parity-sqlite", "sqlite://test.db", nil)
+	state.queryFn = func(query string, args []driver.NamedValue) ([]string, [][]driver.Value) {
+		switch {
+		case strings.HasPrefix(query, `INSERT INTO "authors"`) && strings.Contains(query, "RETURNING *"):
+			id := args[0].Value.(string)
+			name := args[1].Value.(string)
+			authorRows[id] = map[string]interface{}{"id": id, "name": name}
+			return []string{"id", "name"}, [][]driver.Value{{id, name}}
+		case strings.HasPrefix(query, `SELECT`) && strings.Contains(query, `"authors"`):
+			if len(args) > 0 {
+				id := args[0].Value.(string)
+				if r, ok := authorRows[id]; ok {
+					return []string{"id", "name"}, [][]driver.Value{{r["id"], r["name"]}}
+				}
+				return []string{"id", "name"}, nil
+			}
+			var out [][]driver.Value
+			for _, r := range authorRows {
+				out = append(out, []driver.Value{r["id"], r["name"]})
+			}
+			return []string{"id", "name"}, out
+		case strings.HasPrefix(query, `SELECT`) && strings.Contains(query, `"books"`):
+			if adaID != "" && len(args) > 0 && args[0].Value == adaID {
+				return []string{"id", "title", "authorId"}, [][]driver.Value{
+					{"b2", "Engines", adaID},
+					{"b1", "Notes", adaID},
+				}
+			}
+			return []string{"id", "title", "authorId"}, nil
+		}
+		return []string{"id"}, nil
+	}
+	state.execFn = func(query string, args []driver.NamedValue) (driver.Result, error) {
+		if strings.HasPrefix(query, `INSERT INTO "authors"`) {
+			if len(args) < 2 {
+				return nil, contextError("NOT NULL constraint failed: authors.name")
+			}
+			id := args[0].Value.(string)
+			name := args[1].Value.(string)
+			authorRows[id] = map[string]interface{}{"id": id, "name": name}
+			return mockExecResult(1), nil
+		}
+		if strings.HasPrefix(query, `INSERT INTO "books"`) {
+			lastBookInsertArgs = args
+			for _, a := range args {
+				if a.Value == "dup" {
+					return nil, contextError("UNIQUE constraint failed: books.id")
+				}
+			}
+			return mockExecResult(1), nil
+		}
+		if strings.HasPrefix(query, `UPDATE "authors"`) {
+			if len(args) >= 2 {
+				id := args[len(args)-1].Value.(string)
+				if r, ok := authorRows[id]; ok {
+					r["name"] = args[0].Value.(string)
+				}
+			}
+			return mockExecResult(1), nil
+		}
+		if strings.HasPrefix(query, `DELETE FROM "authors"`) {
+			if len(args) > 0 {
+				delete(authorRows, args[0].Value.(string))
+			}
+			return mockExecResult(1), nil
+		}
+		return mockExecResult(1), nil
+	}
+
+	authors := adapter.Table("Author")
+	books := adapter.Table("Book")
+
+	ada, err := authors.Create(ctx, &an5adapters.CreateArgs{Data: map[string]interface{}{"name": "Ada"}})
+	var ok bool
+	adaID, ok = ada["id"].(string)
+	if err != nil || !ok || len(adaID) != 36 {
+		t.Fatalf("expected generated UUID PK for NVARCHAR(64), got %#v err=%v", ada, err)
+	}
+
+	res, err := books.CreateMany(ctx, &an5adapters.CreateManyArgs{
+		Data: []map[string]interface{}{
+			{"id": "b1", "title": "Notes", "authorId": adaID},
+			{"id": "dup", "title": "Dup", "authorId": adaID},
+			{"title": "Engines", "authorId": adaID},
+		},
+		SkipDuplicates: true,
+	})
+	if err != nil || res["count"] != int64(2) {
+		t.Fatalf("CreateMany skipDuplicates = %#v err=%v", res, err)
+	}
+	if len(lastBookInsertArgs) == 0 {
+		t.Fatalf("expected CHAR(36)? Book row to execute INSERT with generated UUID")
+	}
+
+	if _, err := authors.CreateMany(ctx, &an5adapters.CreateManyArgs{
+		Data:           []map[string]interface{}{{"id": "bad-author"}},
+		SkipDuplicates: true,
+	}); err == nil {
+		t.Fatalf("expected NOT NULL constraint error to propagate even with SkipDuplicates=true")
+	}
+
+	upsertedNew, err := authors.Upsert(ctx, &an5adapters.UpsertArgs{
+		Where:  map[string]interface{}{"id": "grace-id"},
+		Create: map[string]interface{}{"id": "grace-id", "name": "Grace"},
+		Update: map[string]interface{}{"name": "Grace Updated"},
+		Select: map[string]bool{"name": true},
+	})
+	if err != nil || len(upsertedNew) != 1 || upsertedNew["name"] != "Grace" {
+		t.Fatalf("Upsert create select = %#v err=%v", upsertedNew, err)
+	}
+
+	upsertedExisting, err := authors.Upsert(ctx, &an5adapters.UpsertArgs{
+		Where:   map[string]interface{}{"id": "grace-id"},
+		Create:  map[string]interface{}{"id": "grace-id", "name": "Ignored"},
+		Update:  map[string]interface{}{"name": "Grace Updated"},
+		Include: map[string]interface{}{"books": true},
+	})
+	if err != nil || upsertedExisting["name"] != "Grace Updated" {
+		t.Fatalf("Upsert update include = %#v err=%v", upsertedExisting, err)
+	}
+	if _, ok := upsertedExisting["books"]; !ok {
+		t.Fatalf("expected books key on upserted author: %#v", upsertedExisting)
+	}
+
+	deleted, err := authors.Delete(ctx, &an5adapters.DeleteArgs{
+		Where:   map[string]interface{}{"id": adaID},
+		Include: map[string]interface{}{"books": map[string]interface{}{"orderBy": map[string]interface{}{"title": "asc"}}},
+	})
+	if err != nil || deleted["name"] != "Ada" {
+		t.Fatalf("Delete include = %#v err=%v", deleted, err)
+	}
+	if gotBooks, ok := deleted["books"].([]map[string]interface{}); !ok || len(gotBooks) != 2 || gotBooks[0]["title"] != "Engines" || gotBooks[1]["title"] != "Notes" {
+		t.Fatalf("expected hydrated books before delete, got %#v", deleted["books"])
+	}
+
+	if _, err := authors.Delete(ctx, &an5adapters.DeleteArgs{Where: map[string]interface{}{}}); err == nil {
+		t.Fatalf("expected empty Delete where filter to return error")
+	}
+}
+
 type contextError string
 
 func (e contextError) Error() string { return string(e) }
