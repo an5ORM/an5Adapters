@@ -118,6 +118,30 @@ object An5Smoke {
         check("kotlin nbase scoped search route") { reqs[2].indexOf("POST http://n.local/api/collections/docs_v2/search ") == 0 }
         check("kotlin nbase scoped delete route") { reqs[3].indexOf("DELETE http://n.local/api/collections/docs_v2/vectors/") == 0 }
 
+        var ktCreated = false
+        val nbaseCols = VectorProviders.connect("nbase://n.local") { m, u, _, _, _ ->
+            val tagged = "$u#"
+            when {
+                m == "GET" && tagged.indexOf("/api/collections#") >= 0 -> "{\"collections\":[{\"name\":\"docs_kt\",\"dim\":3}]}"
+                m == "GET" && tagged.indexOf("/api/collections/docs_kt#") >= 0 ->
+                    if (!ktCreated) throw java.io.IOException("Vector provider HTTP 404: missing") else "{\"name\":\"docs_kt\",\"dim\":3}"
+                m == "POST" && tagged.indexOf("/api/collections#") >= 0 -> { ktCreated = true; "{\"name\":\"docs_kt\",\"dim\":3}" }
+                m == "DELETE" && tagged.indexOf("/api/collections/docs_kt#") >= 0 -> { ktCreated = false; "{\"deleted\":true}" }
+                m == "POST" && tagged.indexOf("/api/collections/docs_kt/search/text#") >= 0 ->
+                    "{\"results\":[{\"id\":8,\"distance\":0.11,\"metadata\":{\"an5Id\":\"8\",\"an5Model\":\"Doc\"}}]}"
+                m == "POST" && tagged.indexOf("/api/collections/docs_kt/search/hybrid#") >= 0 ->
+                    "{\"results\":[{\"id\":8,\"distance\":0.02,\"metadata\":{\"an5Id\":\"8\",\"an5Model\":\"Doc\"}}]}"
+                else -> throw java.io.IOException("Vector provider HTTP 404: unexpected")
+            }
+        }
+        check("kotlin nbase collectionExists false") { !VectorProviders.collectionExists(nbaseCols, "docs_kt") }
+        val ktEnsured = VectorProviders.ensureCollection(nbaseCols, "docs_kt", 3)
+        check("kotlin nbase ensureCollection") { ktEnsured["name"] == "docs_kt" && VectorProviders.collectionExists(nbaseCols, "docs_kt") }
+        check("kotlin nbase listCollections") { VectorProviders.listCollections(nbaseCols).containsKey("collections") }
+        check("kotlin nbase searchText") { VectorProviders.searchText(nbaseCols, "bm25", collection = "docs_kt").first().id == "Doc:8" }
+        check("kotlin nbase searchHybrid") { VectorProviders.searchHybrid(nbaseCols, listOf(1.0, 0.0, 0.0), "bm25", alpha = 0.6, rrfK = 60, collection = "docs_kt").first().id == "Doc:8" }
+        check("kotlin nbase deleteCollection") { VectorProviders.deleteCollection(nbaseCols, "docs_kt")["deleted"] == true }
+
         // 2. Qdrant (percent-decoded path + blank query param filtering)
         reqs.clear()
         val qdrant = VectorProviders.connect("qdrant://q.local/my%20docs?apiKey=&token=q-key&collection=", recorder)

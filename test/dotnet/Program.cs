@@ -1546,6 +1546,43 @@ INSERT INTO grp_orders VALUES
         var overrideHits = nbaseClient.SearchAsync(new[] { 1.0, 0.0 }, 1, "cosine", "override_col").GetAwaiter().GetResult();
         Check("nbase override search count", overrideHits.Count, 1);
         Check("nbase override delete", nbaseClient.DeleteAsync(new[] { "9" }, "override_col").GetAwaiter().GetResult(), 1);
+
+        // NBase collections, text search, and hybrid search
+        var colCreated = false;
+        var colHandler = new MockVectorHttpHandler(req =>
+        {
+            if (req.Method == "GET" && req.PathAndQuery == "/api/collections")
+                return (HttpStatusCode.OK, "{\"collections\":[{\"name\":\"docs_cs\",\"dim\":3}]}");
+            if (req.Method == "GET" && req.PathAndQuery == "/api/collections/docs_cs")
+                return colCreated ? (HttpStatusCode.OK, "{\"name\":\"docs_cs\",\"dim\":3}") : (HttpStatusCode.NotFound, "{\"error\":\"not found\"}");
+            if (req.Method == "POST" && req.PathAndQuery == "/api/collections")
+            {
+                colCreated = true;
+                return (HttpStatusCode.OK, "{\"name\":\"docs_cs\",\"dim\":3}");
+            }
+            if (req.Method == "DELETE" && req.PathAndQuery == "/api/collections/docs_cs")
+            {
+                colCreated = false;
+                return (HttpStatusCode.OK, "{\"deleted\":true}");
+            }
+            if (req.Method == "POST" && req.PathAndQuery == "/api/collections/docs_cs/search/text")
+                return (HttpStatusCode.OK, "{\"results\":[{\"id\":11,\"distance\":0.09,\"metadata\":{\"an5Id\":\"11\",\"an5Model\":\"Doc\"}}]}");
+            if (req.Method == "POST" && req.PathAndQuery == "/api/collections/docs_cs/search/hybrid")
+                return (HttpStatusCode.OK, "{\"results\":[{\"id\":11,\"distance\":0.02,\"metadata\":{\"an5Id\":\"11\",\"an5Model\":\"Doc\"}}]}");
+            return (HttpStatusCode.NotFound, "{\"error\":\"unexpected\"}");
+        });
+        var nbaseCol = HttpVectorStoreClient.FromConnectionString("nbase://localhost:1307", new HttpClient(colHandler));
+        Check("nbase collectionExists before ensure", nbaseCol.NBaseCollectionExistsAsync("docs_cs").GetAwaiter().GetResult(), false);
+        var ensuredCol = nbaseCol.EnsureNBaseCollectionAsync("docs_cs", 3, "cosine", 64).GetAwaiter().GetResult();
+        Check("nbase ensureCollection name", ensuredCol["name"]?.ToString(), "docs_cs");
+        Check("nbase collectionExists after ensure", nbaseCol.NBaseCollectionExistsAsync("docs_cs").GetAwaiter().GetResult(), true);
+        Check("nbase listCollections has key", nbaseCol.ListNBaseCollectionsAsync().GetAwaiter().GetResult().ContainsKey("collections"), true);
+        var txtHits = nbaseCol.SearchNBaseTextAsync("vector", 2, includeText: true, rerank: true, collection: "docs_cs").GetAwaiter().GetResult();
+        Check("nbase searchText id", txtHits[0].Id, "Doc:11");
+        var hybHits = nbaseCol.SearchNBaseHybridAsync(new List<double> { 1.0, 0.0, 0.0 }, "vector", 2, "cosine", alpha: 0.5, rrfK: 60, rerank: true, collection: "docs_cs").GetAwaiter().GetResult();
+        Check("nbase searchHybrid id", hybHits[0].Id, "Doc:11");
+        CheckThrows<ArgumentException>("nbase deleteCollection default rejected", () => nbaseCol.DeleteNBaseCollectionAsync("default").GetAwaiter().GetResult());
+        Check("nbase deleteCollection docs_cs", nbaseCol.DeleteNBaseCollectionAsync("docs_cs").GetAwaiter().GetResult().ContainsKey("deleted"), true);
     }
 
     private static void VectorStoreIntegration(string dbPath)

@@ -446,6 +446,131 @@ public final class VectorStoreProvider {
         return scoped.wire.delete(scoped, ids);
     }
 
+    private void requireNBase(String op) {
+        if (kind != Kind.NBASE) {
+            throw new IllegalStateException(op + " requires an NBase vector store provider.");
+        }
+    }
+
+    private static boolean isHttp404(IOException ex) {
+        String msg = ex.getMessage();
+        return msg != null && (msg.contains("HTTP 404") || msg.contains(" 404:"));
+    }
+
+    /** Lists collections on the NBase server. */
+    public Map<String, Object> listCollections() throws IOException, InterruptedException {
+        requireNBase("listCollections");
+        return asStringMap(new SimpleJson(call("GET", "/api/collections", null)).parseValue());
+    }
+
+    /** Fetches metadata for a single NBase collection. */
+    public Map<String, Object> getCollection(String name) throws IOException, InterruptedException {
+        requireNBase("getCollection");
+        String col = NBaseVectorProvider.validateCollectionName(name);
+        return asStringMap(new SimpleJson(call("GET", "/api/collections/" + enc(col), null)).parseValue());
+    }
+
+    /** Creates an NBase collection. */
+    public Map<String, Object> createCollection(String name, int dim)
+            throws IOException, InterruptedException {
+        return createCollection(name, dim, "cosine", null);
+    }
+
+    /** Creates an NBase collection with explicit metric and optional cacheSize. */
+    public Map<String, Object> createCollection(String name, int dim, String metric, Integer cacheSize)
+            throws IOException, InterruptedException {
+        requireNBase("createCollection");
+        String col = NBaseVectorProvider.validateCollectionName(name);
+        if (dim < 1 || dim > 65536) {
+            throw new IllegalArgumentException("dim must be an integer in 1..65536.");
+        }
+        String normMetric = (metric == null || metric.trim().isEmpty())
+                ? "cosine"
+                : metric.trim().toLowerCase(Locale.ROOT);
+        if (!"cosine".equals(normMetric) && !"euclidean".equals(normMetric) && !"dot".equals(normMetric)) {
+            throw new IllegalArgumentException("Invalid metric: " + metric);
+        }
+        StringBuilder sb = new StringBuilder("{\"name\":").append(quote(col))
+                .append(",\"dim\":").append(dim)
+                .append(",\"metric\":").append(quote(normMetric));
+        if (cacheSize != null) {
+            if (cacheSize.intValue() < 0) {
+                throw new IllegalArgumentException("cacheSize must be non-negative.");
+            }
+            sb.append(",\"cacheSize\":").append(cacheSize.intValue());
+        }
+        String raw = call("POST", "/api/collections", sb.append('}').toString());
+        return asStringMap(new SimpleJson(raw).parseValue());
+    }
+
+    /** Deletes an NBase collection (refusing {@code default}). */
+    public Map<String, Object> deleteCollection(String name) throws IOException, InterruptedException {
+        requireNBase("deleteCollection");
+        String col = NBaseVectorProvider.validateCollectionName(name);
+        if ("default".equalsIgnoreCase(col)) {
+            throw new IllegalArgumentException("Cannot delete the default collection.");
+        }
+        return asStringMap(new SimpleJson(call("DELETE", "/api/collections/" + enc(col), null)).parseValue());
+    }
+
+    /** Returns true if an NBase collection exists, false on HTTP 404. */
+    public boolean collectionExists(String name) throws IOException, InterruptedException {
+        requireNBase("collectionExists");
+        try {
+            getCollection(name);
+            return true;
+        } catch (IOException ex) {
+            if (isHttp404(ex)) return false;
+            throw ex;
+        }
+    }
+
+    /** Returns the NBase collection if present, or creates it when HTTP 404 is returned. */
+    public Map<String, Object> ensureCollection(String name, int dim, String metric, Integer cacheSize)
+            throws IOException, InterruptedException {
+        requireNBase("ensureCollection");
+        try {
+            return getCollection(name);
+        } catch (IOException ex) {
+            if (isHttp404(ex)) return createCollection(name, dim, metric, cacheSize);
+            throw ex;
+        }
+    }
+
+    /** Executes BM25 text search on NBase. */
+    public List<SearchHit> searchText(
+            String query, int k, Boolean includeText, Boolean rerank, String collectionOverride)
+            throws IOException, InterruptedException {
+        requireNBase("searchText");
+        VectorStoreProvider scoped = withCollection(collectionOverride, null);
+        int limit = k > 0 ? k : 10;
+        String raw = ((NBaseVectorProvider) scoped.wire).searchText(scoped, query, limit, includeText, rerank);
+        return parseSearchHits(scoped, raw, "cosine");
+    }
+
+    /** Executes dense + BM25 hybrid search on NBase. */
+    public List<SearchHit> searchHybrid(
+            List<Double> vector,
+            String text,
+            int k,
+            String metric,
+            Double alpha,
+            Integer rrfK,
+            Boolean rerank,
+            Boolean includeText,
+            String collectionOverride)
+            throws IOException, InterruptedException {
+        requireNBase("searchHybrid");
+        VectorStoreProvider scoped = withCollection(collectionOverride, null);
+        String effectiveMetric = (metric == null || metric.trim().isEmpty())
+                ? "cosine"
+                : metric.trim().toLowerCase(Locale.ROOT);
+        int limit = k > 0 ? k : 10;
+        String raw = ((NBaseVectorProvider) scoped.wire).searchHybrid(
+                scoped, vector, text, limit, effectiveMetric, alpha, rrfK, rerank, includeText);
+        return parseSearchHits(scoped, raw, effectiveMetric);
+    }
+
     private static List<SearchHit> parseSearchHits(
             VectorStoreProvider scoped, String rawJson, String metric) {
         if (rawJson == null || rawJson.trim().isEmpty()) {

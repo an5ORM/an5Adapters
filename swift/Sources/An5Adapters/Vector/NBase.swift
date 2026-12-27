@@ -70,12 +70,9 @@ extension HttpVectorStoreClient {
         return true
     }
 
-    private func nbaseScopedPath(_ path: String) throws -> String {
-        let trimmed = collection.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed.lowercased() == "default" {
-            return path
-        }
-        let valid = trimmed.count <= 64 && trimmed.unicodeScalars.allSatisfy { s in
+    private static func validateNBaseCollectionName(_ name: String) throws -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let valid = !trimmed.isEmpty && trimmed.count <= 64 && trimmed.unicodeScalars.allSatisfy { s in
             (s.value >= 65 && s.value <= 90)
                 || (s.value >= 97 && s.value <= 122)
                 || (s.value >= 48 && s.value <= 57)
@@ -84,11 +81,102 @@ extension HttpVectorStoreClient {
         guard valid else {
             throw An5Error.invalidQuery("NBase collection name must match [A-Za-z0-9_-]{1,64}.")
         }
+        return trimmed
+    }
+
+    private func requireNBaseProvider(_ op: String) throws {
+        guard provider == .nbase else {
+            throw An5Error.configuration("\(op) requires an NBase vector store provider.")
+        }
+    }
+
+    private func nbaseScopedPath(_ path: String) throws -> String {
+        let trimmed = collection.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.lowercased() == "default" {
+            return path
+        }
+        let col = try Self.validateNBaseCollectionName(trimmed)
         if path.hasPrefix("/api/"), !path.hasPrefix("/api/collections") {
             let tail = String(path.dropFirst(4))
-            return "/api/collections/\(Self.pathSegment(trimmed))\(tail)"
+            return "/api/collections/\(Self.pathSegment(col))\(tail)"
         }
         return path
+    }
+
+    /// Lists collections registered on the NBase server.
+    public func listCollections() throws -> [String: Any] {
+        try requireNBaseProvider("listCollections")
+        return try sendJSON(method: "GET", path: "/api/collections")
+    }
+
+    /// Fetches metadata for a single NBase collection.
+    public func getCollection(_ name: String) throws -> [String: Any] {
+        try requireNBaseProvider("getCollection")
+        let col = try Self.validateNBaseCollectionName(name)
+        return try sendJSON(method: "GET", path: "/api/collections/\(Self.pathSegment(col))")
+    }
+
+    /// Creates a new NBase collection.
+    public func createCollection(
+        _ name: String,
+        dim: Int,
+        metric: String = "cosine",
+        cacheSize: Int? = nil
+    ) throws -> [String: Any] {
+        try requireNBaseProvider("createCollection")
+        let col = try Self.validateNBaseCollectionName(name)
+        guard dim >= 1 && dim <= 65_536 else {
+            throw An5Error.invalidQuery("dim must be an integer in 1..65536.")
+        }
+        let normMetric = metric.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normMetric == "cosine" || normMetric == "euclidean" || normMetric == "dot" else {
+            throw An5Error.invalidQuery("Invalid NBase metric: \(metric)")
+        }
+        var payload: [String: Any] = ["name": col, "dim": dim, "metric": normMetric]
+        if let cacheSize {
+            guard cacheSize >= 0 else {
+                throw An5Error.invalidQuery("cacheSize must be non-negative.")
+            }
+            payload["cacheSize"] = cacheSize
+        }
+        return try sendJSON(method: "POST", path: "/api/collections", payload: payload)
+    }
+
+    /// Deletes an NBase collection (refusing `default`).
+    @discardableResult
+    public func deleteCollection(_ name: String) throws -> [String: Any] {
+        try requireNBaseProvider("deleteCollection")
+        let col = try Self.validateNBaseCollectionName(name)
+        if col.lowercased() == "default" {
+            throw An5Error.invalidQuery("Cannot delete the default collection.")
+        }
+        return try sendJSON(method: "DELETE", path: "/api/collections/\(Self.pathSegment(col))")
+    }
+
+    /// Returns true if an NBase collection exists, or false when the server responds with HTTP 404.
+    public func collectionExists(_ name: String) throws -> Bool {
+        try requireNBaseProvider("collectionExists")
+        do {
+            _ = try getCollection(name)
+            return true
+        } catch An5Error.driver(let message) where message.contains("HTTP 404:") {
+            return false
+        }
+    }
+
+    /// Fetches the NBase collection if it exists, or creates it when missing (HTTP 404).
+    public func ensureCollection(
+        _ name: String,
+        dim: Int,
+        metric: String = "cosine",
+        cacheSize: Int? = nil
+    ) throws -> [String: Any] {
+        try requireNBaseProvider("ensureCollection")
+        do {
+            return try getCollection(name)
+        } catch An5Error.driver(let message) where message.contains("HTTP 404:") {
+            return try createCollection(name, dim: dim, metric: metric, cacheSize: cacheSize)
+        }
     }
 
     func nbaseUpsert(_ vectors: [VectorRecord]) throws -> Int {
@@ -109,18 +197,7 @@ extension HttpVectorStoreClient {
         return vectors.count
     }
 
-    func nbaseSearch(_ vector: [Double], k: Int, distanceMetric: String) throws -> [VectorSearchHit] {
-        var body: [String: Any] = [
-            "query": vector,
-            "k": k,
-            "metric": distanceMetric,
-            "includeMetadata": true,
-        ]
-        if let method, !method.isEmpty {
-            body["mode"] = method == "clustered" ? "auto" : method
-        }
-        let path = try nbaseScopedPath("/api/search")
-        let doc = try sendJSON(method: "POST", path: path, payload: body)
+    private func mapNBaseHits(_ doc: [String: Any]) -> [VectorSearchHit] {
         guard let arr = doc["results"] as? [[String: Any]] else { return [] }
         return arr.map { el in
             let wireId = Self.readId(el["id"])
@@ -133,6 +210,77 @@ extension HttpVectorStoreClient {
                 metadata: metadata
             )
         }
+    }
+
+    func nbaseSearch(_ vector: [Double], k: Int, distanceMetric: String) throws -> [VectorSearchHit] {
+        var body: [String: Any] = [
+            "query": vector,
+            "k": k,
+            "metric": distanceMetric,
+            "includeMetadata": true,
+        ]
+        if let method, !method.isEmpty {
+            body["mode"] = method == "clustered" ? "auto" : method
+        }
+        let path = try nbaseScopedPath("/api/search")
+        return mapNBaseHits(try sendJSON(method: "POST", path: path, payload: body))
+    }
+
+    /// Runs BM25 text search on NBase.
+    public func searchText(
+        _ query: String,
+        k: Int = 10,
+        includeText: Bool? = nil,
+        rerank: Bool? = nil,
+        collection collectionOverride: String? = nil
+    ) throws -> [VectorSearchHit] {
+        try requireNBaseProvider("searchText")
+        let target = withCollection(collectionOverride)
+        var body: [String: Any] = [
+            "query": query,
+            "k": k > 0 ? k : 10,
+            "includeMetadata": true,
+        ]
+        if let method, !method.isEmpty { body["mode"] = method == "clustered" ? "auto" : method }
+        if let includeText { body["includeText"] = includeText }
+        if let rerank { body["rerank"] = rerank }
+        let path = try target.nbaseScopedPath("/api/search/text")
+        return target.mapNBaseHits(try target.sendJSON(method: "POST", path: path, payload: body))
+    }
+
+    /// Runs dense + BM25 hybrid search on NBase.
+    public func searchHybrid(
+        _ vector: [Double]? = nil,
+        text: String? = nil,
+        k: Int = 10,
+        distanceMetric: String = "cosine",
+        alpha: Double? = nil,
+        rrfK: Int? = nil,
+        rerank: Bool? = nil,
+        includeText: Bool? = nil,
+        collection collectionOverride: String? = nil
+    ) throws -> [VectorSearchHit] {
+        try requireNBaseProvider("searchHybrid")
+        let hasVec = !(vector?.isEmpty ?? true)
+        let hasText = !(text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        guard hasVec || hasText else {
+            throw An5Error.invalidQuery("Provide a query vector or non-empty text.")
+        }
+        let target = withCollection(collectionOverride)
+        var body: [String: Any] = [
+            "query": vector ?? NSNull(),
+            "text": text ?? NSNull(),
+            "k": k > 0 ? k : 10,
+            "metric": distanceMetric.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "cosine" : distanceMetric,
+            "includeMetadata": true,
+        ]
+        if let method, !method.isEmpty { body["mode"] = method == "clustered" ? "auto" : method }
+        if let alpha { body["alpha"] = alpha }
+        if let rrfK { body["rrfK"] = rrfK }
+        if let rerank { body["rerank"] = rerank }
+        if let includeText { body["includeText"] = includeText }
+        let path = try target.nbaseScopedPath("/api/search/hybrid")
+        return target.mapNBaseHits(try target.sendJSON(method: "POST", path: path, payload: body))
     }
 
     func nbaseDelete(_ ids: [String]) throws -> Int {

@@ -152,3 +152,61 @@ func TestNBaseHealthUnhealthy(t *testing.T) {
 		t.Fatalf("unexpected health result: %#v", h)
 	}
 }
+
+func TestNBaseCollectionsAndHybridSearch(t *testing.T) {
+	ctx := context.Background()
+	wireID := toNBaseID("Doc:5")
+	created := false
+	stub := &nbaseStub{
+		routes: map[string]string{
+			"GET /api/collections":                        `{"collections":[{"name":"docs_go","dim":3,"metric":"cosine"}]}`,
+			"POST /api/collections":                       `{"name":"docs_go","dim":3,"metric":"cosine"}`,
+			"DELETE /api/collections/docs_go":             `{"deleted":true}`,
+			"POST /api/collections/docs_go/search/text":   `{"results":[{"id":` + wireID + `,"distance":0.14,"metadata":{"an5Id":"5","an5Model":"Doc"}}]}`,
+			"POST /api/collections/docs_go/search/hybrid": `{"results":[{"id":` + wireID + `,"distance":0.03,"metadata":{"an5Id":"5","an5Model":"Doc"}}]}`,
+		},
+	}
+	c := NewNBaseClient("http://localhost:1307", "", stub)
+
+	exists, err := c.CollectionExists(ctx, "docs_go")
+	if err != nil || exists {
+		t.Fatalf("expected CollectionExists=false before create, got %v err=%v", exists, err)
+	}
+	cache := 32
+	ensured, err := c.EnsureCollection(ctx, NBaseCollectionOptions{Name: "docs_go", Dim: 3, Metric: "cosine", CacheSize: &cache})
+	if err != nil || ensured["name"] != "docs_go" {
+		t.Fatalf("EnsureCollection failed: %#v %v", ensured, err)
+	}
+	created = true
+	_ = created
+	stub.routes["GET /api/collections/docs_go"] = `{"name":"docs_go","dim":3,"metric":"cosine"}`
+	if exists2, err2 := c.CollectionExists(ctx, "docs_go"); err2 != nil || !exists2 {
+		t.Fatalf("expected CollectionExists=true after create, got %v %v", exists2, err2)
+	}
+	cols, err := c.ListCollections(ctx)
+	if err != nil || cols["collections"] == nil {
+		t.Fatalf("ListCollections failed: %#v %v", cols, err)
+	}
+
+	rerank := true
+	alpha := 0.7
+	rrfK := 60
+	textHits, err := c.SearchText(ctx, "neural", &SearchOptions{K: 2, Collection: "docs_go", Rerank: &rerank, IncludeText: true})
+	if err != nil || len(textHits) != 1 || textHits[0].ID != "Doc:5" {
+		t.Fatalf("SearchText failed: %#v %v", textHits, err)
+	}
+	hybHits, err := c.SearchHybrid(ctx, []float64{1, 0, 0}, "neural", &SearchOptions{K: 2, Collection: "docs_go", Alpha: &alpha, RrfK: &rrfK})
+	if err != nil || len(hybHits) != 1 || hybHits[0].ID != "Doc:5" {
+		t.Fatalf("SearchHybrid failed: %#v %v", hybHits, err)
+	}
+	hybCall := stub.last("POST", "/api/collections/docs_go/search/hybrid")
+	if hybCall == nil || hybCall.body["alpha"] != 0.7 || hybCall.body["rrfK"] != float64(60) {
+		t.Fatalf("unexpected hybrid body: %#v", hybCall)
+	}
+	if _, err := c.DeleteCollection(ctx, "default"); err == nil {
+		t.Fatal("expected deleting default collection to fail")
+	}
+	if del, err := c.DeleteCollection(ctx, "docs_go"); err != nil || del["deleted"] != true {
+		t.Fatalf("DeleteCollection failed: %#v %v", del, err)
+	}
+}

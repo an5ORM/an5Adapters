@@ -216,7 +216,10 @@ namespace An5Adapters.Vector
             }
             using var resp = await _http.SendAsync(req, ct);
             var text = await resp.Content.ReadAsStringAsync(ct);
-            resp.EnsureSuccessStatusCode();
+            if (!resp.IsSuccessStatusCode)
+            {
+                throw new HttpRequestException($"Vector HTTP {(int)resp.StatusCode}: {text}", null, resp.StatusCode);
+            }
             return string.IsNullOrWhiteSpace(text) ? JsonDocument.Parse("{}") : JsonDocument.Parse(text);
         }
 

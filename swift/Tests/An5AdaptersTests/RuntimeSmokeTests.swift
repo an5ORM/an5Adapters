@@ -41,6 +41,7 @@ final class RuntimeSmokeTests: XCTestCase {
             let body: String
         }
         var items: [Entry] = []
+        var created = false
     }
 
     func testNBaseIds() {
@@ -302,6 +303,47 @@ final class RuntimeSmokeTests: XCTestCase {
         XCTAssertEqual(customHits.count, 1)
         XCTAssertEqual(customHits[0].id, "Article:42")
         XCTAssertTrue(customRec.items[0].url.contains("/api/collections/alt_docs/vectors"))
+
+        // NBase collection management + text + hybrid search
+        let colRec = RecordedRequests()
+        let colClient = try HttpVectorStoreClient.fromConnectionString(
+            "nbase://localhost:1307",
+            transport: makeTransport(colRec) { method, url in
+                if method == "GET" && url.hasSuffix("/api/collections") {
+                    return (200, "{\"collections\":[{\"name\":\"docs_sw\",\"dim\":3}]}")
+                }
+                if method == "GET" && url.hasSuffix("/api/collections/docs_sw") {
+                    return colRec.created ? (200, "{\"name\":\"docs_sw\",\"dim\":3}") : (404, "{\"error\":\"not found\"}")
+                }
+                if method == "POST" && url.hasSuffix("/api/collections") {
+                    colRec.created = true
+                    return (200, "{\"name\":\"docs_sw\",\"dim\":3}")
+                }
+                if method == "DELETE" && url.hasSuffix("/api/collections/docs_sw") {
+                    colRec.created = false
+                    return (200, "{\"deleted\":true}")
+                }
+                if method == "POST" && url.hasSuffix("/api/collections/docs_sw/search/text") {
+                    return (200, "{\"results\":[{\"id\":12,\"distance\":0.11,\"metadata\":{\"an5Id\":\"12\",\"an5Model\":\"Doc\"}}]}")
+                }
+                if method == "POST" && url.hasSuffix("/api/collections/docs_sw/search/hybrid") {
+                    return (200, "{\"results\":[{\"id\":12,\"distance\":0.02,\"metadata\":{\"an5Id\":\"12\",\"an5Model\":\"Doc\"}}]}")
+                }
+                return (404, "{}")
+            }
+        )
+        XCTAssertFalse(try colClient.collectionExists("docs_sw"))
+        let ensured = try colClient.ensureCollection("docs_sw", dim: 3, metric: "cosine", cacheSize: 64)
+        XCTAssertEqual(ensured["name"] as? String, "docs_sw")
+        XCTAssertTrue(try colClient.collectionExists("docs_sw"))
+        XCTAssertNotNil(try colClient.listCollections()["collections"])
+        let txtHits = try colClient.searchText("bm25", k: 2, includeText: true, rerank: true, collection: "docs_sw")
+        XCTAssertEqual(txtHits.first?.id, "Doc:12")
+        let hybHits = try colClient.searchHybrid([1.0, 0.0, 0.0], text: "bm25", k: 2, alpha: 0.6, rrfK: 60, collection: "docs_sw")
+        XCTAssertEqual(hybHits.first?.id, "Doc:12")
+        XCTAssertThrowsError(try colClient.deleteCollection("default"))
+        let delRes = try colClient.deleteCollection("docs_sw")
+        XCTAssertEqual(delRes["deleted"] as? Bool, true)
     }
 
     func testQuoting() {

@@ -40,8 +40,14 @@ type SearchOptions struct {
 	Filter          map[string]interface{}
 	IncludeMetadata *bool
 	IncludeVectors  bool
+	IncludeText     bool
 	Collection      string
 	Namespace       string
+	Text            string
+	Alpha           *float64
+	RrfK            *int
+	Rerank          *bool
+	RerankingMethod string
 }
 
 // VectorSearchHit represents a single search result from a vector store.

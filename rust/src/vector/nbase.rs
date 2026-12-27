@@ -74,24 +74,100 @@ pub(super) fn health(client: &HttpVectorClient) -> VectorResult<Value> {
     }
 }
 
-fn scoped_path(col: &str, path: &str) -> VectorResult<String> {
+fn validate_collection_name(col: &str) -> VectorResult<&str> {
     let trimmed = col.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
-        return Ok(path.to_string());
-    }
-    if trimmed.len() > 64 || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
         return Err(VectorProviderError {
             provider: "nbase".into(),
             status: None,
             message: "NBase collection name must match [A-Za-z0-9_-]{1,64}.".into(),
         });
     }
+    Ok(trimmed)
+}
+
+fn scoped_path(col: &str, path: &str) -> VectorResult<String> {
+    let trimmed = col.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return Ok(path.to_string());
+    }
+    validate_collection_name(trimmed)?;
     if let Some(rest) = path.strip_prefix("/api/") {
         if !path.starts_with("/api/collections") {
             return Ok(format!("/api/collections/{}/{rest}", url_encode_segment(trimmed)));
         }
     }
     Ok(path.to_string())
+}
+
+pub(super) fn list_collections(client: &HttpVectorClient) -> VectorResult<Value> {
+    client.call("GET", "/api/collections", None)
+}
+
+pub(super) fn get_collection(client: &HttpVectorClient, name: &str) -> VectorResult<Value> {
+    let col = validate_collection_name(name)?;
+    client.call("GET", &format!("/api/collections/{}", url_encode_segment(col)), None)
+}
+
+pub(super) fn create_collection(
+    client: &HttpVectorClient,
+    opts: &NBaseCollectionOptions,
+) -> VectorResult<Value> {
+    let col = validate_collection_name(&opts.name)?;
+    if opts.dim < 1 || opts.dim > 65_536 {
+        return Err(VectorProviderError {
+            provider: "nbase".into(),
+            status: None,
+            message: "dim must be an integer in 1..65536.".into(),
+        });
+    }
+    let metric = opts.metric.as_deref().unwrap_or("cosine");
+    if !matches!(metric, "cosine" | "euclidean" | "dot") {
+        return Err(VectorProviderError {
+            provider: "nbase".into(),
+            status: None,
+            message: format!("Invalid metric: {metric}"),
+        });
+    }
+    let mut body = json!({ "name": col, "dim": opts.dim, "metric": metric });
+    if let Some(cache_size) = opts.cache_size {
+        body["cacheSize"] = json!(cache_size);
+    }
+    client.call("POST", "/api/collections", Some(&body))
+}
+
+pub(super) fn delete_collection(client: &HttpVectorClient, name: &str) -> VectorResult<Value> {
+    let col = validate_collection_name(name)?;
+    if col.eq_ignore_ascii_case("default") {
+        return Err(VectorProviderError {
+            provider: "nbase".into(),
+            status: None,
+            message: "Cannot delete the default collection.".into(),
+        });
+    }
+    client.call("DELETE", &format!("/api/collections/{}", url_encode_segment(col)), None)
+}
+
+pub(super) fn collection_exists(client: &HttpVectorClient, name: &str) -> VectorResult<bool> {
+    match get_collection(client, name) {
+        Ok(_) => Ok(true),
+        Err(e) if e.status == Some(404) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn ensure_collection(
+    client: &HttpVectorClient,
+    opts: &NBaseCollectionOptions,
+) -> VectorResult<Value> {
+    match get_collection(client, &opts.name) {
+        Ok(v) => Ok(v),
+        Err(e) if e.status == Some(404) => create_collection(client, opts),
+        Err(e) => Err(e),
+    }
 }
 
 pub(super) fn upsert(
@@ -122,19 +198,13 @@ pub(super) fn upsert(
     Ok(count as usize)
 }
 
-pub(super) fn search(
+fn build_search_body(
     client: &HttpVectorClient,
-    vector: &[f64],
     opts: &VectorSearchOptions,
     k: usize,
     metric: &str,
-    col: &str,
-) -> VectorResult<Vec<VectorSearchHit>> {
-    // nbase 1.x reads query/metric/mode and returns `distance`;
-    // vector/distanceMetric/dist were silently ignored.
-    let path = scoped_path(col, "/api/search")?;
+) -> Value {
     let mut body = json!({
-        "query": vector,
         "k": k,
         "metric": metric,
         "includeMetadata": opts.include_metadata.unwrap_or(true),
@@ -146,10 +216,27 @@ pub(super) fn search(
     if let Some(ref filter) = opts.filter {
         body["filters"] = filter.clone();
     }
-    let res = client.call("POST", &path, Some(&body))?;
+    if let Some(include_text) = opts.include_text {
+        body["includeText"] = json!(include_text);
+    }
+    if let Some(alpha) = opts.alpha {
+        body["alpha"] = json!(alpha);
+    }
+    if let Some(rrf_k) = opts.rrf_k {
+        body["rrfK"] = json!(rrf_k);
+    }
+    if let Some(rerank) = opts.rerank {
+        body["rerank"] = json!(rerank);
+    }
+    if let Some(ref method) = opts.reranking_method {
+        body["rerankingMethod"] = json!(method);
+    }
+    body
+}
+
+fn map_hits(client: &HttpVectorClient, res: Value) -> Vec<VectorSearchHit> {
     let hits = res.get("results").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    Ok(hits
-        .into_iter()
+    hits.into_iter()
         .map(|h| {
             let wire_id = match h.get("id") {
                 Some(Value::String(s)) => s.clone(),
@@ -163,7 +250,62 @@ pub(super) fn search(
                 vector: h.get("vector").and_then(|v| serde_json::from_value(v.clone()).ok()),
             }
         })
-        .collect())
+        .collect()
+}
+
+pub(super) fn search(
+    client: &HttpVectorClient,
+    vector: &[f64],
+    opts: &VectorSearchOptions,
+    k: usize,
+    metric: &str,
+    col: &str,
+) -> VectorResult<Vec<VectorSearchHit>> {
+    // nbase 1.x reads query/metric/mode and returns `distance`;
+    // vector/distanceMetric/dist were silently ignored.
+    let path = scoped_path(col, "/api/search")?;
+    let mut body = build_search_body(client, opts, k, metric);
+    body["query"] = json!(vector);
+    Ok(map_hits(client, client.call("POST", &path, Some(&body))?))
+}
+
+pub(super) fn search_text(
+    client: &HttpVectorClient,
+    query: &str,
+    opts: &VectorSearchOptions,
+    col: &str,
+) -> VectorResult<Vec<VectorSearchHit>> {
+    let path = scoped_path(col, "/api/search/text")?;
+    let k = opts.k.unwrap_or(10);
+    let metric = opts.distance_metric.as_deref().unwrap_or("cosine");
+    let mut body = build_search_body(client, opts, k, metric);
+    body["query"] = json!(query);
+    Ok(map_hits(client, client.call("POST", &path, Some(&body))?))
+}
+
+pub(super) fn search_hybrid(
+    client: &HttpVectorClient,
+    vector: Option<&[f64]>,
+    text: Option<&str>,
+    opts: &VectorSearchOptions,
+    col: &str,
+) -> VectorResult<Vec<VectorSearchHit>> {
+    let has_vec = vector.is_some_and(|v| !v.is_empty());
+    let has_text = text.is_some_and(|t| !t.trim().is_empty());
+    if !has_vec && !has_text {
+        return Err(VectorProviderError {
+            provider: "nbase".into(),
+            status: None,
+            message: "Provide a query vector or non-empty text.".into(),
+        });
+    }
+    let path = scoped_path(col, "/api/search/hybrid")?;
+    let k = opts.k.unwrap_or(10);
+    let metric = opts.distance_metric.as_deref().unwrap_or("cosine");
+    let mut body = build_search_body(client, opts, k, metric);
+    body["query"] = vector.map(|v| json!(v)).unwrap_or(Value::Null);
+    body["text"] = text.map(|t| json!(t)).unwrap_or(Value::Null);
+    Ok(map_hits(client, client.call("POST", &path, Some(&body))?))
 }
 
 pub(super) fn delete(client: &HttpVectorClient, ids: &[String], col: &str) -> VectorResult<usize> {

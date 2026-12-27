@@ -45,9 +45,9 @@ pub use base::{
     vector_distance, AdapterMetadata, Dialect, RelationDef, Where,
 };
 pub use vector::{
-    detect_vector_provider, is_vector_connection_string, HttpVectorClient, StdHttpTransport,
-    VectorProviderError, VectorProviderKind, VectorRecord, VectorResult, VectorSearchHit,
-    VectorSearchOptions, VectorStoreProvider, VectorTransport,
+    detect_vector_provider, is_vector_connection_string, HttpVectorClient, NBaseCollectionOptions,
+    StdHttpTransport, VectorProviderError, VectorProviderKind, VectorRecord, VectorResult,
+    VectorSearchHit, VectorSearchOptions, VectorStoreProvider, VectorTransport,
 };
 
 /// Default connection string: `DATABASE_URL` or a local MSSQL fallback.

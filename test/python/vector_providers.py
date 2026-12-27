@@ -253,6 +253,45 @@ class TestPythonVectorProviders(unittest.TestCase):
             self.assertTrue(db.vector_store_only)
             self.assertEqual(db.vector_store().provider, expected)
 
+    def test_nbase_collections_text_and_hybrid_search(self):
+        wire_id = to_nbase_id("Doc:9")
+        created = {"value": False}
+
+        def nbase_req(method, url, headers, body, timeout_s):
+            path = "/" + url.split("://", 1)[1].split("/", 1)[1] if "://" in url else url
+            if method == "GET" and path == "/api/collections":
+                return {"collections": [{"name": "docs_v2", "dim": 3, "metric": "cosine"}]}
+            if method == "GET" and path == "/api/collections/docs_v2":
+                if not created["value"]:
+                    raise VectorProviderError("nbase", "HTTP 404", status=404)
+                return {"name": "docs_v2", "dim": 3, "metric": "cosine"}
+            if method == "POST" and path == "/api/collections":
+                created["value"] = True
+                return {"name": body["name"], "dim": body["dim"], "metric": body["metric"]}
+            if method == "DELETE" and path == "/api/collections/docs_v2":
+                created["value"] = False
+                return {"deleted": True}
+            if method == "POST" and path == "/api/collections/docs_v2/search/text":
+                return {"results": [{"id": int(wire_id), "distance": 0.11, "metadata": {"an5Id": "9", "an5Model": "Doc"}, "text": "bm25"}]}
+            if method == "POST" and path == "/api/collections/docs_v2/search/hybrid":
+                return {"results": [{"id": int(wire_id), "distance": 0.04, "metadata": {"an5Id": "9", "an5Model": "Doc"}, "text": "hybrid"}]}
+            raise VectorProviderError("nbase", f"unexpected {method} {path}", status=404)
+
+        client = NBaseVectorClient("http://localhost:1307", requester=nbase_req)
+        self.assertFalse(client.collection_exists("docs_v2"))
+        ensured = client.ensure_collection("docs_v2", 3, metric="cosine", cache_size=64)
+        self.assertEqual(ensured["name"], "docs_v2")
+        self.assertTrue(client.collection_exists("docs_v2"))
+        self.assertEqual(client.list_collections()["collections"][0]["name"], "docs_v2")
+        text_hits = client.search_text("hello", k=2, collection="docs_v2", rerank=True, include_text=True)
+        self.assertEqual(text_hits[0]["id"], "Doc:9")
+        self.assertEqual(text_hits[0]["text"], "bm25")
+        hyb_hits = client.search_hybrid([1.0, 0.0, 0.0], "hello", k=2, alpha=0.6, rrf_k=60, collection="docs_v2")
+        self.assertEqual(hyb_hits[0]["id"], "Doc:9")
+        with self.assertRaises(ValueError):
+            client.delete_collection("default")
+        self.assertEqual(client.delete_collection("docs_v2")["deleted"], True)
+
 
 if __name__ == "__main__":
     unittest.main()

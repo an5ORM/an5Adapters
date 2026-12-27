@@ -8,9 +8,10 @@
 //! test/sqlite-vector.test.js (TypeScript) is the mirror of this coverage.
 
 use an5_adapters::{
-    blob_value, AdapterMetadata, An5Adapter, FindManyArgs, IndexVectorsArgs, RowMap, UpdateArgs,
-    VectorProviderError, VectorProviderKind, VectorRecord, VectorResult, VectorSearchArgs,
-    VectorSearchHit, VectorSearchOptions, VectorStoreProvider,
+    blob_value, AdapterMetadata, An5Adapter, FindManyArgs, HttpVectorClient, IndexVectorsArgs,
+    NBaseCollectionOptions, RowMap, UpdateArgs, VectorProviderError, VectorProviderKind,
+    VectorRecord, VectorResult, VectorSearchArgs, VectorSearchHit, VectorSearchOptions,
+    VectorStoreProvider, VectorTransport,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -540,4 +541,112 @@ async fn sidecar_vector_store_indexes_hydrates_in_rank_order_and_falls_back() {
         .await
         .expect("fallback vector_search");
     assert_eq!(ids(&fallback_hits), "d1,d2,d3");
+}
+
+struct MockNBaseTransport {
+    created: Mutex<bool>,
+}
+
+impl VectorTransport for MockNBaseTransport {
+    fn request_json(
+        &self,
+        method: &str,
+        url: &str,
+        _headers: &[(String, String)],
+        _body: Option<&Value>,
+        _timeout_ms: u64,
+    ) -> VectorResult<Value> {
+        if method == "GET" && url.ends_with("/api/collections") {
+            return Ok(json!({ "collections": [{ "name": "docs_rs", "dim": 3 }] }));
+        }
+        if method == "GET" && url.ends_with("/api/collections/docs_rs") {
+            if !*self.created.lock().unwrap() {
+                return Err(VectorProviderError {
+                    provider: "nbase".into(),
+                    status: Some(404),
+                    message: "not found".into(),
+                });
+            }
+            return Ok(json!({ "name": "docs_rs", "dim": 3 }));
+        }
+        if method == "POST" && url.ends_with("/api/collections") {
+            *self.created.lock().unwrap() = true;
+            return Ok(json!({ "name": "docs_rs", "dim": 3 }));
+        }
+        if method == "DELETE" && url.ends_with("/api/collections/docs_rs") {
+            *self.created.lock().unwrap() = false;
+            return Ok(json!({ "deleted": true }));
+        }
+        if method == "POST" && url.ends_with("/api/collections/docs_rs/search/text") {
+            return Ok(json!({
+                "results": [{ "id": 15, "distance": 0.11, "metadata": { "an5Id": "15", "an5Model": "Doc" } }]
+            }));
+        }
+        if method == "POST" && url.ends_with("/api/collections/docs_rs/search/hybrid") {
+            return Ok(json!({
+                "results": [{ "id": 15, "distance": 0.02, "metadata": { "an5Id": "15", "an5Model": "Doc" } }]
+            }));
+        }
+        Err(VectorProviderError {
+            provider: "nbase".into(),
+            status: Some(404),
+            message: format!("unexpected {method} {url}"),
+        })
+    }
+}
+
+#[test]
+fn nbase_collections_text_and_hybrid_search() {
+    let client = HttpVectorClient::from_connection_string_with_transport(
+        "nbase://localhost:1307",
+        Arc::new(MockNBaseTransport {
+            created: Mutex::new(false),
+        }),
+    )
+    .expect("nbase client");
+
+    assert!(!client.collection_exists("docs_rs").unwrap());
+    let ensured = client
+        .ensure_collection(&NBaseCollectionOptions {
+            name: "docs_rs".into(),
+            dim: 3,
+            metric: Some("cosine".into()),
+            cache_size: Some(64),
+        })
+        .unwrap();
+    assert_eq!(ensured["name"].as_str(), Some("docs_rs"));
+    assert!(client.collection_exists("docs_rs").unwrap());
+    assert!(client.list_collections().unwrap().get("collections").is_some());
+
+    let text_hits = client
+        .search_text(
+            "bm25",
+            &VectorSearchOptions {
+                k: Some(2),
+                collection: Some("docs_rs".into()),
+                rerank: Some(true),
+                include_text: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(text_hits[0].id, "Doc:15");
+
+    let hyb_hits = client
+        .search_hybrid(
+            Some(&[1.0, 0.0, 0.0]),
+            Some("bm25"),
+            &VectorSearchOptions {
+                k: Some(2),
+                collection: Some("docs_rs".into()),
+                alpha: Some(0.6),
+                rrf_k: Some(60),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(hyb_hits[0].id, "Doc:15");
+
+    assert!(client.delete_collection("default").is_err());
+    assert_eq!(client.delete_collection("docs_rs").unwrap()["deleted"].as_bool(), Some(true));
 }

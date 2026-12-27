@@ -60,8 +60,22 @@ pub struct VectorSearchOptions {
     pub filter: Option<Value>,
     pub include_metadata: Option<bool>,
     pub include_vectors: Option<bool>,
+    pub include_text: Option<bool>,
     pub collection: Option<String>,
     pub namespace: Option<String>,
+    pub alpha: Option<f64>,
+    pub rrf_k: Option<usize>,
+    pub rerank: Option<bool>,
+    pub reranking_method: Option<String>,
+}
+
+/// Options for NBase `create_collection` and `ensure_collection`.
+#[derive(Debug, Clone)]
+pub struct NBaseCollectionOptions {
+    pub name: String,
+    pub dim: usize,
+    pub metric: Option<String>,
+    pub cache_size: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,6 +439,84 @@ impl HttpVectorClient {
                 e.provider = self.kind.as_str().to_string();
                 e
             })
+    }
+
+    fn require_nbase(&self, op: &str) -> VectorResult<()> {
+        if self.kind != VectorProviderKind::NBase {
+            return Err(VectorProviderError {
+                provider: self.kind.as_str().to_string(),
+                status: None,
+                message: format!("{op} requires an NBase client."),
+            });
+        }
+        Ok(())
+    }
+
+    /// Lists collections on an NBase server.
+    pub fn list_collections(&self) -> VectorResult<Value> {
+        self.require_nbase("list_collections")?;
+        nbase::list_collections(self)
+    }
+
+    /// Fetches metadata for a single NBase collection.
+    pub fn get_collection(&self, name: &str) -> VectorResult<Value> {
+        self.require_nbase("get_collection")?;
+        nbase::get_collection(self, name)
+    }
+
+    /// Creates a new NBase collection.
+    pub fn create_collection(&self, opts: &NBaseCollectionOptions) -> VectorResult<Value> {
+        self.require_nbase("create_collection")?;
+        nbase::create_collection(self, opts)
+    }
+
+    /// Deletes an NBase collection (refuses `default`).
+    pub fn delete_collection(&self, name: &str) -> VectorResult<Value> {
+        self.require_nbase("delete_collection")?;
+        nbase::delete_collection(self, name)
+    }
+
+    /// Returns true if the NBase collection exists, false on HTTP 404.
+    pub fn collection_exists(&self, name: &str) -> VectorResult<bool> {
+        self.require_nbase("collection_exists")?;
+        nbase::collection_exists(self, name)
+    }
+
+    /// Returns the collection if present or creates it on HTTP 404.
+    pub fn ensure_collection(&self, opts: &NBaseCollectionOptions) -> VectorResult<Value> {
+        self.require_nbase("ensure_collection")?;
+        nbase::ensure_collection(self, opts)
+    }
+
+    /// Executes BM25 text search on NBase.
+    pub fn search_text(&self, query: &str, opts: &VectorSearchOptions) -> VectorResult<Vec<VectorSearchHit>> {
+        self.require_nbase("search_text")?;
+        let col = opts
+            .collection
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| opts.namespace.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or(&self.collection);
+        nbase::search_text(self, query, opts, col)
+    }
+
+    /// Executes hybrid dense + text search on NBase.
+    pub fn search_hybrid(
+        &self,
+        vector: Option<&[f64]>,
+        text: Option<&str>,
+        opts: &VectorSearchOptions,
+    ) -> VectorResult<Vec<VectorSearchHit>> {
+        self.require_nbase("search_hybrid")?;
+        let col = opts
+            .collection
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| opts.namespace.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or(&self.collection);
+        nbase::search_hybrid(self, vector, text, opts, col)
     }
 }
 

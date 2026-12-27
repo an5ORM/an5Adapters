@@ -1796,6 +1796,7 @@ impl TableClient {
                 include_vectors: Some(false),
                 collection: collection.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
                 namespace: namespace.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                ..Default::default()
             };
             if !self.adapter.has_relational_engine() {
                 let hits = store.search(&args.vector, &opts)?;

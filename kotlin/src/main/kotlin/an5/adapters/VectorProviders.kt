@@ -51,4 +51,63 @@ object VectorProviders {
         vector: List<Double>,
         metadata: Map<String, Any?>? = null,
     ): VectorStoreProvider.VectorRecord = VectorStoreProvider.VectorRecord(id, vector, metadata)
+
+    @JvmStatic
+    fun listCollections(store: VectorStoreProvider): Map<String, Any?> = store.listCollections()
+
+    @JvmStatic
+    fun getCollection(store: VectorStoreProvider, name: String): Map<String, Any?> = store.getCollection(name)
+
+    @JvmStatic
+    @JvmOverloads
+    fun createCollection(
+        store: VectorStoreProvider,
+        name: String,
+        dim: Int,
+        metric: String = "cosine",
+        cacheSize: Int? = null,
+    ): Map<String, Any?> = store.createCollection(name, dim, metric, cacheSize)
+
+    @JvmStatic
+    fun deleteCollection(store: VectorStoreProvider, name: String): Map<String, Any?> = store.deleteCollection(name)
+
+    @JvmStatic
+    fun collectionExists(store: VectorStoreProvider, name: String): Boolean = store.collectionExists(name)
+
+    @JvmStatic
+    @JvmOverloads
+    fun ensureCollection(
+        store: VectorStoreProvider,
+        name: String,
+        dim: Int,
+        metric: String = "cosine",
+        cacheSize: Int? = null,
+    ): Map<String, Any?> = store.ensureCollection(name, dim, metric, cacheSize)
+
+    @JvmStatic
+    @JvmOverloads
+    fun searchText(
+        store: VectorStoreProvider,
+        query: String,
+        k: Int = 10,
+        includeText: Boolean? = null,
+        rerank: Boolean? = null,
+        collection: String? = null,
+    ): List<VectorStoreProvider.SearchHit> = store.searchText(query, k, includeText, rerank, collection)
+
+    @JvmStatic
+    @JvmOverloads
+    fun searchHybrid(
+        store: VectorStoreProvider,
+        vector: List<Double>? = null,
+        text: String? = null,
+        k: Int = 10,
+        metric: String = "cosine",
+        alpha: Double? = null,
+        rrfK: Int? = null,
+        rerank: Boolean? = null,
+        includeText: Boolean? = null,
+        collection: String? = null,
+    ): List<VectorStoreProvider.SearchHit> =
+        store.searchHybrid(vector, text, k, metric, alpha, rrfK, rerank, includeText, collection)
 }

@@ -196,6 +196,46 @@ public final class An5AdaptersSmoke {
     equals("nbase scoped search route", true, reqs.get(2).startsWith("POST http://n.local/api/collections/docs_v2/search "));
     equals("nbase scoped delete route", true, reqs.get(3).startsWith("DELETE http://n.local/api/collections/docs_v2/vectors/"));
 
+    // NBase v1.26+ collections, text search, and hybrid search
+    final boolean[] colCreated = new boolean[] {false};
+    VectorStoreProvider nbaseCols = VectorStoreProvider.fromConnectionString("nbase://n.local",
+        (m, u, h, b, t) -> {
+          reqs.add(m + " " + u + " body=" + (b == null ? "" : b));
+          if ("GET".equals(m) && u.endsWith("/api/collections")) {
+            return "{\"collections\":[{\"name\":\"docs_java\",\"dim\":3}]}";
+          }
+          if ("GET".equals(m) && u.endsWith("/api/collections/docs_java")) {
+            if (!colCreated[0]) throw new java.io.IOException("Vector provider HTTP 404: not found");
+            return "{\"name\":\"docs_java\",\"dim\":3}";
+          }
+          if ("POST".equals(m) && u.endsWith("/api/collections")) {
+            colCreated[0] = true;
+            return "{\"name\":\"docs_java\",\"dim\":3}";
+          }
+          if ("DELETE".equals(m) && u.endsWith("/api/collections/docs_java")) {
+            colCreated[0] = false;
+            return "{\"deleted\":true}";
+          }
+          if ("POST".equals(m) && u.endsWith("/api/collections/docs_java/search/text")) {
+            return "{\"results\":[{\"id\":7,\"distance\":0.12,\"metadata\":{\"an5Id\":\"7\",\"an5Model\":\"Doc\"}}]}";
+          }
+          if ("POST".equals(m) && u.endsWith("/api/collections/docs_java/search/hybrid")) {
+            return "{\"results\":[{\"id\":7,\"distance\":0.03,\"metadata\":{\"an5Id\":\"7\",\"an5Model\":\"Doc\"}}]}";
+          }
+          throw new java.io.IOException("Vector provider HTTP 404: unexpected");
+        });
+    equals("nbase collectionExists false", false, nbaseCols.collectionExists("docs_java"));
+    Map<String, Object> ensured = nbaseCols.ensureCollection("docs_java", 3, "cosine", 64);
+    equals("nbase ensureCollection created", "docs_java", ensured.get("name"));
+    equals("nbase collectionExists true", true, nbaseCols.collectionExists("docs_java"));
+    equals("nbase listCollections", true, nbaseCols.listCollections().containsKey("collections"));
+    List<VectorStoreProvider.SearchHit> txtHits = nbaseCols.searchText("bm25", 2, Boolean.TRUE, Boolean.TRUE, "docs_java");
+    equals("nbase searchText id", "Doc:7", txtHits.get(0).id);
+    List<VectorStoreProvider.SearchHit> hybHits = nbaseCols.searchHybrid(
+        java.util.Arrays.asList(1.0, 0.0, 0.0), "bm25", 2, "cosine", Double.valueOf(0.5), Integer.valueOf(60), Boolean.TRUE, Boolean.TRUE, "docs_java");
+    equals("nbase searchHybrid id", "Doc:7", hybHits.get(0).id);
+    equals("nbase deleteCollection", Boolean.TRUE, nbaseCols.deleteCollection("docs_java").get("deleted"));
+
     // Qdrant (percent-decoded path + blank query param filtering)
     reqs.clear();
     VectorStoreProvider qdrant = VectorStoreProvider.fromConnectionString("qdrant://q.local/my%20docs?apiKey=&token=q-secret&collection=", recorder);

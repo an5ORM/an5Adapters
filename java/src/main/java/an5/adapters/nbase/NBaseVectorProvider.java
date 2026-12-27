@@ -77,15 +77,21 @@ public final class NBaseVectorProvider implements WireProvider {
         return true;
     }
 
-    private static String scopedPath(VectorStoreProvider client, String path) {
+    public static String validateCollectionName(String name) {
+        String col = name == null ? "" : name.trim();
+        if (!col.matches("[A-Za-z0-9_-]{1,64}")) {
+            throw new IllegalArgumentException("NBase collection name must match [A-Za-z0-9_-]{1,64}.");
+        }
+        return col;
+    }
+
+    public static String scopedPath(VectorStoreProvider client, String path) {
         String raw = client.collection();
         String col = raw == null ? "" : raw.trim();
         if (col.isEmpty() || "default".equalsIgnoreCase(col)) {
             return path;
         }
-        if (!col.matches("[A-Za-z0-9_-]{1,64}")) {
-            throw new IllegalArgumentException("NBase collection name must match [A-Za-z0-9_-]{1,64}.");
-        }
+        validateCollectionName(col);
         if (path.startsWith("/api/") && !path.startsWith("/api/collections")) {
             return "/api/collections/" + VectorStoreProvider.enc(col) + path.substring(4);
         }
@@ -124,6 +130,60 @@ public final class NBaseVectorProvider implements WireProvider {
             sb.append(",\"mode\":").append(VectorStoreProvider.quote("clustered".equals(mode) ? "auto" : mode));
         }
         return client.call("POST", scopedPath(client, "/api/search"), sb.append('}').toString());
+    }
+
+    public String searchText(
+            VectorStoreProvider client, String query, int k, Boolean includeText, Boolean rerank)
+            throws IOException, InterruptedException {
+        if (query == null) throw new IllegalArgumentException("query must not be null.");
+        StringBuilder sb = new StringBuilder("{\"query\":").append(VectorStoreProvider.quote(query))
+                .append(",\"k\":").append(k)
+                .append(",\"includeMetadata\":true");
+        appendOptionalSearchFields(sb, client, null, null, rerank, includeText);
+        return client.call("POST", scopedPath(client, "/api/search/text"), sb.append('}').toString());
+    }
+
+    public String searchHybrid(
+            VectorStoreProvider client,
+            List<Double> vector,
+            String text,
+            int k,
+            String metric,
+            Double alpha,
+            Integer rrfK,
+            Boolean rerank,
+            Boolean includeText)
+            throws IOException, InterruptedException {
+        boolean hasVec = vector != null && !vector.isEmpty();
+        boolean hasText = text != null && !text.trim().isEmpty();
+        if (!hasVec && !hasText) {
+            throw new IllegalArgumentException("Provide a query vector or non-empty text.");
+        }
+        StringBuilder sb = new StringBuilder("{\"query\":")
+                .append(hasVec ? VectorStoreProvider.vecJson(vector) : "null")
+                .append(",\"text\":").append(text != null ? VectorStoreProvider.quote(text) : "null")
+                .append(",\"k\":").append(k)
+                .append(",\"metric\":").append(VectorStoreProvider.quote(metric == null ? "cosine" : metric))
+                .append(",\"includeMetadata\":true");
+        appendOptionalSearchFields(sb, client, alpha, rrfK, rerank, includeText);
+        return client.call("POST", scopedPath(client, "/api/search/hybrid"), sb.append('}').toString());
+    }
+
+    private static void appendOptionalSearchFields(
+            StringBuilder sb,
+            VectorStoreProvider client,
+            Double alpha,
+            Integer rrfK,
+            Boolean rerank,
+            Boolean includeText) {
+        String mode = client.method();
+        if (mode != null && !mode.isEmpty()) {
+            sb.append(",\"mode\":").append(VectorStoreProvider.quote("clustered".equals(mode) ? "auto" : mode));
+        }
+        if (alpha != null) sb.append(",\"alpha\":").append(alpha);
+        if (rrfK != null) sb.append(",\"rrfK\":").append(rrfK);
+        if (rerank != null) sb.append(",\"rerank\":").append(rerank.booleanValue());
+        if (includeText != null) sb.append(",\"includeText\":").append(includeText.booleanValue());
     }
 
     @Override

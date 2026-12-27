@@ -122,7 +122,112 @@ func (c *NBaseClient) Upsert(ctx context.Context, vectors []VectorRecord, opts *
 	return len(vectors), nil
 }
 
-func (c *NBaseClient) Search(ctx context.Context, vector []float64, opts *SearchOptions) ([]VectorSearchHit, error) {
+// NBaseCollectionOptions configures CreateCollection and EnsureCollection.
+type NBaseCollectionOptions struct {
+	Name      string
+	Dim       int
+	Metric    string
+	CacheSize *int
+}
+
+func validateNBaseCollectionName(name string) (string, error) {
+	col, err := normalizeNBaseCollection(name)
+	if err != nil {
+		return "", err
+	}
+	if col == "" {
+		return "", fmt.Errorf("nbase collection name must match [A-Za-z0-9_-]{1,64}")
+	}
+	return col, nil
+}
+
+func (c *NBaseClient) ListCollections(ctx context.Context) (map[string]interface{}, error) {
+	var res map[string]interface{}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "GET", "/api/collections", c.headers(), nil, &res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func (c *NBaseClient) GetCollection(ctx context.Context, name string) (map[string]interface{}, error) {
+	col, err := validateNBaseCollectionName(name)
+	if err != nil {
+		return nil, err
+	}
+	var res map[string]interface{}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "GET", "/api/collections/"+url.PathEscape(col), c.headers(), nil, &res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func (c *NBaseClient) CreateCollection(ctx context.Context, opts NBaseCollectionOptions) (map[string]interface{}, error) {
+	col, err := validateNBaseCollectionName(opts.Name)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Dim < 1 || opts.Dim > 65536 {
+		return nil, fmt.Errorf("nbase dim must be an integer in 1..65536")
+	}
+	metric := strings.TrimSpace(opts.Metric)
+	if metric == "" {
+		metric = "cosine"
+	}
+	if metric != "cosine" && metric != "euclidean" && metric != "dot" {
+		return nil, fmt.Errorf("invalid nbase metric: %s", metric)
+	}
+	body := map[string]interface{}{"name": col, "dim": opts.Dim, "metric": metric}
+	if opts.CacheSize != nil {
+		if *opts.CacheSize < 0 {
+			return nil, fmt.Errorf("nbase cacheSize must be non-negative")
+		}
+		body["cacheSize"] = *opts.CacheSize
+	}
+	var res map[string]interface{}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/api/collections", c.headers(), body, &res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func (c *NBaseClient) DeleteCollection(ctx context.Context, name string) (map[string]interface{}, error) {
+	col, err := validateNBaseCollectionName(name)
+	if err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(col, "default") {
+		return nil, fmt.Errorf("cannot delete the default collection")
+	}
+	var res map[string]interface{}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "DELETE", "/api/collections/"+url.PathEscape(col), c.headers(), nil, &res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func (c *NBaseClient) CollectionExists(ctx context.Context, name string) (bool, error) {
+	_, err := c.GetCollection(ctx, name)
+	if err == nil {
+		return true, nil
+	}
+	if pe, ok := err.(*VectorProviderError); ok && pe.Status == 404 {
+		return false, nil
+	}
+	return false, err
+}
+
+func (c *NBaseClient) EnsureCollection(ctx context.Context, opts NBaseCollectionOptions) (map[string]interface{}, error) {
+	info, err := c.GetCollection(ctx, opts.Name)
+	if err == nil {
+		return info, nil
+	}
+	if pe, ok := err.(*VectorProviderError); ok && pe.Status == 404 {
+		return c.CreateCollection(ctx, opts)
+	}
+	return nil, err
+}
+
+func (c *NBaseClient) buildSearchBody(opts *SearchOptions) map[string]interface{} {
 	k := 10
 	metric := "cosine"
 	includeMeta := true
@@ -139,10 +244,7 @@ func (c *NBaseClient) Search(ctx context.Context, vector []float64, opts *Search
 		}
 		includeVectors = opts.IncludeVectors
 	}
-	// nbase 1.x reads query/metric/mode; vector/distanceMetric/method were
-	// silently ignored, which ranked results with the wrong metric.
 	body := map[string]interface{}{
-		"query":           vector,
 		"k":               k,
 		"metric":          metric,
 		"includeMetadata": includeMeta,
@@ -155,9 +257,30 @@ func (c *NBaseClient) Search(ctx context.Context, vector []float64, opts *Search
 			body["mode"] = c.Method
 		}
 	}
-	if opts != nil && opts.Filter != nil {
-		body["filters"] = opts.Filter
+	if opts != nil {
+		if opts.Filter != nil {
+			body["filters"] = opts.Filter
+		}
+		if opts.IncludeText {
+			body["includeText"] = true
+		}
+		if opts.Alpha != nil {
+			body["alpha"] = *opts.Alpha
+		}
+		if opts.RrfK != nil {
+			body["rrfK"] = *opts.RrfK
+		}
+		if opts.Rerank != nil {
+			body["rerank"] = *opts.Rerank
+		}
+		if opts.RerankingMethod != "" {
+			body["rerankingMethod"] = opts.RerankingMethod
+		}
 	}
+	return body
+}
+
+func (c *NBaseClient) execSearch(ctx context.Context, basePath string, body map[string]interface{}, opts *SearchOptions) ([]VectorSearchHit, error) {
 	var res struct {
 		Results []struct {
 			// json.Number keeps uint64 ids exact; decoding into interface{}
@@ -172,7 +295,7 @@ func (c *NBaseClient) Search(ctx context.Context, vector []float64, opts *Search
 	if opts != nil {
 		override = opts.Collection
 	}
-	path, err := nbaseScopedPath(c.Collection, override, "/api/search")
+	path, err := nbaseScopedPath(c.Collection, override, basePath)
 	if err != nil {
 		return nil, err
 	}
@@ -193,6 +316,36 @@ func (c *NBaseClient) Search(ctx context.Context, vector []float64, opts *Search
 		})
 	}
 	return hits, nil
+}
+
+func (c *NBaseClient) Search(ctx context.Context, vector []float64, opts *SearchOptions) ([]VectorSearchHit, error) {
+	body := c.buildSearchBody(opts)
+	body["query"] = vector
+	return c.execSearch(ctx, "/api/search", body, opts)
+}
+
+func (c *NBaseClient) SearchText(ctx context.Context, query string, opts *SearchOptions) ([]VectorSearchHit, error) {
+	body := c.buildSearchBody(opts)
+	body["query"] = query
+	return c.execSearch(ctx, "/api/search/text", body, opts)
+}
+
+func (c *NBaseClient) SearchHybrid(ctx context.Context, vector []float64, text string, opts *SearchOptions) ([]VectorSearchHit, error) {
+	if len(vector) == 0 && strings.TrimSpace(text) == "" {
+		return nil, fmt.Errorf("nbase hybrid search requires a query vector or non-empty text")
+	}
+	body := c.buildSearchBody(opts)
+	if len(vector) > 0 {
+		body["query"] = vector
+	} else {
+		body["query"] = nil
+	}
+	if text != "" {
+		body["text"] = text
+	} else {
+		body["text"] = nil
+	}
+	return c.execSearch(ctx, "/api/search/hybrid", body, opts)
 }
 
 func (c *NBaseClient) Delete(ctx context.Context, ids []string, opts *DeleteOptions) (int, error) {
