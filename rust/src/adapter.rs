@@ -70,10 +70,64 @@ fn extract_declared_type(def: &Value) -> String {
 }
 
 fn is_string_declared_type(declared: &str) -> bool {
+    let mut normalized = declared.trim().to_ascii_lowercase();
+    for kw in ["not null", "null"] {
+        if let Some(stripped) = normalized.strip_suffix(kw) {
+            normalized = stripped.trim().to_string();
+        }
+    }
+    normalized = normalized.trim_end_matches(['?', '*', ' ']).to_string();
+    let base = normalized
+        .split(['(', '['])
+        .next()
+        .unwrap_or("")
+        .trim();
     matches!(
-        declared.split('(').next().unwrap_or("").trim(),
-        "string" | "uuid" | "uniqueidentifier" | "nvarchar" | "varchar" | "text" | "char"
+        base,
+        "string"
+            | "str"
+            | "uuid"
+            | "uniqueidentifier"
+            | "nvarchar"
+            | "varchar"
+            | "char"
+            | "nchar"
+            | "text"
+            | "ntext"
+            | "citext"
     )
+}
+
+/// Returns `true` when an error represents a unique or primary-key constraint violation
+/// across SQLite, PostgreSQL, MySQL, or SQL Server without matching NOT NULL / FK errors.
+fn is_duplicate_key_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let msg = e.to_string().to_ascii_lowercase();
+        if msg.contains("not null") || msg.contains("foreign key") || msg.contains("check constraint") {
+            cur = e.source();
+            continue;
+        }
+        if msg.contains("unique constraint failed")
+            || msg.contains("primary key constraint failed")
+            || msg.contains("is not unique")
+            || msg.contains("duplicate key value violates unique constraint")
+            || msg.contains("violation of primary key constraint")
+            || msg.contains("violation of unique key constraint")
+            || msg.contains("cannot insert duplicate key")
+            || msg.contains("duplicate entry")
+            || msg.contains("23505")
+            || msg.contains("2067")
+            || msg.contains("1555")
+            || msg.contains("1062")
+            || msg.contains("2627")
+            || msg.contains("2601")
+        {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
 }
 
 fn resolve_id_field_meta(model: &str) -> Option<(String, String)> {
@@ -184,6 +238,14 @@ impl FindManyArgs {
 #[derive(Debug, Default, Clone)]
 pub struct CountArgs {
     pub r#where: Option<Value>,
+}
+
+/// Configures single-row `delete` with optional `include`/`select` projections.
+#[derive(Debug, Default, Clone)]
+pub struct DeleteArgs {
+    pub r#where: Option<Value>,
+    pub include: Option<Value>,
+    pub select: Option<Value>,
 }
 
 /// Configures `delete_many`.
@@ -686,17 +748,29 @@ impl TableClient {
             normalize_mysql_rows(&self.table_name, &mut rows);
         }
 
-        if let Some(sel) = &args.select {
-            if has_rel_select {
+        self.finalize_rows(rows, args.include.as_ref(), args.select.as_ref(), has_rel_select)
+            .await
+    }
+
+    async fn finalize_rows(
+        &self,
+        mut rows: Vec<RowMap>,
+        include: Option<&Value>,
+        select: Option<&Value>,
+        has_rel_select: bool,
+    ) -> Result<Vec<RowMap>> {
+        if let Some(sel) = select {
+            let need_rel = has_rel_select || selected_fields(&self.table_name, Some(sel)).1;
+            if need_rel {
                 self.resolve_select_relations(&mut rows, sel).await?;
             }
         }
-        if let Some(inc) = &args.include {
+        if let Some(inc) = include {
             self.resolve_includes(&mut rows, inc).await?;
         }
-        if let Some(sel) = &args.select {
+        if let Some(sel) = select {
             for row in rows.iter_mut() {
-                project_fields(row, sel, args.include.as_ref());
+                project_fields(row, sel, include);
             }
         }
         Ok(self.decode_vector_rows(rows))
@@ -890,12 +964,44 @@ impl TableClient {
         Ok(scalars)
     }
 
+    /// Insert one row and apply optional `include`/`select` projections.
+    pub async fn create_with_projections(
+        &self,
+        data: &RowMap,
+        include: Option<&Value>,
+        select: Option<&Value>,
+    ) -> Result<RowMap> {
+        let created = self.create(data).await?;
+        if include.is_none() && select.is_none() {
+            return Ok(created);
+        }
+        Ok(self
+            .finalize_rows(vec![created], include, select, false)
+            .await?
+            .into_iter()
+            .next()
+            .unwrap_or_default())
+    }
+
     /// Insert many rows, returning the number inserted.
     pub async fn create_many(&self, data: &[RowMap]) -> Result<u64> {
         let mut count = 0;
         for row in data {
             self.create(row).await?;
             count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Insert many rows, skipping only duplicate-key / unique-constraint errors.
+    pub async fn create_many_skip_duplicates(&self, data: &[RowMap]) -> Result<u64> {
+        let mut count = 0;
+        for row in data {
+            match self.create(row).await {
+                Ok(_) => count += 1,
+                Err(err) if is_duplicate_key_error(err.as_ref()) => {}
+                Err(err) => return Err(err),
+            }
         }
         Ok(count)
     }
@@ -933,6 +1039,31 @@ impl TableClient {
         .await
     }
 
+    /// Delete a single matching row with optional `include`/`select` projections.
+    ///
+    /// Rejects missing or empty `where` filters so a single-row delete never wipes a table.
+    pub async fn delete(&self, args: &DeleteArgs) -> Result<Option<RowMap>> {
+        let w = self.build_where(&args.r#where)?;
+        if w.is_empty() || w.clause.trim().is_empty() {
+            return Err("delete requires a non-empty where filter".into());
+        }
+        let existing = self
+            .find_first(&FindManyArgs {
+                r#where: args.r#where.clone(),
+                include: args.include.clone(),
+                select: args.select.clone(),
+                take: 1,
+                ..Default::default()
+            })
+            .await?;
+        let Some(row) = existing else {
+            return Ok(None);
+        };
+        let sql = format!("DELETE FROM {} WHERE {}", self.quoted_table(), w.clause);
+        let affected = self.adapter.execute_raw(&sql, &w.args).await?;
+        Ok(if affected > 0 { Some(row) } else { None })
+    }
+
     /// Delete rows matching `where`.
     pub async fn delete_many(&self, args: &DeleteManyArgs) -> Result<u64> {
         let w = self.build_where(&args.r#where)?;
@@ -945,6 +1076,16 @@ impl TableClient {
 
     /// Update when a match exists, otherwise insert.
     pub async fn upsert(&self, args: &UpsertArgs) -> Result<RowMap> {
+        self.upsert_with_projections(args, None, None).await
+    }
+
+    /// Update when a match exists, otherwise insert, and apply `include`/`select` projections.
+    pub async fn upsert_with_projections(
+        &self,
+        args: &UpsertArgs,
+        include: Option<&Value>,
+        select: Option<&Value>,
+    ) -> Result<RowMap> {
         let existing = self
             .find_first(&FindManyArgs {
                 r#where: args.r#where.clone(),
@@ -961,6 +1102,8 @@ impl TableClient {
             if let Some(refetched) = self
                 .find_first(&FindManyArgs {
                     r#where: args.r#where.clone(),
+                    include: include.cloned(),
+                    select: select.cloned(),
                     take: 1,
                     ..Default::default()
                 })
@@ -972,6 +1115,8 @@ impl TableClient {
                 if let Some(refetched_by_id) = self
                     .find_first(&FindManyArgs {
                         r#where: Some(serde_json::json!({ "id": id_val })),
+                        include: include.cloned(),
+                        select: select.cloned(),
                         take: 1,
                         ..Default::default()
                     })
@@ -982,7 +1127,7 @@ impl TableClient {
             }
             Ok(prev)
         } else {
-            self.create(&args.create).await
+            self.create_with_projections(&args.create, include, select).await
         }
     }
 
@@ -2498,5 +2643,27 @@ mod tests {
         );
         assert!(scalars.contains_key("total"));
         assert!(rels.contains_key("user"));
+    }
+
+    #[test]
+    fn normalizes_string_declared_types() {
+        assert!(is_string_declared_type("VARCHAR(64)?"));
+        assert!(is_string_declared_type("CHAR(36) NOT NULL"));
+        assert!(is_string_declared_type("nchar(16)"));
+        assert!(is_string_declared_type("ntext"));
+        assert!(is_string_declared_type("citext"));
+        assert!(is_string_declared_type("str?"));
+        assert!(!is_string_declared_type("INTEGER"));
+        assert!(!is_string_declared_type("context_id"));
+    }
+
+    #[test]
+    fn duplicate_key_error_filters_non_unique_constraints() {
+        let dup: Box<dyn std::error::Error + Send + Sync> =
+            "UNIQUE constraint failed: users.email".into();
+        let not_null: Box<dyn std::error::Error + Send + Sync> =
+            "NOT NULL constraint failed: users.name".into();
+        assert!(is_duplicate_key_error(dup.as_ref()));
+        assert!(!is_duplicate_key_error(not_null.as_ref()));
     }
 }

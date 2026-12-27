@@ -33,7 +33,7 @@ pub mod vector;
 
 pub use adapter::{
     blob_bytes, blob_value, AggregateArgs, An5Adapter, CountArgs, CreateArgs, CreateManyArgs,
-    DeleteManyArgs, FindManyArgs, GroupByArgs, Result, RowMap, TableClient, UpdateArgs,
+    DeleteArgs, DeleteManyArgs, FindManyArgs, GroupByArgs, Result, RowMap, TableClient, UpdateArgs,
     UpdateManyArgs, UpsertArgs, VectorSearchArgs, ViewClient,
 };
 pub use base::{

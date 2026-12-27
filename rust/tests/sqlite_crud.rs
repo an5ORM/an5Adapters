@@ -5,8 +5,8 @@
 //! row decoding and dialect handling are caught.
 
 use an5_adapters::{
-    AdapterMetadata, An5Adapter, CountArgs, DeleteManyArgs, FindManyArgs, GroupByArgs, RelationDef,
-    UpdateArgs, UpsertArgs,
+    AdapterMetadata, An5Adapter, CountArgs, DeleteArgs, DeleteManyArgs, FindManyArgs, GroupByArgs,
+    RelationDef, UpdateArgs, UpsertArgs,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -1027,4 +1027,162 @@ async fn auto_increment_create_and_defaults() {
         .get("key")
         .and_then(|v| v.as_str())
         .is_some_and(|s| !s.is_empty()));
+}
+
+#[tokio::test]
+async fn delete_guards_projections_skip_duplicates_and_string_pk_types() {
+    let _guard = METADATA_GUARD.lock().await;
+    let (db, _tmp) = adapter().await;
+    db.execute_raw(
+        "CREATE TABLE string_items (id TEXT PRIMARY KEY, tag TEXT NOT NULL UNIQUE, title TEXT NOT NULL)",
+        &[],
+    )
+    .await
+    .expect("create string_items");
+
+    db.set_metadata(AdapterMetadata {
+        model_to_table: HashMap::from([("StringItem".to_string(), "string_items".to_string())]),
+        model_fields: HashMap::from([(
+            "StringItem".to_string(),
+            json!({
+                "id": { "sql": "VARCHAR(64)? NOT NULL", "isId": true },
+                "tag": { "sql": "TEXT" },
+                "title": { "sql": "TEXT" }
+            }),
+        )]),
+        ..Default::default()
+    });
+
+    let items = db.table("StringItem");
+
+    // Parameterized nullable string PK triggers UUID generation when omitted
+    let created = items
+        .create(
+            json!({ "tag": "t1", "title": "Initial" })
+                .as_object()
+                .unwrap(),
+        )
+        .await
+        .expect("create parameterized string pk");
+    let generated_id = created["id"].as_str().expect("generated uuid").to_string();
+    assert!(!generated_id.is_empty());
+
+    // delete() rejects missing or empty where filters without touching rows
+    assert!(items
+        .delete(&DeleteArgs {
+            r#where: None,
+            ..Default::default()
+        })
+        .await
+        .is_err());
+    assert!(items
+        .delete(&DeleteArgs {
+            r#where: Some(json!({})),
+            ..Default::default()
+        })
+        .await
+        .is_err());
+    assert_eq!(items.count(&CountArgs::default()).await.unwrap(), 1);
+
+    // Unmatched delete returns Ok(None)
+    assert!(items
+        .delete(&DeleteArgs {
+            r#where: Some(json!({ "id": "missing" })),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_none());
+
+    // upsert_with_projections applies Select on both insert and update branches
+    let upsert_ins = items
+        .upsert_with_projections(
+            &UpsertArgs {
+                r#where: Some(json!({ "id": "u1" })),
+                create: json!({ "id": "u1", "tag": "t2", "title": "Created" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                update: json!({ "title": "Noop" }),
+            },
+            None,
+            Some(&json!({ "id": true, "tag": true })),
+        )
+        .await
+        .expect("upsert insert projection");
+    assert_eq!(upsert_ins["tag"].as_str(), Some("t2"));
+    assert!(upsert_ins.get("title").is_none());
+
+    let upsert_upd = items
+        .upsert_with_projections(
+            &UpsertArgs {
+                r#where: Some(json!({ "id": "u1" })),
+                create: json!({ "id": "u1", "tag": "t2", "title": "Noop" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                update: json!({ "title": "Updated" }),
+            },
+            None,
+            Some(&json!({ "id": true, "title": true })),
+        )
+        .await
+        .expect("upsert update projection");
+    assert_eq!(upsert_upd["title"].as_str(), Some("Updated"));
+    assert!(upsert_upd.get("tag").is_none());
+
+    // create_many_skip_duplicates ignores unique errors and inserts fresh rows
+    let inserted_count = items
+        .create_many_skip_duplicates(&[
+            json!({ "id": "u1", "tag": "t2", "title": "Dup" })
+                .as_object()
+                .unwrap()
+                .clone(),
+            json!({ "id": "u2", "tag": "t3", "title": "Fresh" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        ])
+        .await
+        .expect("skip duplicates");
+    assert_eq!(inserted_count, 1);
+
+    // Non-duplicate NOT NULL violation must still fail even in create_many_skip_duplicates
+    let not_null_res = items
+        .create_many_skip_duplicates(&[json!({ "id": "u3", "tag": "t4" })
+            .as_object()
+            .unwrap()
+            .clone()])
+        .await;
+    assert!(not_null_res.is_err());
+
+    // delete() with select returns projected row and deletes only targeted row
+    let deleted = items
+        .delete(&DeleteArgs {
+            r#where: Some(json!({ "id": "u1" })),
+            select: Some(json!({ "id": true, "title": true })),
+            ..Default::default()
+        })
+        .await
+        .expect("delete with select")
+        .expect("deleted row");
+    assert_eq!(deleted["id"].as_str(), Some("u1"));
+    assert_eq!(deleted["title"].as_str(), Some("Updated"));
+    assert!(deleted.get("tag").is_none());
+    assert!(items
+        .find_unique(&FindManyArgs {
+            r#where: Some(json!({ "id": "u1" })),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_none());
+    assert!(items
+        .find_unique(&FindManyArgs {
+            r#where: Some(json!({ "id": "u2" })),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_some());
 }
