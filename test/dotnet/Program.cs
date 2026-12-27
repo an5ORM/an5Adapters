@@ -218,7 +218,96 @@ internal static class Program
             1
         );
         Check("count after delete", table.Count(), 2);
+        CrudProjectionsAndGuards(adapter);
         AutoIncrementCreate(adapter);
+    }
+
+    private static void CrudProjectionsAndGuards(An5Adapter adapter)
+    {
+        Console.WriteLine("\n[crud projections, delete guard & skipDuplicates]");
+        var table = adapter.Table<CatalogType>("CatalogType");
+
+        CheckThrows<ArgumentException>("delete rejects null args", () => table.Delete((DeleteArgs)null));
+        CheckThrows<ArgumentException>("delete rejects null Where", () => table.Delete(new DeleteArgs { Where = null }));
+        CheckThrows<ArgumentException>("delete rejects empty Where dict", () => table.Delete(new DeleteArgs { Where = new Dictionary<string, object>() }));
+        Check("delete guard preserved existing rows", table.Count(), 2);
+
+        Check(
+            "delete unmatched returns null",
+            table.Delete(new DeleteArgs { Where = new Dictionary<string, object> { { "Id", "missing-id" } } }),
+            null
+        );
+
+        var createdViaUpsert = table.Upsert(new UpsertArgs
+        {
+            Where = new Dictionary<string, object> { { "Id", "u1" } },
+            Create = new Dictionary<string, object>
+            {
+                { "Id", "u1" },
+                { "Key", "UPS1" },
+                { "NameVi", "Created Name" },
+            },
+            Update = new Dictionary<string, object>
+            {
+                { "NameVi", "Should Not Happen" },
+            },
+            Select = new Dictionary<string, object> { { "Id", true }, { "Key", true } },
+        });
+        Check("upsert create returns Id", createdViaUpsert?.Id, "u1");
+        Check("upsert create returns selected Key", createdViaUpsert?.Key, "UPS1");
+        Check("upsert create select omits unselected NameVi", createdViaUpsert?.NameVi, null);
+
+        var updatedViaUpsert = table.Upsert(new UpsertArgs
+        {
+            Where = new Dictionary<string, object> { { "Id", "u1" } },
+            Create = new Dictionary<string, object>
+            {
+                { "Id", "u1" },
+                { "Key", "NOOP" },
+                { "NameVi", "NOOP" },
+            },
+            Update = new Dictionary<string, object>
+            {
+                { "NameVi", "Updated Name" },
+            },
+            Select = new Dictionary<string, object> { { "Id", true }, { "NameVi", true } },
+        });
+        Check("upsert update returns updated NameVi", updatedViaUpsert?.NameVi, "Updated Name");
+        Check("upsert update select omits unselected Key", updatedViaUpsert?.Key, null);
+
+        var skipDupCount = table.CreateMany(new CreateManyArgs
+        {
+            SkipDuplicates = true,
+            Data = new List<Dictionary<string, object>>
+            {
+                new Dictionary<string, object> { { "Id", "u1" }, { "Key", "DUP-IGNORED" }, { "NameVi", "Dup Id" } },
+                new Dictionary<string, object> { { "Id", "u2" }, { "Key", "UPS2" }, { "NameVi", "Inserted Row" } },
+            },
+        });
+        Check("createMany SkipDuplicates ignores unique error and inserts fresh rows", skipDupCount, 1);
+
+        CheckThrows<Exception>("createMany SkipDuplicates rethrows NOT NULL errors", () =>
+            table.CreateMany(new CreateManyArgs
+            {
+                SkipDuplicates = true,
+                Data = new List<Dictionary<string, object>>
+                {
+                    new Dictionary<string, object> { { "Id", "u3" }, { "Key", "NULL-NAME" } },
+                },
+            }));
+
+        var deletedProjected = table.Delete(new DeleteArgs
+        {
+            Where = new Dictionary<string, object> { { "Id", "u1" } },
+            Select = new Dictionary<string, object> { { "Id", true }, { "NameVi", true } },
+        });
+        Check("delete with Select returns matched Id", deletedProjected?.Id, "u1");
+        Check("delete with Select returns updated NameVi", deletedProjected?.NameVi, "Updated Name");
+        Check("delete with Select omits unselected Key", deletedProjected?.Key, null);
+        Check("delete removed only targeted row", table.FindUnique("u1", "Id"), null);
+        Check("non-targeted row u2 still present", table.FindUnique("u2", "Id")?.Key, "UPS2");
+
+        table.Delete(new DeleteArgs { Where = new Dictionary<string, object> { { "Id", "u2" } } });
     }
 
     private static void AutoIncrementCreate(An5Adapter adapter)

@@ -291,6 +291,8 @@ namespace An5Orm
     public class DeleteArgs
     {
         public object Where { get; set; }
+        public object Include { get; set; }
+        public object Select { get; set; }
     }
 
     public class DeleteManyArgs
@@ -303,6 +305,8 @@ namespace An5Orm
         public object Where { get; set; }
         public Dictionary<string, object> Create { get; set; }
         public Dictionary<string, object> Update { get; set; }
+        public object Include { get; set; }
+        public object Select { get; set; }
     }
 
     public class AggregateArgs
@@ -595,22 +599,7 @@ namespace An5Orm
             }
 
             var rows = _adapter.QueryRaw<T>(query, parameters);
-
-            var include = args?.Include != null && args.Include is Dictionary<string, object> incDict && incDict.Count > 0
-                ? incDict
-                : null;
-            if (include != null)
-                ResolveIncludes(rows, include);
-
-            var select = args?.Select;
-            if (select != null)
-            {
-                if (select is Dictionary<string, object> relSelectDict && ArgsHelper.HasRelationSelect(select, An5Metadata.GetRelationsForModel(_modelName)))
-                    ResolveIncludes(rows, relSelectDict);
-                return ApplyProjection(rows, select, ArgsHelper.CollectIncludeKeys(include));
-            }
-
-            return rows;
+            return FinalizeRows(rows, args?.Include, args?.Select);
         }
 
         // ── ORM-standard FindFirst / FindUnique / Count ────────────────────────
@@ -647,6 +636,34 @@ namespace An5Orm
         }
 
         // ── Projection / Include helpers ──────────────────────────────────────
+
+        // Applies top-level Include and Select projections uniformly across query and mutation methods.
+        private List<T> FinalizeRows(List<T> rows, object includeObj, object selectObj)
+        {
+            if (rows == null || rows.Count == 0) return rows;
+            var include = includeObj is Dictionary<string, object> incDict && incDict.Count > 0
+                ? incDict
+                : null;
+            if (include != null)
+                ResolveIncludes(rows, include);
+
+            if (selectObj != null)
+            {
+                if (selectObj is Dictionary<string, object> relSelectDict && ArgsHelper.HasRelationSelect(selectObj, An5Metadata.GetRelationsForModel(_modelName)))
+                    ResolveIncludes(rows, relSelectDict);
+                return ApplyProjection(rows, selectObj, ArgsHelper.CollectIncludeKeys(include));
+            }
+
+            return rows;
+        }
+
+        private T FinalizeSingleRow(T record, object includeObj, object selectObj)
+        {
+            if (EqualityComparer<T>.Default.Equals(record, default)) return default;
+            if (includeObj == null && selectObj == null) return record;
+            var finalized = FinalizeRows(new List<T> { record }, includeObj, selectObj);
+            return finalized != null && finalized.Count > 0 ? finalized[0] : default;
+        }
 
         private List<T> ApplyProjection(List<T> rows, object select, IEnumerable<string> extraKeys = null)
         {
@@ -1288,16 +1305,78 @@ namespace An5Orm
             return 0;
         }
 
+        private static readonly HashSet<string> StringIdTypeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "string", "str", "uuid", "uniqueidentifier",
+            "nvarchar", "varchar", "char", "nchar", "text", "ntext", "citext"
+        };
+
         private static bool IsStringIdType(string rawType)
         {
             if (string.IsNullOrWhiteSpace(rawType)) return false;
             var normalized = rawType.Trim().ToLowerInvariant();
-            return normalized.Contains("string")
-                || normalized.Contains("uuid")
-                || normalized.Contains("uniqueidentifier")
-                || normalized.Contains("nvarchar")
-                || normalized.Contains("varchar")
-                || normalized.Contains("text");
+            normalized = System.Text.RegularExpressions.Regex.Replace(normalized, @"\b(not\s+null|null)\b", "").Trim();
+            normalized = normalized.TrimEnd('?', '*', ' ');
+            var parenIdx = normalized.IndexOf('(');
+            if (parenIdx >= 0) normalized = normalized.Substring(0, parenIdx).Trim();
+            var bracketIdx = normalized.IndexOf('[');
+            if (bracketIdx >= 0) normalized = normalized.Substring(0, bracketIdx).Trim();
+            return StringIdTypeNames.Contains(normalized);
+        }
+
+        private static bool IsDuplicateKeyError(Exception ex)
+        {
+            for (var cur = ex; cur != null; cur = cur.InnerException)
+            {
+                var type = cur.GetType();
+                var sqlState = type.GetProperty("SqlState")?.GetValue(cur) as string;
+                if (string.Equals(sqlState, "23505", StringComparison.Ordinal))
+                    return true;
+
+                var numberObj = type.GetProperty("Number")?.GetValue(cur);
+                if (numberObj != null)
+                {
+                    try
+                    {
+                        var num = Convert.ToInt32(numberObj);
+                        if (num == 2627 || num == 2601 || num == 1062) return true;
+                    }
+                    catch { }
+                }
+
+                var sqliteErrObj = type.GetProperty("SqliteErrorCode")?.GetValue(cur);
+                if (sqliteErrObj != null)
+                {
+                    try
+                    {
+                        if (Convert.ToInt32(sqliteErrObj) == 19)
+                        {
+                            var extObj = type.GetProperty("SqliteExtendedErrorCode")?.GetValue(cur);
+                            if (extObj != null)
+                            {
+                                var ext = Convert.ToInt32(extObj);
+                                if (ext == 2067 || ext == 1555) return true;
+                                if (ext != 19) return false;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                var msg = (cur.Message ?? string.Empty).ToLowerInvariant();
+                if (msg.Contains("unique constraint failed")
+                    || msg.Contains("primary key constraint failed")
+                    || msg.Contains("is not unique")
+                    || msg.Contains("duplicate key value violates unique constraint")
+                    || msg.Contains("violation of primary key constraint")
+                    || msg.Contains("violation of unique key constraint")
+                    || msg.Contains("cannot insert duplicate key")
+                    || msg.Contains("duplicate entry"))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static bool TryFindKeyIgnoreCase(Dictionary<string, object> dict, string targetKey, out string matchedKey, out object value)
@@ -1605,21 +1684,7 @@ namespace An5Orm
                 }
             }
 
-            var incDictCreate = args.Include as Dictionary<string, object>;
-            if (createdRecord != null && incDictCreate != null)
-            {
-                var list = new List<T> { createdRecord };
-                ResolveIncludes(list, incDictCreate);
-                createdRecord = list[0];
-            }
-            if (createdRecord != null && args.Select != null)
-            {
-                var list = new List<T> { createdRecord };
-                if (args.Select is Dictionary<string, object> selDict && ArgsHelper.HasRelationSelect(args.Select, modelRelations))
-                    ResolveIncludes(list, selDict);
-                return ApplyProjection(list, args.Select, ArgsHelper.CollectIncludeKeys(incDictCreate))[0];
-            }
-            return createdRecord;
+            return FinalizeSingleRow(createdRecord, args.Include, args.Select);
         }
 
         public int CreateMany(CreateManyArgs args)
@@ -1633,9 +1698,9 @@ namespace An5Orm
                     Create(new CreateArgs { Data = row });
                     count++;
                 }
-                catch
+                catch (Exception ex) when (args.SkipDuplicates && IsDuplicateKeyError(ex))
                 {
-                    if (!args.SkipDuplicates) throw;
+                    // Skip only unique/primary-key violations when SkipDuplicates is enabled.
                 }
             }
             return count;
@@ -1701,21 +1766,7 @@ namespace An5Orm
                 }
             }
 
-            var incDictUpdate = args.Include as Dictionary<string, object>;
-            if (updatedRecord != null && incDictUpdate != null)
-            {
-                var list = new List<T> { updatedRecord };
-                ResolveIncludes(list, incDictUpdate);
-                updatedRecord = list[0];
-            }
-            if (updatedRecord != null && args.Select != null)
-            {
-                var list = new List<T> { updatedRecord };
-                if (args.Select is Dictionary<string, object> selDict && ArgsHelper.HasRelationSelect(args.Select, modelRelations))
-                    ResolveIncludes(list, selDict);
-                return ApplyProjection(list, args.Select, ArgsHelper.CollectIncludeKeys(incDictUpdate))[0];
-            }
-            return updatedRecord;
+            return FinalizeSingleRow(updatedRecord, args.Include, args.Select);
         }
 
         public int UpdateMany(UpdateManyArgs args)
@@ -1742,17 +1793,24 @@ namespace An5Orm
 
         public T Delete(DeleteArgs args)
         {
-            if (args == null) return default;
-            var record = FindFirst(new FindManyArgs { Where = args.Where });
-            if (record != null)
+            if (args == null || args.Where == null)
+                throw new ArgumentException("delete() requires a non-empty 'Where' filter.", nameof(args));
+            var parameters = new Dictionary<string, object>();
+            var whereSql = SqlBuilder.ParseWhere(args.Where, parameters, _dialect, "", _modelName);
+            if (string.IsNullOrWhiteSpace(whereSql))
+                throw new ArgumentException("delete() requires a non-empty 'Where' filter.", nameof(args));
+
+            var record = FindFirst(new FindManyArgs
             {
-                var parameters = new Dictionary<string, object>();
-                var whereSql = SqlBuilder.ParseWhere(args.Where, parameters, _dialect, "", _modelName);
-                var sql = $"DELETE FROM {_tableName}";
-                if (!string.IsNullOrEmpty(whereSql)) sql += $" WHERE {whereSql}";
-                _adapter.ExecuteRaw(sql, parameters);
-            }
-            return record;
+                Where = args.Where,
+                Include = args.Include,
+                Select = args.Select,
+            });
+            if (EqualityComparer<T>.Default.Equals(record, default))
+                return default;
+
+            var affected = _adapter.ExecuteRaw($"DELETE FROM {_tableName} WHERE {whereSql}", parameters);
+            return affected > 0 ? record : default;
         }
 
         public int DeleteMany(DeleteManyArgs args)
@@ -1768,11 +1826,22 @@ namespace An5Orm
         {
             if (args == null) return default;
             var existing = FindFirst(new FindManyArgs { Where = args.Where });
-            if (existing != null)
+            if (!EqualityComparer<T>.Default.Equals(existing, default))
             {
-                return Update(new UpdateArgs { Where = args.Where, Data = args.Update });
+                return Update(new UpdateArgs
+                {
+                    Where = args.Where,
+                    Data = args.Update,
+                    Include = args.Include,
+                    Select = args.Select,
+                });
             }
-            return Create(new CreateArgs { Data = args.Create });
+            return Create(new CreateArgs
+            {
+                Data = args.Create,
+                Include = args.Include,
+                Select = args.Select,
+            });
         }
 
         // ── Vector Search ──────────────────────────────────────────────────────
