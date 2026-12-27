@@ -125,7 +125,7 @@ extension HttpVectorStoreClient {
         return arr.map { el in
             let wireId = Self.readId(el["id"])
             let metadata = Self.stringMap(from: el["metadata"])
-            let original = NBaseIds.resolve(wireId, metadata: metadata)
+            let original = NBaseIds.resolve(wireId, metadata: metadata, idField: idField, modelField: modelField)
             let distance = Self.readDouble(el["distance"]) ?? 0.0
             return VectorSearchHit(
                 id: original.isEmpty ? wireId : original,

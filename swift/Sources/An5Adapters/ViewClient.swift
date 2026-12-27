@@ -37,9 +37,19 @@ public struct ViewClient {
         take: Int = 10,
         filter: Where? = nil,
         vectorField: String = "embedding",
-        metric: DistanceMetric = .cosine
+        metric: DistanceMetric = .cosine,
+        collection: String? = nil,
+        namespace: String? = nil
     ) throws -> [Row] {
-        try client.vectorSearch(vector, take: take, filter: filter, vectorField: vectorField, metric: metric)
+        try client.vectorSearch(
+            vector,
+            take: take,
+            filter: filter,
+            vectorField: vectorField,
+            metric: metric,
+            collection: collection,
+            namespace: namespace
+        )
     }
 
     public func create(_ data: Values) throws -> Row { throw readOnly("create") }

@@ -14,9 +14,13 @@ import Foundation
 /// statements — which is what makes it usable in a test.
 public final class An5Adapter {
 
-    public let driver: SQLDriver
+    public let driver: SQLDriver?
     public let dialect: Dialect
     public let metadata: Metadata
+    public var vectorStore: HttpVectorStoreClient?
+    public let vectorStoreOnly: Bool
+
+    public var hasRelationalEngine: Bool { !vectorStoreOnly && driver != nil }
 
     /// The open transaction, when there is one. Every statement inside it has to use this
     /// driver's single connection, which is why the flag exists at all: a rollback that ran
@@ -42,18 +46,31 @@ public final class An5Adapter {
     /// name like `sqlite` does not work: `Dialect.detect` reads a scheme or a file suffix,
     /// and neither is present, so it falls through to SQL Server and every statement in a
     /// transaction comes out with `WITH (NOLOCK)`.
-    init(driver: SQLDriver, dialect: Dialect, metadata: Metadata = .empty) {
+    init(
+        driver: SQLDriver?,
+        dialect: Dialect,
+        metadata: Metadata = .empty,
+        vectorStore: HttpVectorStoreClient? = nil,
+        vectorStoreOnly: Bool = false
+    ) {
         self.driver = driver
         self.dialect = dialect
         self.metadata = metadata
+        self.vectorStore = vectorStore
+        self.vectorStoreOnly = vectorStoreOnly
     }
 
-    /// Opens a runtime over the system SQLite.
+    /// Opens a runtime over the system SQLite, or a vector-only runtime when given a vector URI.
     public convenience init(
         path: String,
         metadata: Metadata = .empty,
         connectionString: String? = nil
     ) throws {
+        let targetConn = connectionString ?? path
+        if HttpVectorStoreClient.isVectorConnectionString(targetConn) {
+            try self.init(vectorConnectionString: targetConn, metadata: metadata)
+            return
+        }
         try self.init(
             driver: SQLiteDriver(path: path),
             connectionString: connectionString ?? "sqlite::memory:",
@@ -61,9 +78,71 @@ public final class An5Adapter {
         )
     }
 
+    /// Opens a vector-only runtime from an external vector DB connection string.
+    public convenience init(
+        vectorConnectionString: String,
+        metadata: Metadata = .empty,
+        transport: VectorHttpTransport? = nil
+    ) throws {
+        let store = try HttpVectorStoreClient.fromConnectionString(vectorConnectionString, transport: transport)
+        self.init(
+            driver: nil,
+            dialect: .sqlite,
+            metadata: metadata,
+            vectorStore: store,
+            vectorStoreOnly: true
+        )
+    }
+
+    /// Opens a vector-only runtime from a pre-configured `HttpVectorStoreClient`.
+    public convenience init(
+        vectorStore: HttpVectorStoreClient,
+        metadata: Metadata = .empty
+    ) {
+        self.init(
+            driver: nil,
+            dialect: .sqlite,
+            metadata: metadata,
+            vectorStore: vectorStore,
+            vectorStoreOnly: true
+        )
+    }
+
+    /// Attaches or replaces the external vector store provider for sidecar search and indexing.
+    public func setVectorStore(_ store: HttpVectorStoreClient?) {
+        self.vectorStore = store
+    }
+
+    /// Checks health of the attached external vector store.
+    public func vectorHealth() -> [String: Any] {
+        guard let store = vectorStore else {
+            return ["ok": false, "error": "No vector store configured."]
+        }
+        return [
+            "ok": store.health(),
+            "provider": store.provider.rawValue,
+            "endpoint": store.endpoint,
+        ]
+    }
+
+    private func requireDriver() throws -> SQLDriver {
+        guard !vectorStoreOnly, let driver else {
+            throw An5Error.configuration(
+                "Adapter is configured in vector-only mode and has no relational database connection."
+            )
+        }
+        return driver
+    }
+
     /// A runtime over the same driver that shares this one's transaction state.
     private func scoped() -> An5Adapter {
-        let scoped = An5Adapter(driver: driver, dialect: dialect, metadata: metadata)
+        let scoped = An5Adapter(
+            driver: driver,
+            dialect: dialect,
+            metadata: metadata,
+            vectorStore: vectorStore,
+            vectorStoreOnly: vectorStoreOnly
+        )
         scoped.state = state
         return scoped
     }
@@ -93,7 +172,10 @@ public final class An5Adapter {
     /// itself, so `udf` is reported whenever it is in use; a custom `SQLDriver` normally
     /// reaches only `json_each` and the in-memory path.
     public private(set) lazy var sqliteCapabilities: SqliteVectors.Capabilities = {
-        SqliteVectors.Capabilities(
+        guard hasRelationalEngine else {
+            return SqliteVectors.Capabilities(vec: false, udf: false, json1: false)
+        }
+        return SqliteVectors.Capabilities(
             vec: self.probe("SELECT vec_version()"),
             udf: self.probe("SELECT an5_vec_cosine(zeroblob(4), zeroblob(4))"),
             json1: self.probe("SELECT json_valid('[1]')")
@@ -102,7 +184,8 @@ public final class An5Adapter {
 
     /// True when a probe statement ran, whatever it returned.
     private func probe(_ sql: String) -> Bool {
-        (try? driver.query(sql, [])) != nil
+        guard let driver, !vectorStoreOnly else { return false }
+        return (try? driver.query(sql, [])) != nil
     }
 
     /// A vector column's declared DDL type, or `nil` when it cannot be read.
@@ -110,7 +193,8 @@ public final class An5Adapter {
     /// It is what decides whether the `json_each` strategy can reach the rows in the column:
     /// a `BLOB` column has no JSON to walk.
     public func queryColumnType(table: String, column: String) throws -> String? {
-        let rows = try driver.query(
+        let db = try requireDriver()
+        let rows = try db.query(
             "SELECT type FROM pragma_table_info(?) WHERE name = ?", [.text(table), .text(column)]
         )
         return rows.first?["type"].flatMap { $0 as? String }
@@ -118,13 +202,15 @@ public final class An5Adapter {
 
     /// Runs a query and returns its rows keyed by column name.
     public func query(_ sql: String, _ parameters: [Any?] = []) throws -> [Row] {
-        try driver.query(sql, parameters.compactMap { SQLValue.encode($0) })
+        let db = try requireDriver()
+        return try db.query(sql, parameters.compactMap { SQLValue.encode($0) })
     }
 
     /// Runs a statement that returns no rows and gives back the affected row count.
     @discardableResult
     public func execute(_ sql: String, _ parameters: [Any?] = []) throws -> Int {
-        try driver.execute(sql, parameters.compactMap { SQLValue.encode($0) })
+        let db = try requireDriver()
+        return try db.execute(sql, parameters.compactMap { SQLValue.encode($0) })
     }
 
     /// Runs `body` inside a transaction, committing on return and rolling back on failure.
@@ -132,22 +218,23 @@ public final class An5Adapter {
     /// Nesting is rejected rather than flattened: an inner commit would make the outer
     /// rollback a partial save, which is the opposite of what the caller asked for.
     public func transaction<T>(_ body: (An5Adapter) throws -> T) throws -> T {
+        let db = try requireDriver()
         guard !state.inTransaction else {
             throw An5Error.invalidQuery("a nested transaction is not supported")
         }
         state.inTransaction = true
         defer { state.inTransaction = false }
         do {
-            try driver.beginTransaction()
+            try db.beginTransaction()
         } catch {
             throw An5Error.driver("cannot begin a transaction: \(error)")
         }
         do {
             let result = try body(scoped())
-            try driver.commit()
+            try db.commit()
             return result
         } catch {
-            try? driver.rollback()
+            try? db.rollback()
             throw error
         }
     }

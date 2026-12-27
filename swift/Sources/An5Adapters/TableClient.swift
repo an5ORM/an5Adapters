@@ -519,10 +519,175 @@ public struct TableClient {
         return expressions
     }
 
-    // ─── Vector search ──────────────────────────────────────────────────────────
+    // ─── Vector search & indexing ───────────────────────────────────────────────
 
-    /// The rows nearest `vector`, by the database's own vector functions where it has them
-    /// and in memory where it does not.
+    /// Indexes non-null relational vector rows into the attached external vector store in batches.
+    @discardableResult
+    public func indexVectors(
+        vectorField: String = "embedding",
+        filter: Where? = nil,
+        take: Int? = nil,
+        batchSize: Int = 200,
+        collection: String? = nil,
+        namespace: String? = nil
+    ) throws -> Int {
+        guard let store = adapter.vectorStore else {
+            throw An5Error.configuration("No vector store configured on this adapter.")
+        }
+        guard adapter.hasRelationalEngine else {
+            throw An5Error.configuration(
+                "indexVectors requires a relational database, but this adapter is vector-only."
+            )
+        }
+        let trimmedField = vectorField.trimmingCharacters(in: .whitespacesAndNewlines)
+        let field = trimmedField.isEmpty ? "embedding" : trimmedField
+        let chunk = batchSize > 0 ? batchSize : 200
+        let pk = resolveIdField()?.name ?? "id"
+        let colOverride: String? = {
+            if let col = collection?.trimmingCharacters(in: .whitespacesAndNewlines), !col.isEmpty {
+                return col
+            }
+            if let ns = namespace?.trimmingCharacters(in: .whitespacesAndNewlines), !ns.isEmpty {
+                return ns
+            }
+            return nil
+        }()
+
+        let rows = try findMany(Query(filter: filter, take: take))
+        var indexed = 0
+        var start = 0
+        while start < rows.count {
+            let end = min(rows.count, start + chunk)
+            var batch: [VectorRecord] = []
+            batch.reserveCapacity(end - start)
+            for row in rows[start..<end] {
+                guard let decoded = SqliteVectors.decode(cell(row, field)), !decoded.isEmpty else {
+                    continue
+                }
+                guard let rid = scalarString(cell(row, pk)), !rid.isEmpty else {
+                    continue
+                }
+                let meta: [String: String] = [
+                    store.idField: rid,
+                    store.modelField: model,
+                ]
+                batch.append(VectorRecord(id: "\(model):\(rid)", vector: decoded, metadata: meta))
+            }
+            if !batch.isEmpty {
+                indexed += try store.upsert(batch, collection: colOverride)
+            }
+            start = end
+        }
+        return indexed
+    }
+
+    private func scalarString(_ value: Any?) -> String? {
+        switch value {
+        case nil, is NSNull:
+            return nil
+        case let s as String:
+            return s.isEmpty ? nil : s
+        case let uuid as UUID:
+            return uuid.uuidString
+        case let n as NSNumber:
+            return n.stringValue
+        case let i as Int:
+            return String(i)
+        case let i64 as Int64:
+            return String(i64)
+        default:
+            let s = String(describing: value!)
+            return s.isEmpty ? nil : s
+        }
+    }
+
+    private func searchViaVectorStore(
+        _ store: HttpVectorStoreClient,
+        vector: [Double],
+        take: Int,
+        metric: DistanceMetric,
+        collection: String?,
+        namespace: String?
+    ) throws -> [Row] {
+        let limit = take > 0 ? take : 10
+        let hits = try store.search(
+            vector,
+            k: limit,
+            distanceMetric: metric.rawValue,
+            collection: collection,
+            namespace: namespace
+        )
+        if !adapter.hasRelationalEngine {
+            return hits.map { hit in
+                var row: Row = [:]
+                if let meta = hit.metadata {
+                    for (k, v) in meta {
+                        row[k] = v
+                    }
+                }
+                row["id"] = hit.id
+                row["distance"] = hit.distance
+                return row
+            }
+        }
+
+        var ids: [String] = []
+        var distances: [String: Double] = [:]
+        ids.reserveCapacity(hits.count)
+        distances.reserveCapacity(hits.count)
+        for hit in hits {
+            var rid = hit.metadata?[store.idField] ?? ""
+            if rid.isEmpty {
+                if let colon = hit.id.firstIndex(of: ":") {
+                    rid = String(hit.id[hit.id.index(after: colon)...])
+                } else {
+                    rid = hit.id
+                }
+            }
+            guard !rid.isEmpty, distances[rid] == nil else { continue }
+            ids.append(rid)
+            distances[rid] = hit.distance
+        }
+        guard !ids.isEmpty else { return [] }
+
+        let pkMeta = resolveIdField()
+        let pk = pkMeta?.name ?? "id"
+        let parseNumeric = pkMeta.map { !Self.isStringIdField($0) } ?? false
+        let phs = Array(repeating: dialect.placeholder, count: ids.count)
+        var bindParams: [SQLValue] = []
+        bindParams.reserveCapacity(ids.count)
+        for rid in ids {
+            if parseNumeric, let num = Int64(rid) {
+                bindParams.append(.integer(num))
+            } else {
+                bindParams.append(.text(rid))
+            }
+        }
+
+        let sql = "SELECT * FROM \(tableSQL)\(noLock) WHERE \(dialect.quote(pk)) IN (\(phs.joined(separator: ", ")))"
+        let rows = try adapter.query(sql, parameters(bindParams))
+        var byKey: [String: Row] = [:]
+        byKey.reserveCapacity(rows.count)
+        for row in rows {
+            if let key = scalarString(cell(row, pk)) {
+                byKey[key] = row
+            }
+        }
+
+        var hydrated: [Row] = []
+        hydrated.reserveCapacity(min(ids.count, limit))
+        for rid in ids {
+            guard var row = byKey[rid] else { continue }
+            row["distance"] = distances[rid]
+            hydrated.append(row)
+            if hydrated.count >= limit { break }
+        }
+        return decodeVectorRows(hydrated)
+    }
+
+    /// The rows nearest `vector`, routing through an attached external `HttpVectorStoreClient`
+    /// when configured, the database's native vector functions where supported, and in-memory
+    /// scoring otherwise.
     ///
     /// SQLite has no vector operators at all, so it goes straight to the fallback rather than
     /// building SQL that will only throw.
@@ -531,8 +696,28 @@ public struct TableClient {
         take: Int = 10,
         filter: Where? = nil,
         vectorField: String = "embedding",
-        metric: DistanceMetric = .cosine
+        metric: DistanceMetric = .cosine,
+        collection: String? = nil,
+        namespace: String? = nil
     ) throws -> [Row] {
+        let limit = take > 0 ? take : 10
+        if let store = adapter.vectorStore {
+            do {
+                return try searchViaVectorStore(
+                    store,
+                    vector: vector,
+                    take: limit,
+                    metric: metric,
+                    collection: collection,
+                    namespace: namespace
+                )
+            } catch {
+                if !adapter.hasRelationalEngine {
+                    throw error
+                }
+            }
+        }
+
         let field = vectorField.isEmpty ? "embedding" : vectorField
         let clause = try SQLBuilder.buildWhere(filter, dialect: dialect, model: model, metadata: metadata)
         let quotedField = dialect.quote(field)
@@ -541,13 +726,13 @@ public struct TableClient {
             // SQLite has no vector operator, so the ranking runs through sqlite-vec, a
             // registered distance function or json_each, whichever this driver supports.
             if let ranked = try sqliteVectorSearch(
-                vector, take: take, field: field, metric: metric, clause: clause
+                vector, take: limit, field: field, metric: metric, clause: clause
             ) {
                 return ranked
             }
             // No in-database strategy: score the column in Swift instead.
             return try vectorSearchInMemory(
-                vector, take: take, filter: filter, field: field, metric: metric
+                vector, take: limit, filter: filter, field: field, metric: metric
             )
         }
 
@@ -559,10 +744,10 @@ public struct TableClient {
                 sql = "SELECT *, (\(quotedField) \(op) \(dialect.placeholder)::vector) AS distance"
                     + " FROM \(tableSQL) WHERE \(quotedField) IS NOT NULL"
                     + (clause.isEmpty ? "" : " AND (\(clause.sql))")
-                    + " ORDER BY distance ASC LIMIT \(take)"
+                    + " ORDER BY distance ASC LIMIT \(limit)"
             } else {
                 let dimension = vector.count
-                sql = "SELECT TOP (\(take)) *, VECTOR_DISTANCE('\(metric.rawValue)',"
+                sql = "SELECT TOP (\(limit)) *, VECTOR_DISTANCE('\(metric.rawValue)',"
                     + " CAST(\(quotedField) AS VECTOR(\(dimension), float32)),"
                     + " CAST(\(dialect.placeholder) AS VECTOR(\(dimension), float32))) AS distance"
                     + " FROM \(tableSQL)\(noLock)"
@@ -574,7 +759,7 @@ public struct TableClient {
         } catch {
             // The engine may have no vector extension installed at all. Falling through to the
             // in-memory path is the documented behaviour, not a silent success.
-            return try vectorSearchInMemory(vector, take: take, filter: filter, field: field, metric: metric)
+            return try vectorSearchInMemory(vector, take: limit, filter: filter, field: field, metric: metric)
         }
     }
 

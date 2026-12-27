@@ -24,6 +24,8 @@ public final class HttpVectorStoreClient {
     public let token: String?
     /// NBase search mode: `auto`, `exact`, or `hnsw`.
     public let method: String?
+    public let idField: String
+    public let modelField: String
     public let timeoutMs: Int
 
     private let transport: VectorHttpTransport
@@ -39,9 +41,13 @@ public final class HttpVectorStoreClient {
         dbName: String? = nil,
         token: String? = nil,
         method: String? = nil,
+        idField: String = "an5Id",
+        modelField: String = "an5Model",
         timeoutMs: Int = 30_000,
         transport: VectorHttpTransport? = nil
     ) {
+        let trimmedIdField = idField.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModelField = modelField.trimmingCharacters(in: .whitespacesAndNewlines)
         self.provider = provider
         self.endpoint = endpoint.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.collection = collection
@@ -51,6 +57,8 @@ public final class HttpVectorStoreClient {
         self.dbName = dbName
         self.token = token
         self.method = method
+        self.idField = trimmedIdField.isEmpty ? "an5Id" : trimmedIdField
+        self.modelField = trimmedModelField.isEmpty ? "an5Model" : trimmedModelField
         self.timeoutMs = max(timeoutMs, 100)
         self.transport = transport ?? Self.defaultTransport
     }
@@ -127,9 +135,49 @@ public final class HttpVectorStoreClient {
             dbName: dbName,
             token: tok,
             method: params["method"],
+            idField: params["idField"] ?? "an5Id",
+            modelField: params["modelField"] ?? "an5Model",
             timeoutMs: timeoutMs,
             transport: transport
         )
+    }
+
+    /// Returns a shallow scoped copy overriding `collection` / `namespace` for a single call.
+    public func withCollection(
+        _ collectionOverride: String?,
+        namespace namespaceOverride: String? = nil
+    ) -> HttpVectorStoreClient {
+        let colOver = collectionOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let nsOver = namespaceOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if colOver.isEmpty && nsOver.isEmpty {
+            return self
+        }
+        let nextCol: String
+        if !colOver.isEmpty {
+            nextCol = colOver
+        } else if provider == .nbase && !nsOver.isEmpty {
+            nextCol = nsOver
+        } else {
+            nextCol = collection
+        }
+        let nextNs = nsOver.isEmpty ? namespace : nsOver
+        let scoped = HttpVectorStoreClient(
+            provider: provider,
+            endpoint: endpoint,
+            collection: nextCol,
+            namespace: nextNs,
+            tenant: tenant,
+            database: database,
+            dbName: dbName,
+            token: token,
+            method: method,
+            idField: idField,
+            modelField: modelField,
+            timeoutMs: timeoutMs,
+            transport: transport
+        )
+        scoped.chromaIds = chromaIds
+        return scoped
     }
 
     /// Checks whether the vector store endpoint responds cleanly.
@@ -150,15 +198,19 @@ public final class HttpVectorStoreClient {
 
     /// Inserts or updates a batch of vectors and returns the processed count.
     @discardableResult
-    public func upsert(_ vectors: [VectorRecord]) throws -> Int {
+    public func upsert(_ vectors: [VectorRecord], collection collectionOverride: String? = nil) throws -> Int {
         guard !vectors.isEmpty else { return 0 }
+        let target = withCollection(collectionOverride)
         switch provider {
-        case .nbase: return try nbaseUpsert(vectors)
-        case .qdrant: return try qdrantUpsert(vectors)
-        case .chroma: return try chromaUpsert(vectors)
-        case .pinecone: return try pineconeUpsert(vectors)
-        case .weaviate: return try weaviateUpsert(vectors)
-        case .milvus: return try milvusUpsert(vectors)
+        case .nbase: return try target.nbaseUpsert(vectors)
+        case .qdrant: return try target.qdrantUpsert(vectors)
+        case .chroma:
+            let count = try target.chromaUpsert(vectors)
+            chromaIds = target.chromaIds
+            return count
+        case .pinecone: return try target.pineconeUpsert(vectors)
+        case .weaviate: return try target.weaviateUpsert(vectors)
+        case .milvus: return try target.milvusUpsert(vectors)
         }
     }
 
@@ -166,29 +218,41 @@ public final class HttpVectorStoreClient {
     public func search(
         _ vector: [Double],
         k: Int = 10,
-        distanceMetric: String = "cosine"
+        distanceMetric: String = "cosine",
+        collection collectionOverride: String? = nil,
+        namespace namespaceOverride: String? = nil
     ) throws -> [VectorSearchHit] {
+        let target = withCollection(collectionOverride, namespace: namespaceOverride)
+        let limit = k > 0 ? k : 10
+        let metric = distanceMetric.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "cosine" : distanceMetric
         switch provider {
-        case .nbase: return try nbaseSearch(vector, k: k, distanceMetric: distanceMetric)
-        case .qdrant: return try qdrantSearch(vector, k: k, distanceMetric: distanceMetric)
-        case .chroma: return try chromaSearch(vector, k: k)
-        case .pinecone: return try pineconeSearch(vector, k: k, distanceMetric: distanceMetric)
-        case .weaviate: return try weaviateSearch(vector, k: k)
-        case .milvus: return try milvusSearch(vector, k: k)
+        case .nbase: return try target.nbaseSearch(vector, k: limit, distanceMetric: metric)
+        case .qdrant: return try target.qdrantSearch(vector, k: limit, distanceMetric: metric)
+        case .chroma:
+            let hits = try target.chromaSearch(vector, k: limit)
+            chromaIds = target.chromaIds
+            return hits
+        case .pinecone: return try target.pineconeSearch(vector, k: limit, distanceMetric: metric)
+        case .weaviate: return try target.weaviateSearch(vector, k: limit)
+        case .milvus: return try target.milvusSearch(vector, k: limit)
         }
     }
 
     /// Deletes a batch of vector ids and returns the deleted count.
     @discardableResult
-    public func delete(_ ids: [String]) throws -> Int {
+    public func delete(_ ids: [String], collection collectionOverride: String? = nil) throws -> Int {
         guard !ids.isEmpty else { return 0 }
+        let target = withCollection(collectionOverride)
         switch provider {
-        case .nbase: return try nbaseDelete(ids)
-        case .qdrant: return try qdrantDelete(ids)
-        case .chroma: return try chromaDelete(ids)
-        case .pinecone: return try pineconeDelete(ids)
-        case .weaviate: return try weaviateDelete(ids)
-        case .milvus: return try milvusDelete(ids)
+        case .nbase: return try target.nbaseDelete(ids)
+        case .qdrant: return try target.qdrantDelete(ids)
+        case .chroma:
+            let count = try target.chromaDelete(ids)
+            chromaIds = target.chromaIds
+            return count
+        case .pinecone: return try target.pineconeDelete(ids)
+        case .weaviate: return try target.weaviateDelete(ids)
+        case .milvus: return try target.milvusDelete(ids)
         }
     }
 

@@ -277,6 +277,31 @@ final class RuntimeSmokeTests: XCTestCase {
         XCTAssertNil(milvusErr.dbName)
         XCTAssertFalse(milvusErr.health())
         XCTAssertThrowsError(try milvusErr.search([1.0, 0.0], k: 1))
+
+        // Custom ?idField=/?modelField= + per-call collection override on NBase
+        let customRec = RecordedRequests()
+        let customClient = try HttpVectorStoreClient.fromConnectionString(
+            "nbase://localhost:1307?collection=docs_v2&idField=docKey&modelField=docType",
+            transport: makeTransport(customRec) { method, url in
+                if method == "POST" && url.contains("/api/collections/alt_docs/vectors") {
+                    return (200, "{\"added\":1}")
+                }
+                if method == "POST" && url.contains("/api/collections/alt_docs/search") {
+                    return (200, "{\"results\":[{\"id\":1,\"distance\":0.02,\"metadata\":{\"docKey\":\"42\",\"docType\":\"Article\"}}]}")
+                }
+                return (404, "{}")
+            }
+        )
+        XCTAssertEqual(customClient.idField, "docKey")
+        XCTAssertEqual(customClient.modelField, "docType")
+        XCTAssertEqual(
+            try customClient.upsert([VectorRecord(id: "Article:42", vector: [1.0, 0.0])], collection: "alt_docs"),
+            1
+        )
+        let customHits = try customClient.search([1.0, 0.0], k: 2, collection: "alt_docs")
+        XCTAssertEqual(customHits.count, 1)
+        XCTAssertEqual(customHits[0].id, "Article:42")
+        XCTAssertTrue(customRec.items[0].url.contains("/api/collections/alt_docs/vectors"))
     }
 
     func testQuoting() {
@@ -1498,6 +1523,105 @@ final class RuntimeSmokeTests: XCTestCase {
         XCTAssertTrue(TableClient.isStringIdField(FieldMeta(name: "id", type: "number", sqlType: "UUID NOT NULL", isId: true)))
         XCTAssertFalse(TableClient.isStringIdField(FieldMeta(name: "id", type: "string", sqlType: "INTEGER", isId: true)))
         XCTAssertTrue(TableClient.isStringIdField(FieldMeta(name: "id", type: "*str?", sqlType: nil, isId: true)))
+    }
+
+    func testVectorStoreAdapterIntegration() throws {
+        // 1. Auto-detected vector-only connection string + SQL guards
+        let autoVec = try An5Adapter(path: "nbase://localhost:1307?collection=docs_v2", metadata: Self.metadata)
+        XCTAssertTrue(autoVec.vectorStoreOnly)
+        XCTAssertFalse(autoVec.hasRelationalEngine)
+        XCTAssertNil(autoVec.driver)
+        XCTAssertThrowsError(try autoVec.query("SELECT 1"))
+        XCTAssertThrowsError(try autoVec.execute("DELETE FROM documents"))
+        XCTAssertThrowsError(try autoVec.transaction { _ in () })
+        XCTAssertThrowsError(try autoVec.table("Document").indexVectors())
+
+        // 2. Vector-only adapter backed by mock transport
+        let vecTransport: VectorHttpTransport = { _, url, _, _, _ in
+            if url.hasSuffix("/health") {
+                return (200, Data("{\"status\":\"ok\"}".utf8))
+            }
+            if url.hasSuffix("/search") {
+                return (200, Data("{\"results\":[{\"id\":\"Doc:99\",\"distance\":0.03,\"metadata\":{\"an5Id\":\"99\",\"an5Model\":\"Doc\",\"title\":\"Remote only\"}}]}".utf8))
+            }
+            return (200, Data("{\"added\":1}".utf8))
+        }
+        let remoteClient = try HttpVectorStoreClient.fromConnectionString(
+            "nbase://mock:1307?collection=docs_v2",
+            transport: vecTransport
+        )
+        let vecOnly = An5Adapter(vectorStore: remoteClient, metadata: Self.metadata)
+        let vh = vecOnly.vectorHealth()
+        XCTAssertEqual(vh["ok"] as? Bool, true)
+        XCTAssertEqual(vh["provider"] as? String, "nbase")
+        let onlyHits = try vecOnly.table("Document").vectorSearch([1.0, 0.0, 0.0], take: 5)
+        XCTAssertEqual(onlyHits.count, 1)
+        XCTAssertEqual(onlyHits[0]["id"] as? String, "Doc:99")
+        XCTAssertEqual(onlyHits[0]["title"] as? String, "Remote only")
+
+        // 3. Sidecar SQLite + external vector store: indexVectors, rank-order hydration, and fallback
+        final class SidecarState: @unchecked Sendable {
+            var failSearch = false
+            var urls: [String] = []
+        }
+        let state = SidecarState()
+        let sidecarClient = try HttpVectorStoreClient.fromConnectionString(
+            "nbase://mock:1307?collection=default_col",
+            transport: { method, url, _, _, _ in
+                state.urls.append("\(method) \(url)")
+                if url.hasSuffix("/search") {
+                    if state.failSearch {
+                        return (503, Data("{\"error\":\"service unavailable\"}".utf8))
+                    }
+                    return (200, Data("{\"results\":[{\"id\":\"1\",\"distance\":0.01,\"metadata\":{\"an5Id\":\"d2\",\"an5Model\":\"Document\"}},{\"id\":\"2\",\"distance\":0.04,\"metadata\":{\"an5Id\":\"d3\",\"an5Model\":\"Document\"}}]}".utf8))
+                }
+                return (200, Data("{\"added\":2}".utf8))
+            }
+        )
+
+        let blobMetadata = Metadata(
+            modelToTable: ["Document": "documents"],
+            modelFields: [
+                "Document": [
+                    FieldMeta(name: "id", type: "string", sqlType: "TEXT", isId: true),
+                    FieldMeta(name: "title", type: "string", sqlType: "TEXT"),
+                    FieldMeta(name: "embedding", type: "number[] | string", sqlType: "VECTOR(3)", isOptional: true),
+                ]
+            ],
+            relationMap: [:]
+        )
+        let sidecar = try An5Adapter(path: ":memory:", metadata: blobMetadata)
+        XCTAssertEqual(sidecar.vectorHealth()["ok"] as? Bool, false)
+        try sidecar.execute("CREATE TABLE documents (id TEXT PRIMARY KEY, title TEXT, embedding BLOB)")
+        for (id, vec) in [
+            ("d1", [1.0, 0.0, 0.0]),
+            ("d2", [0.8, 0.2, 0.0]),
+            ("d3", [0.0, 1.0, 0.0]),
+        ] {
+            try sidecar.execute(
+                "INSERT INTO documents (id, title, embedding) VALUES (?, ?, ?)",
+                [id, id, SqliteVectors.encode(vec)]
+            )
+        }
+        try sidecar.execute(
+            "INSERT INTO documents (id, title, embedding) VALUES ('d4', 'd4', ?)",
+            [SqliteVectors.encode([1.0, 0.0, 0.0, 1.0])]
+        )
+        sidecar.setVectorStore(sidecarClient)
+        let docs = sidecar.table("Document")
+        let indexed = try docs.indexVectors(batchSize: 2, collection: "docs_v2")
+        XCTAssertEqual(indexed, 4)
+        XCTAssertEqual(state.urls.filter { $0.contains("/api/collections/docs_v2/vectors") }.count, 2)
+
+        let sidecarHits = try docs.vectorSearch([1.0, 0.0, 0.0], take: 2, collection: "docs_v2")
+        XCTAssertEqual(sidecarHits.compactMap { $0["title"] as? String }, ["d2", "d3"])
+        XCTAssertTrue(sidecarHits.first?["embedding"] is [Double])
+        XCTAssertEqual(sidecarHits.first?["distance"] as? Double ?? -1, 0.01, accuracy: 1e-6)
+        XCTAssertTrue(state.urls.last?.contains("/api/collections/docs_v2/search") == true)
+
+        state.failSearch = true
+        let fallbackHits = try docs.vectorSearch([1.0, 0.0, 0.0], take: 3)
+        XCTAssertEqual(fallbackHits.compactMap { $0["title"] as? String }, ["d1", "d2", "d3"])
     }
 
     // MARK: - Fixtures
