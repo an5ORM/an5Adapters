@@ -53,6 +53,7 @@ public final class An5AdaptersSmoke {
     if (!liveOnly) {
       checkVectors();
       crud();
+      crudSafetyAndProjectionParity();
       autoIncrementCreateAndDialectContracts();
       relations();
       relationFiltersAndIncludes();
@@ -496,6 +497,203 @@ public final class An5AdaptersSmoke {
       equals("table is empty", 0L, users.count(null));
     } finally {
       adapter.close();
+    }
+  }
+
+  private static void crudSafetyAndProjectionParity() throws Exception {
+    System.out.println("\n[CRUD safety & projection parity]");
+    Map<String, Object> fields = new LinkedHashMap<String, Object>();
+    Map<String, Object> strIdField = new LinkedHashMap<String, Object>();
+    strIdField.put("name", "id");
+    strIdField.put("type", "VARCHAR(36)?");
+    strIdField.put("sql", "VARCHAR(36) NOT NULL");
+    strIdField.put("isId", Boolean.TRUE);
+    Map<String, Object> citextIdField = new LinkedHashMap<String, Object>();
+    citextIdField.put("name", "id");
+    citextIdField.put("type", "citext");
+    citextIdField.put("sql", "CITEXT");
+    citextIdField.put("isId", Boolean.TRUE);
+    Map<String, Object> nonStrIdField = new LinkedHashMap<String, Object>();
+    nonStrIdField.put("name", "id");
+    nonStrIdField.put("type", "context");
+    nonStrIdField.put("sql", "INTEGER");
+    nonStrIdField.put("isId", Boolean.TRUE);
+
+    fields.put("User", list(strIdField, field("name", false), field("score", false)));
+    fields.put("Post", list(citextIdField, field("title", false), field("userId", false)));
+    fields.put("NonStr", list(nonStrIdField, field("label", false)));
+
+    Map<String, Object> userRels = new LinkedHashMap<String, Object>();
+    userRels.put(
+        "posts",
+        map("modelName", "Post", "relationType", "many", "foreignKey", "userId", "localKey", "id"));
+    Metadata.setAdapterMetadata(
+        map(
+            "modelToTable",
+            map("User", "users", "Post", "posts", "NonStr", "nonstr"),
+            "modelFields",
+            fields,
+            "relationMap",
+            map("User", userRels)));
+
+    An5Adapter adapter = new An5Adapter(":memory:");
+    try {
+      adapter.executeRaw("PRAGMA foreign_keys = ON");
+      adapter.executeRaw(
+          "CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, score INTEGER CHECK (score >= 0))");
+      adapter.executeRaw(
+          "CREATE TABLE posts (id TEXT PRIMARY KEY, title TEXT NOT NULL, userId TEXT REFERENCES users(id))");
+      adapter.executeRaw(
+          "CREATE TABLE nonstr (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL)");
+
+      An5TableClient users = adapter.table("User");
+      An5TableClient posts = adapter.table("Post");
+      An5TableClient nonStr = adapter.table("NonStr");
+
+      // 1. String PK detection with modifiers vs false-positive substring type ("context")
+      Map<String, Object> u1 = users.create(map("name", "Alice", "score", 10));
+      String u1Id = String.valueOf(u1.get("id"));
+      equals("VARCHAR(36)? PK auto-generates UUID", true, u1Id.length() == 36 && u1Id.contains("-"));
+      Map<String, Object> p1 = posts.create(map("title", "Hello", "userId", u1Id));
+      equals("citext PK auto-generates UUID", true, String.valueOf(p1.get("id")).length() == 36);
+      Map<String, Object> ns1 = nonStr.create(map("label", "ok"));
+      equals("type 'context' does not trigger UUID PK", 1L, ((Number) ns1.get("id")).longValue());
+
+      // 2. delete rejects null / empty / no-op where before querying or deleting
+      boolean nullThrew = false;
+      try {
+        users.delete((Map<String, Object>) null);
+      } catch (IllegalArgumentException expected) {
+        nullThrew = true;
+      }
+      equals("delete(null) throws IllegalArgumentException", true, nullThrew);
+      boolean emptyThrew = false;
+      try {
+        users.delete(Collections.<String, Object>emptyMap());
+      } catch (IllegalArgumentException expected) {
+        emptyThrew = true;
+      }
+      equals("delete({}) throws IllegalArgumentException", true, emptyThrew);
+      boolean emptyQueryThrew = false;
+      try {
+        users.delete(new An5Query());
+      } catch (IllegalArgumentException expected) {
+        emptyQueryThrew = true;
+      }
+      equals("delete(empty An5Query) throws IllegalArgumentException", true, emptyQueryThrew);
+      equals("rejected deletes left table intact", 1L, users.count(null));
+      equals("delete unmatched returns null", null, users.delete(map("id", "does-not-exist")));
+
+      // 3. upsert preserves include & select on both create and update branches
+      Map<String, Object> upCreated =
+          users.upsert(
+              map("name", "Bob"),
+              map("name", "Bob", "score", 20),
+              map("score", 99),
+              new An5Query().select("id", "name").include(map("posts", Boolean.TRUE)));
+      equals("upsert create select keeps name", "Bob", upCreated.get("name"));
+      equals("upsert create select omits score", false, upCreated.containsKey("score"));
+      equals("upsert create include loads empty posts", 0, ((List<?>) upCreated.get("posts")).size());
+
+      String bobId = String.valueOf(upCreated.get("id"));
+      posts.create(map("title", "Bob Post", "userId", bobId));
+      Map<String, Object> upUpdated =
+          users.upsert(
+              map("id", bobId),
+              map("name", "Ignored", "score", 0),
+              map("score", 25),
+              new An5Query().select("id", "name").include(map("posts", Boolean.TRUE)));
+      equals("upsert update select omits score", false, upUpdated.containsKey("score"));
+      equals("upsert update include loads posts", 1, ((List<?>) upUpdated.get("posts")).size());
+
+      // 4. delete resolves include & select BEFORE deleting
+      Map<String, Object> deletedAlice =
+          posts.delete(map("id", p1.get("id")), new An5Query().select("id", "title"));
+      equals("delete select returns title", "Hello", deletedAlice.get("title"));
+      equals("delete select omits userId", false, deletedAlice.containsKey("userId"));
+      Map<String, Object> deletedBob =
+          users.delete(
+              new An5Query()
+                  .where(map("id", bobId))
+                  .select("id", "name")
+                  .include(map("posts", Boolean.TRUE)));
+      // Delete Bob's post first because FK is enabled; test delete include on Alice instead.
+      equals("deleted Bob row was returned", "Bob", deletedBob == null ? null : deletedBob.get("name"));
+    } catch (Exception fkErr) {
+      // Expected because Bob still has a child post with PRAGMA foreign_keys = ON.
+      equals(
+          "delete on Bob with FK child fails before swallowing",
+          true,
+          String.valueOf(fkErr.getMessage()).toLowerCase().contains("foreign key"));
+    } finally {
+      adapter.close();
+    }
+
+    // Fresh DB without FK restriction to assert delete(where, include/select) & createMany skipDuplicates
+    An5Adapter db2 = new An5Adapter(":memory:");
+    try {
+      db2.executeRaw("PRAGMA foreign_keys = ON");
+      db2.executeRaw(
+          "CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, score INTEGER CHECK (score >= 0))");
+      db2.executeRaw(
+          "CREATE TABLE posts (id TEXT PRIMARY KEY, title TEXT NOT NULL, userId TEXT REFERENCES users(id))");
+      An5TableClient users = db2.table("User");
+      An5TableClient posts = db2.table("Post");
+
+      Map<String, Object> alice = users.create(map("id", "u-alice", "name", "Alice", "score", 10));
+      posts.create(map("id", "p-a1", "title", "A1", "userId", "u-alice"));
+
+      // createMany skipDuplicates skips UNIQUE & PRIMARY KEY violations
+      Map<String, Object> inserted =
+          users.createMany(
+              java.util.Arrays.asList(
+                  map("id", "u-alice", "name", "AlicePK", "score", 1),
+                  map("id", "u-dup-name", "name", "Alice", "score", 1),
+                  map("id", "u-charlie", "name", "Charlie", "score", 30)),
+              true);
+      equals("createMany skipDuplicates skips PK and UNIQUE only", 1, ((Number) inserted.get("count")).intValue());
+      equals("createMany skipDuplicates kept Charlie", 2L, users.count(null));
+
+      // createMany skipDuplicates MUST NOT swallow NOT NULL, CHECK, or FOREIGN KEY violations
+      boolean notNullThrew = false;
+      try {
+        users.createMany(Collections.singletonList(map("id", "u-null", "score", 1)), true);
+      } catch (java.sql.SQLException expected) {
+        notNullThrew = true;
+      }
+      equals("createMany skipDuplicates rethrows NOT NULL", true, notNullThrew);
+
+      boolean checkThrew = false;
+      try {
+        users.createMany(Collections.singletonList(map("id", "u-neg", "name", "Neg", "score", -5)), true);
+      } catch (java.sql.SQLException expected) {
+        checkThrew = true;
+      }
+      equals("createMany skipDuplicates rethrows CHECK", true, checkThrew);
+
+      boolean fkThrew = false;
+      try {
+        posts.createMany(Collections.singletonList(map("id", "p-bad", "title", "Bad", "userId", "missing-user")), true);
+      } catch (java.sql.SQLException expected) {
+        fkThrew = true;
+      }
+      equals("createMany skipDuplicates rethrows FOREIGN KEY", true, fkThrew);
+
+      // delete resolves include/select before deleting
+      db2.executeRaw("PRAGMA foreign_keys = OFF");
+      Map<String, Object> deleted =
+          users.delete(
+              new An5Query()
+                  .where(map("id", alice.get("id")))
+                  .select("name")
+                  .include(map("posts", Boolean.TRUE)));
+      equals("delete resolves select name before delete", "Alice", deleted.get("name"));
+      equals("delete select omits score", false, deleted.containsKey("score"));
+      equals("delete resolves include posts before delete", 1, ((List<?>) deleted.get("posts")).size());
+      equals("delete removed Alice", 1L, users.count(null));
+    } finally {
+      db2.close();
+      Metadata.setAdapterMetadata(metadata());
     }
   }
 

@@ -87,12 +87,26 @@ class TableClient internal constructor(
     /** Deletes the matching rows and returns the one that was there first. */
     fun delete(where: Where): Row? = delegate.delete(where.toJavaFilter())
 
+    /**
+     * Deletes the matching rows and returns the one that was there first with [block] options
+     * (such as `include`/`select`) resolved before deletion, or `null` when unmatched.
+     */
+    fun delete(where: Where, block: QueryBuilder.() -> Unit): Row? =
+        delegate.delete(where.toJavaFilter(), query(block))
+
     /** Deletes every matching row, or the whole table when [where] is `null`. */
     fun deleteMany(where: Where? = null): Int = affected(delegate.deleteMany(where?.toJavaWhere()))
 
     /** Updates the matching row when it exists, creates it otherwise. */
     fun upsert(where: Where, create: Data, update: Data): Row =
         delegate.upsert(where.toJavaFilter(), create.toJavaData(), update.toJavaData())
+
+    /**
+     * Updates the matching row when it exists, creates it otherwise, applying [block] options
+     * (such as `include`/`select`) on both branches.
+     */
+    fun upsert(where: Where, create: Data, update: Data, block: QueryBuilder.() -> Unit): Row =
+        delegate.upsert(where.toJavaFilter(), create.toJavaData(), update.toJavaData(), query(block))
 
     // ─── Aggregation ──────────────────────────────────────────────────────────────
 

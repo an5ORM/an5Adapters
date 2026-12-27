@@ -17,6 +17,7 @@ object An5Smoke {
         val liveOnly = args.contains("--live-only")
         if (!liveOnly) {
             crud()
+            crudSafetyAndProjectionParity()
             autoIncrementCreate()
             filters()
             aggregates()
@@ -218,6 +219,92 @@ object An5Smoke {
             }
             check("delete") { users.delete(mapOf("id" to created.string("id"))) != null }
             check("deleteMany") { users.deleteMany(null) == 3 }
+        }
+    }
+
+    private fun crudSafetyAndProjectionParity() {
+        val db = open()
+        db.use {
+            it.executeRaw("PRAGMA foreign_keys = ON")
+            it.executeRaw("DROP TABLE posts")
+            it.executeRaw("DROP TABLE users")
+            it.executeRaw("CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, score INTEGER CHECK (score >= 0), nickname TEXT)")
+            it.executeRaw("CREATE TABLE posts (id TEXT PRIMARY KEY, title TEXT NOT NULL, userId TEXT REFERENCES users(id))")
+
+            val users = it.table("User")
+            val posts = it.table("Post")
+
+            // delete rejects empty filter and returns null when unmatched
+            check("kotlin delete({}) throws IllegalArgumentException") {
+                runCatching { users.delete(emptyMap()) }.exceptionOrNull() is IllegalArgumentException
+            }
+            check("kotlin delete unmatched returns null") {
+                users.delete(mapOf("id" to "no-such-row")) == null
+            }
+
+            // upsert preserves select & include on both create and update branches
+            val created = users.upsert(
+                mapOf("name" to "Ada"),
+                mapOf("name" to "Ada", "score" to 10),
+                mapOf("score" to 20),
+            ) {
+                select("id", "name")
+                include(mapOf("posts" to true))
+            }
+            val adaId = created.string("id")!!
+            check("kotlin upsert create select omits score") { !created.containsKey("score") }
+            check("kotlin upsert create include posts empty") { created.related("posts").isEmpty() }
+
+            posts.create(mapOf("title" to "Ada Post", "userId" to adaId))
+            val updated = users.upsert(
+                mapOf("id" to adaId),
+                mapOf("name" to "Ignored", "score" to 0),
+                mapOf("score" to 25),
+            ) {
+                select("id", "name")
+                include(mapOf("posts" to true))
+            }
+            check("kotlin upsert update select omits score") { !updated.containsKey("score") }
+            check("kotlin upsert update include loads posts") { updated.related("posts").size == 1 }
+
+            // createMany skipDuplicates ignores UNIQUE/PRIMARY KEY only
+            val inserted = users.createMany(
+                listOf(
+                    mapOf("id" to adaId, "name" to "DupPk", "score" to 1),
+                    mapOf("id" to "u-dup-name", "name" to "Ada", "score" to 1),
+                    mapOf("id" to "u-grace", "name" to "Grace", "score" to 30),
+                ),
+                skipDuplicates = true,
+            )
+            check("kotlin createMany skipDuplicates skips PK & UNIQUE") { inserted == 1 }
+            check("kotlin createMany skipDuplicates rethrows NOT NULL") {
+                runCatching {
+                    users.createMany(listOf(mapOf("id" to "u-null", "score" to 1)), skipDuplicates = true)
+                }.exceptionOrNull() is java.sql.SQLException
+            }
+            check("kotlin createMany skipDuplicates rethrows CHECK") {
+                runCatching {
+                    users.createMany(listOf(mapOf("id" to "u-neg", "name" to "Neg", "score" to -1)), skipDuplicates = true)
+                }.exceptionOrNull() is java.sql.SQLException
+            }
+            check("kotlin createMany skipDuplicates rethrows FOREIGN KEY") {
+                runCatching {
+                    posts.createMany(listOf(mapOf("id" to "p-bad", "title" to "Bad", "userId" to "missing")), skipDuplicates = true)
+                }.exceptionOrNull() is java.sql.SQLException
+            }
+
+            // delete(where, block) resolves select & include before deletion
+            it.executeRaw("PRAGMA foreign_keys = OFF")
+            val deleted = users.delete(mapOf("id" to adaId)) {
+                select("name")
+                include(mapOf("posts" to true))
+            }
+            check("kotlin delete resolves select & omits score") {
+                deleted != null && deleted.string("name") == "Ada" && !deleted.containsKey("score")
+            }
+            check("kotlin delete resolves include before deleting") {
+                deleted?.related("posts")?.size == 1 && users.count() == 1L
+            }
         }
     }
 

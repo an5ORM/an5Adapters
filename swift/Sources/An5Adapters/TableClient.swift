@@ -131,28 +131,99 @@ public struct TableClient {
         return modelFields.first { $0.name.hasSuffix("_id") || $0.name.hasSuffix("Id") }
     }
 
-    private static func isStringIdField(_ field: FieldMeta) -> Bool {
-        let sqlType = (field.sqlType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let baseSqlType = sqlType.split(separator: "(").first.map {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines)
-        } ?? ""
-        if !baseSqlType.isEmpty {
-            let nonStringTokens = [
-                "int", "serial", "identity", "numeric", "decimal", "real", "float", "double", "bool", "number",
-            ]
-            if nonStringTokens.contains(where: { baseSqlType.contains($0) }) {
-                return false
-            }
-            let stringTokens = ["string", "uuid", "uniqueidentifier", "nvarchar", "varchar", "text", "char"]
-            return stringTokens.contains(where: { baseSqlType.contains($0) })
+    private static let stringIdTypes: Set<String> = [
+        "string", "str", "uuid", "uniqueidentifier",
+        "nvarchar", "varchar", "char", "nchar",
+        "text", "ntext", "citext",
+    ]
+
+    private static let duplicateCodePattern = #"\b(23505|2627|2601|1062|2067|1555)\b"#
+    private static let duplicateCodes: Set<Int> = [2627, 2601, 1062, 2067, 1555]
+
+    static func isStringIdType(_ rawType: String) -> Bool {
+        var normalized = rawType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+
+        // Strip trailing nullability clauses before delimiter stripping.
+        for suffix in [" not null", " null"] where normalized.hasSuffix(suffix) {
+            normalized.removeLast(suffix.count)
+            normalized = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        let declaredType = field.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let baseDeclared = declaredType.split(separator: "(").first.map {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines)
-        } ?? ""
-        let stringTokens = ["string", "uuid", "uniqueidentifier", "nvarchar", "varchar", "text", "char"]
-        return stringTokens.contains(where: { baseDeclared == $0 || baseDeclared.contains($0) })
+        // Strip leading pointer (`*`) and trailing optional/pointer (`?`, `*`) modifiers.
+        while normalized.hasPrefix("*") {
+            normalized.removeFirst()
+            normalized = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        while normalized.hasSuffix("?") || normalized.hasSuffix("*") {
+            normalized.removeLast()
+            normalized = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // Strip parenthesized length/precision specs such as `NVARCHAR(255)` or `CHAR(36)`.
+        if let parenIndex = normalized.firstIndex(of: "(") {
+            normalized = String(normalized[..<parenIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // Strip bracket modifiers such as `char[36]` or `string[]`, or surrounding brackets `[nvarchar]`.
+        if normalized.hasPrefix("["), normalized.hasSuffix("]"), normalized.count > 2 {
+            normalized = String(normalized.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let bracketIndex = normalized.firstIndex(of: "[") {
+            normalized = String(normalized[..<bracketIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // Re-strip trailing modifiers exposed after removing `(...)` / `[...]`.
+        for suffix in [" not null", " null"] where normalized.hasSuffix(suffix) {
+            normalized.removeLast(suffix.count)
+            normalized = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        while normalized.hasSuffix("?") || normalized.hasSuffix("*") {
+            normalized.removeLast()
+            normalized = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        return stringIdTypes.contains(normalized)
+    }
+
+    static func isStringIdField(_ field: FieldMeta) -> Bool {
+        if let sqlType = field.sqlType, !sqlType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return isStringIdType(sqlType)
+        }
+        return isStringIdType(field.type)
+    }
+
+    static func isDuplicateKeyError(_ error: Error) -> Bool {
+        let message = [error.localizedDescription, String(describing: error)]
+            .joined(separator: " ")
+            .lowercased()
+        if message.contains("not null")
+            || message.contains("foreign key")
+            || message.contains("check constraint")
+        {
+            return false
+        }
+        let duplicatePhrases = [
+            "unique constraint failed",
+            "primary key constraint failed",
+            "is not unique",
+            "sqlite_constraint_unique",
+            "sqlite_constraint_primarykey",
+            "duplicate key value violates unique constraint",
+            "violation of primary key constraint",
+            "violation of unique key constraint",
+            "cannot insert duplicate key",
+            "duplicate entry",
+        ]
+        if duplicatePhrases.contains(where: { message.contains($0) }) {
+            return true
+        }
+        if message.range(of: duplicateCodePattern, options: .regularExpression) != nil {
+            return true
+        }
+        let nsError = error as NSError
+        if duplicateCodes.contains(nsError.code) {
+            return true
+        }
+        return false
     }
 
     /// Inserts a row and returns it, reading back server-side defaults and DB-generated keys.
@@ -259,7 +330,7 @@ public struct TableClient {
                 try create(row)
                 count += 1
             } catch {
-                if !skipDuplicates { throw error }
+                if !skipDuplicates || !Self.isDuplicateKeyError(error) { throw error }
             }
         }
         return count
@@ -308,10 +379,21 @@ public struct TableClient {
         return try adapter.execute(sql, parameters(setValues + clause.parameters))
     }
 
-    /// Deletes the matching rows and returns the one that was there first.
+    /// Deletes the matching rows and returns the one that was there first, or `nil` when unmatched.
     @discardableResult
-    public func delete(filter: Where) throws -> Row? {
-        let existing = try findFirst(filter: filter)
+    public func delete(filter: Where, query: Query = Query()) throws -> Row? {
+        guard !filter.isEmpty else {
+            throw An5Error.invalidQuery("delete requires a non-empty filter")
+        }
+        let clause = try SQLBuilder.buildWhere(filter, dialect: dialect, model: model, metadata: metadata)
+        guard !clause.isEmpty else {
+            throw An5Error.invalidQuery("delete requires a non-empty filter")
+        }
+        var lookup = query
+        lookup.filter = filter
+        guard let existing = try findFirst(lookup) else {
+            return nil
+        }
         try deleteMany(filter: filter)
         return existing
     }
@@ -327,11 +409,14 @@ public struct TableClient {
 
     /// Updates the matching row when it exists, creates it otherwise.
     @discardableResult
-    public func upsert(filter: Where, create: Values, update: Values) throws -> Row {
+    public func upsert(filter: Where, create: Values, update: Values, query: Query = Query()) throws -> Row {
         if let existing = try findFirst(filter: filter) {
-            return try self.update(filter: filter, data: update) ?? existing
+            if let updated = try self.update(filter: filter, data: update, query: query) {
+                return updated
+            }
+            return try projectAfterWrite(existing, query) ?? existing
         }
-        return try self.create(create)
+        return try self.create(create, query)
     }
 
     // ─── Aggregation ────────────────────────────────────────────────────────────

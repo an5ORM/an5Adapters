@@ -1302,6 +1302,182 @@ final class RuntimeSmokeTests: XCTestCase {
         )
     }
 
+    // MARK: - CRUD safety & projection parity
+
+    func testDeleteSafetyAndProjections() throws {
+        let adapter = try makeAdapter()
+        let users = adapter.table("User")
+        let posts = adapter.table("Post")
+
+        let ada = try users.create(["id": "u-ada", "name": "Ada", "score": 42])
+        let adaId = try XCTUnwrap(ada["id"] as? String)
+        try posts.create(["id": "p-1", "title": "First", "userId": adaId])
+
+        // Empty filter is rejected before any DELETE runs.
+        XCTAssertThrowsError(try users.delete(filter: [:])) { error in
+            guard case .invalidQuery = error as? An5Error else {
+                return XCTFail("expected An5Error.invalidQuery for empty filter, got \(error)")
+            }
+        }
+        XCTAssertThrowsError(try users.delete(filter: ["AND": []])) { error in
+            guard case .invalidQuery = error as? An5Error else {
+                return XCTFail("expected An5Error.invalidQuery for vacuous filter, got \(error)")
+            }
+        }
+        XCTAssertEqual(try users.count(), 1)
+
+        // Unmatched delete returns nil.
+        XCTAssertNil(try users.delete(filter: ["id": "does-not-exist"]))
+        XCTAssertEqual(try users.count(), 1)
+
+        // Matched delete supports select + include before deleting.
+        var deleteQuery = Query()
+        deleteQuery.select = ["name"]
+        deleteQuery.include = ["posts": true]
+        let deleted = try XCTUnwrap(try users.delete(filter: ["id": adaId], query: deleteQuery))
+        XCTAssertEqual(deleted["name"] as? String, "Ada")
+        XCTAssertNil(deleted["score"] as Any?)
+        let deletedPosts = try XCTUnwrap(deleted["posts"] as? [Row])
+        XCTAssertEqual(deletedPosts.count, 1)
+        XCTAssertEqual(deletedPosts.first?["title"] as? String, "First")
+        XCTAssertEqual(try users.count(), 0)
+    }
+
+    func testUpsertForwardsSelectAndInclude() throws {
+        let adapter = try makeAdapter()
+        let users = adapter.table("User")
+        let posts = adapter.table("Post")
+
+        // Create branch forwards select + include.
+        let createQuery = Query(select: ["name"], include: ["posts": true])
+        let created = try users.upsert(
+            filter: ["id": "u-grace"],
+            create: ["id": "u-grace", "name": "Grace", "score": 10],
+            update: ["name": "Grace Updated"],
+            query: createQuery
+        )
+        XCTAssertEqual(created["name"] as? String, "Grace")
+        XCTAssertNil(created["score"] as Any?)
+        XCTAssertEqual((created["posts"] as? [Row])?.count, 0)
+
+        try posts.create(["id": "p-grace", "title": "Compilers", "userId": "u-grace"])
+
+        // Update branch forwards select + include.
+        let updateQuery = Query(select: ["name"], include: ["posts": true])
+        let updated = try users.upsert(
+            filter: ["id": "u-grace"],
+            create: ["id": "u-grace", "name": "Ignored", "score": 0],
+            update: ["name": "Grace Hopper"],
+            query: updateQuery
+        )
+        XCTAssertEqual(updated["name"] as? String, "Grace Hopper")
+        XCTAssertNil(updated["score"] as Any?)
+        let updatedPosts = try XCTUnwrap(updated["posts"] as? [Row])
+        XCTAssertEqual(updatedPosts.count, 1)
+        XCTAssertEqual(updatedPosts.first?["title"] as? String, "Compilers")
+    }
+
+    func testCreateManySkipDuplicatesOnlyIgnoresUniqueErrors() throws {
+        let meta = Metadata(
+            modelToTable: ["Parent": "parents", "Account": "accounts"],
+            modelFields: [
+                "Parent": [
+                    FieldMeta(name: "id", type: "string", sqlType: "TEXT", isId: true),
+                ],
+                "Account": [
+                    FieldMeta(name: "id", type: "string", sqlType: "TEXT", isId: true),
+                    FieldMeta(name: "email", type: "string", sqlType: "TEXT"),
+                    FieldMeta(name: "age", type: "number", sqlType: "INTEGER"),
+                    FieldMeta(name: "parentId", type: "string", sqlType: "TEXT", isOptional: true),
+                ],
+            ],
+            relationMap: [:]
+        )
+        let adapter = try An5Adapter(path: ":memory:", metadata: meta)
+        try adapter.execute("CREATE TABLE parents (id TEXT PRIMARY KEY)")
+        try adapter.execute(
+            """
+            CREATE TABLE accounts (
+                id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                age INTEGER CHECK(age >= 0),
+                parentId TEXT REFERENCES parents(id)
+            )
+            """
+        )
+        let accounts = adapter.table("Account")
+        try accounts.create(["id": "a1", "email": "ada@example.com", "age": 36])
+
+        // Duplicate primary key and unique email are skipped.
+        let inserted = try accounts.createMany(
+            [
+                ["id": "a1", "email": "other@example.com", "age": 20],
+                ["id": "a2", "email": "ada@example.com", "age": 21],
+                ["id": "a3", "email": "grace@example.com", "age": 40],
+            ],
+            skipDuplicates: true
+        )
+        XCTAssertEqual(inserted, 1)
+        XCTAssertEqual(try accounts.count(), 2)
+
+        // NOT NULL violation must NOT be swallowed.
+        XCTAssertThrowsError(
+            try accounts.createMany([["id": "a4", "age": 25]], skipDuplicates: true)
+        )
+        // CHECK constraint violation must NOT be swallowed.
+        XCTAssertThrowsError(
+            try accounts.createMany([["id": "a5", "email": "bad@example.com", "age": -1]], skipDuplicates: true)
+        )
+        // FOREIGN KEY violation must NOT be swallowed.
+        XCTAssertThrowsError(
+            try accounts.createMany(
+                [["id": "a6", "email": "fk@example.com", "age": 25, "parentId": "missing-parent"]],
+                skipDuplicates: true
+            )
+        )
+
+        // Cross-dialect duplicate-key classification checks.
+        XCTAssertTrue(TableClient.isDuplicateKeyError(An5Error.driver("ERROR: 23505 duplicate key value violates unique constraint")))
+        XCTAssertTrue(TableClient.isDuplicateKeyError(NSError(domain: "MSSQL", code: 2627, userInfo: [NSLocalizedDescriptionKey: "Violation of PRIMARY KEY"])))
+        XCTAssertTrue(TableClient.isDuplicateKeyError(NSError(domain: "MSSQL", code: 2601, userInfo: [NSLocalizedDescriptionKey: "Cannot insert duplicate key row"])))
+        XCTAssertTrue(TableClient.isDuplicateKeyError(An5Error.driver("Error 1062: Duplicate entry 'a' for key 'email'")))
+        XCTAssertTrue(TableClient.isDuplicateKeyError(An5Error.driver("SQLite error 2067: UNIQUE constraint failed: accounts.email")))
+        XCTAssertTrue(TableClient.isDuplicateKeyError(An5Error.driver("SQLite error 1555: PRIMARY KEY constraint failed")))
+        XCTAssertTrue(TableClient.isDuplicateKeyError(An5Error.driver("column email is not unique")))
+
+        XCTAssertFalse(TableClient.isDuplicateKeyError(An5Error.driver("NOT NULL constraint failed: accounts.email")))
+        XCTAssertFalse(TableClient.isDuplicateKeyError(An5Error.driver("FOREIGN KEY constraint failed")))
+        XCTAssertFalse(TableClient.isDuplicateKeyError(An5Error.driver("CHECK constraint failed: age >= 0")))
+        XCTAssertFalse(TableClient.isDuplicateKeyError(An5Error.driver("NOT NULL constraint failed: accounts.email (23505)")))
+        XCTAssertFalse(TableClient.isDuplicateKeyError(An5Error.driver("connection timeout after 1062ms")))
+    }
+
+    func testIsStringIdTypeModifierStrippingAndExactMatching() {
+        let validTypes = [
+            "string", "str", "uuid", "uniqueidentifier",
+            "nvarchar", "varchar", "char", "nchar",
+            "text", "ntext", "citext",
+            "NVARCHAR(255)", "VARCHAR(64) NOT NULL", "UUID NULL",
+            "string?", "*string", "string[]", "char[36]", "[nvarchar]",
+            "text? not null", "  CITEXT  ",
+        ]
+        for rawType in validTypes {
+            XCTAssertTrue(TableClient.isStringIdType(rawType), "expected '\(rawType)' to be a string ID type")
+        }
+
+        let invalidTypes = [
+            "", "int", "integer", "bigint", "serial", "number",
+            "context", "character", "str_count", "varchar_id", "text_id",
+        ]
+        for rawType in invalidTypes {
+            XCTAssertFalse(TableClient.isStringIdType(rawType), "expected '\(rawType)' not to be a string ID type")
+        }
+
+        XCTAssertTrue(TableClient.isStringIdField(FieldMeta(name: "id", type: "number", sqlType: "UUID NOT NULL", isId: true)))
+        XCTAssertFalse(TableClient.isStringIdField(FieldMeta(name: "id", type: "string", sqlType: "INTEGER", isId: true)))
+        XCTAssertTrue(TableClient.isStringIdField(FieldMeta(name: "id", type: "*str?", sqlType: nil, isId: true)))
+    }
+
     // MARK: - Fixtures
 
     static let metadata = Metadata(

@@ -240,23 +240,49 @@ public class An5TableClient {
     return null;
   }
 
-  private static boolean isStringIdField(FieldMeta field) {
-    String rawType = null;
-    if (field.type != null && !field.type.trim().isEmpty()) {
-      rawType = field.type;
-    } else if (field.sqlType != null && !field.sqlType.trim().isEmpty()) {
-      rawType = field.sqlType;
-    }
+  private static final Set<String> STRING_ID_TYPES =
+      new LinkedHashSet<String>(
+          Arrays.asList(
+              "string",
+              "str",
+              "uuid",
+              "uniqueidentifier",
+              "nvarchar",
+              "varchar",
+              "char",
+              "nchar",
+              "text",
+              "ntext",
+              "citext"));
+
+  private static boolean isStringIdType(String rawType) {
     if (rawType == null) {
       return false;
     }
     String normalized = rawType.trim().toLowerCase();
-    return normalized.contains("string")
-        || normalized.contains("uuid")
-        || normalized.contains("uniqueidentifier")
-        || normalized.contains("nvarchar")
-        || normalized.contains("varchar")
-        || normalized.contains("text");
+    if (normalized.isEmpty()) {
+      return false;
+    }
+    String prev;
+    do {
+      prev = normalized;
+      normalized = normalized.replaceAll("\\s+not\\s+null$", "").trim();
+      normalized = normalized.replaceAll("\\s+null$", "").trim();
+      normalized = normalized.replaceAll("\\([^)]*\\)$", "").trim();
+      normalized = normalized.replaceAll("\\[[^\\]]*\\]$", "").trim();
+      normalized = normalized.replaceAll("[?*]+$", "").trim();
+    } while (!normalized.equals(prev));
+    return STRING_ID_TYPES.contains(normalized);
+  }
+
+  private static boolean isStringIdField(FieldMeta field) {
+    if (field == null) {
+      return false;
+    }
+    if (field.type != null && !field.type.trim().isEmpty()) {
+      return isStringIdType(field.type);
+    }
+    return isStringIdType(field.sqlType);
   }
 
   public Map<String, Object> create(Map<String, Object> data, An5Query query) throws SQLException {
@@ -373,6 +399,50 @@ public class An5TableClient {
     return projectAfterWrite(created, query);
   }
 
+  private static boolean isUniqueConstraintViolation(SQLException error, Dialect dialect) {
+    Throwable current = error;
+    Set<Throwable> visited = new LinkedHashSet<Throwable>();
+    while (current != null && visited.add(current)) {
+      if (current instanceof SQLException) {
+        SQLException sqlEx = (SQLException) current;
+        String sqlState = sqlEx.getSQLState();
+        int code = sqlEx.getErrorCode();
+        if ("23505".equals(sqlState)) {
+          return true;
+        }
+        if (dialect == Dialect.MSSQL && (code == 2627 || code == 2601)) {
+          return true;
+        }
+        if (dialect == Dialect.MYSQL && code == 1062) {
+          return true;
+        }
+        if (dialect == Dialect.SQLITE && (code == 2067 || code == 1555)) {
+          return true;
+        }
+        SQLException next = sqlEx.getNextException();
+        if (next != null && !visited.contains(next)) {
+          if (isUniqueConstraintViolation(next, dialect)) {
+            return true;
+          }
+        }
+      }
+      String msg = current.getMessage() == null ? "" : current.getMessage().toLowerCase();
+      if (msg.contains("sqlite_constraint_unique")
+          || msg.contains("sqlite_constraint_primarykey")
+          || msg.contains("unique constraint failed")
+          || msg.contains("primary key constraint failed")
+          || msg.contains("duplicate key value violates unique constraint")
+          || msg.contains("duplicate entry")
+          || msg.contains("cannot insert duplicate key")
+          || msg.contains("violation of primary key constraint")
+          || msg.contains("violation of unique key constraint")) {
+        return true;
+      }
+      current = current.getCause();
+    }
+    return false;
+  }
+
   /**
    * Inserts many rows, one statement each.
    *
@@ -387,7 +457,7 @@ public class An5TableClient {
         create(row);
         count++;
       } catch (SQLException error) {
-        if (!skipDuplicates) {
+        if (!skipDuplicates || !isUniqueConstraintViolation(error, dialect)) {
           throw error;
         }
       }
@@ -479,11 +549,51 @@ public class An5TableClient {
     return result;
   }
 
-  /** Deletes the matching rows and returns the one that was there first. */
+  /** Deletes the matching rows and returns the one that was there first, or {@code null}. */
   public Map<String, Object> delete(Map<String, Object> where) throws SQLException {
-    Map<String, Object> existing = findFirst(where);
-    deleteMany(where);
+    return delete(where, null);
+  }
+
+  /**
+   * Deletes the matching rows and returns the first match with optional {@code include}/{@code
+   * select} resolved before deletion, or {@code null} when unmatched.
+   */
+  public Map<String, Object> delete(Map<String, Object> where, An5Query options)
+      throws SQLException {
+    if (where == null || where.isEmpty()) {
+      throw new IllegalArgumentException("delete requires a non-empty 'where' filter");
+    }
+    Map<String, Object> params = new LinkedHashMap<String, Object>();
+    SqlBuilder.Where clause = SqlBuilder.parseWhere(where, dialect, params, "", modelName);
+    if (clause.isEmpty()) {
+      throw new IllegalArgumentException("delete requires a non-empty 'where' filter");
+    }
+    An5Query lookup = new An5Query().where(where);
+    if (options != null) {
+      if (options.orderByValue() != null) {
+        lookup.orderBy(options.orderByValue());
+      }
+      if (options.selectValue() != null && !options.selectValue().isEmpty()) {
+        lookup.select(options.selectValue().toArray(new String[0]));
+      }
+      if (options.includeValue() != null && !options.includeValue().isEmpty()) {
+        lookup.include(options.includeValue());
+      }
+    }
+    Map<String, Object> existing = findFirst(lookup);
+    if (existing == null) {
+      return null;
+    }
+    adapter.execute("DELETE FROM " + tableSql() + " WHERE " + clause.sql, clause.params);
     return existing;
+  }
+
+  /** Deletes the row matching {@code query.where}, resolving {@code query}'s {@code include}/{@code select} first. */
+  public Map<String, Object> delete(An5Query query) throws SQLException {
+    if (query == null) {
+      throw new IllegalArgumentException("delete requires a non-empty 'where' filter");
+    }
+    return delete(query.whereMap(), query);
   }
 
   /** Deletes every matching row, or the whole table when {@code where} is {@code null}. */
@@ -503,12 +613,26 @@ public class An5TableClient {
   public Map<String, Object> upsert(
       Map<String, Object> where, Map<String, Object> createData, Map<String, Object> updateData)
       throws SQLException {
+    return upsert(where, createData, updateData, null);
+  }
+
+  /**
+   * Updates the matching row when it exists, creates it otherwise, applying {@code options}
+   * ({@code include}/{@code select}) on both branches.
+   */
+  public Map<String, Object> upsert(
+      Map<String, Object> where,
+      Map<String, Object> createData,
+      Map<String, Object> updateData,
+      An5Query options)
+      throws SQLException {
+    An5Query projection = options == null ? new An5Query() : options;
     Map<String, Object> existing = findFirst(where);
     if (existing != null) {
-      Map<String, Object> updated = update(where, updateData);
-      return updated == null ? existing : updated;
+      Map<String, Object> updated = update(new An5Query().where(where), updateData, projection);
+      return updated != null ? updated : projectAfterWrite(existing, projection);
     }
-    return create(createData);
+    return create(createData, projection);
   }
 
   // ─── Aggregation ────────────────────────────────────────────────────────────────
