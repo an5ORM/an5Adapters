@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use sqlx::any::AnyArguments;
 use sqlx::{Any, AnyConnection, AnyPool, Row};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::base::{
     build_order_by, decode_vector, encode_vector, get_fields_for_model, get_relations_for_model,
@@ -18,6 +19,10 @@ use crate::base::{
 };
 use crate::base::vectors::{
     distance_function, normalize_metric, plan_vector_strategies, STRATEGY_SQLITE_VEC, STRATEGY_UDF,
+};
+use crate::vector::{
+    is_vector_connection_string, HttpVectorClient, VectorProviderError, VectorRecord,
+    VectorSearchOptions, VectorStoreProvider,
 };
 
 /// A database row as a plain JSON object.
@@ -328,36 +333,73 @@ pub struct VectorSearchArgs {
     pub distance_metric: String,
 }
 
+/// Configures `index_vectors`.
+#[derive(Debug, Default, Clone)]
+pub struct IndexVectorsArgs {
+    pub r#where: Option<Value>,
+    pub take: i64,
+    pub vector_field: String,
+    pub collection: Option<String>,
+    pub namespace: Option<String>,
+    pub batch_size: usize,
+}
+
 // ─── An5Adapter ─────────────────────────────────────────────────────────────
 
 /// Manages runtime database execution.
 #[derive(Clone)]
 pub struct An5Adapter {
-    pool: AnyPool,
+    pool: Option<AnyPool>,
     dialect: Dialect,
     connection_string: String,
     /// SQLite only: pins one of `sqlite-vec`, `udf`, `sql` or `memory` instead of
     /// probing for the fastest strategy available. Empty probes.
     pub vector_strategy: Option<String>,
+    vector_store: Option<Arc<dyn VectorStoreProvider>>,
+    vector_store_only: bool,
 }
 
 impl An5Adapter {
     /// Build an adapter from a connection string using the registered driver.
     ///
-    /// Normalizes PostgreSQL URIs and ADO-style strings (`Host=...;Port=5432;...`)
-    /// before connecting. The matching `sqlx::any` driver must be registered
-    /// beforehand (for example `sqlx::any::install_default_drivers()`), which
-    /// lets one binary speak several dialects while SQL is generated per dialect.
+    /// Detects external vector database URIs (`nbase://`, `qdrant://`,
+    /// `chroma://`, `pinecone://`, `weaviate://`, `milvus://`) and configures
+    /// vector-only mode automatically. Otherwise normalizes PostgreSQL/MySQL
+    /// URIs and ADO-style strings before connecting.
     pub async fn connect(connection_string: &str) -> Result<Self> {
+        if is_vector_connection_string(connection_string) {
+            return Self::connect_vector(connection_string);
+        }
         let normalized = normalize_connection_string(connection_string);
         let dialect = Dialect::detect(&normalized);
         let pool = AnyPool::connect(&normalized).await?;
         Ok(Self {
             dialect,
-            pool,
+            pool: Some(pool),
             connection_string: normalized,
             vector_strategy: None,
+            vector_store: None,
+            vector_store_only: false,
         })
+    }
+
+    /// Build a vector-only adapter from an external vector DB connection string.
+    pub fn connect_vector(connection_string: &str) -> Result<Self> {
+        let store = HttpVectorClient::from_connection_string(connection_string)
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        Ok(Self::from_vector_store(Arc::new(store), connection_string))
+    }
+
+    /// Build a vector-only adapter from any [`VectorStoreProvider`] implementation.
+    pub fn from_vector_store(store: Arc<dyn VectorStoreProvider>, connection_string: &str) -> Self {
+        Self {
+            pool: None,
+            dialect: Dialect::Sqlite,
+            connection_string: connection_string.to_string(),
+            vector_strategy: None,
+            vector_store: Some(store),
+            vector_store_only: true,
+        }
     }
 
     /// Build an adapter from an existing pool, detecting the dialect from
@@ -365,21 +407,80 @@ impl An5Adapter {
     pub fn from_pool(pool: AnyPool, connection_string: &str) -> Self {
         Self {
             dialect: Dialect::detect(connection_string),
-            pool,
+            pool: Some(pool),
             connection_string: connection_string.to_string(),
             vector_strategy: None,
+            vector_store: None,
+            vector_store_only: false,
         }
+    }
+
+    /// Attaches an external vector store provider for sidecar indexing and search.
+    pub fn set_vector_store(&mut self, store: Arc<dyn VectorStoreProvider>) {
+        self.vector_store = Some(store);
+    }
+
+    /// Builder variant of [`Self::set_vector_store`].
+    pub fn with_vector_store(mut self, store: Arc<dyn VectorStoreProvider>) -> Self {
+        self.vector_store = Some(store);
+        self
+    }
+
+    /// Returns the attached external vector store, if any.
+    pub fn vector_store(&self) -> Option<&Arc<dyn VectorStoreProvider>> {
+        self.vector_store.as_ref()
+    }
+
+    /// True when the adapter was initialized with a vector-only connection string.
+    pub fn is_vector_store_only(&self) -> bool {
+        self.vector_store_only
+    }
+
+    /// True when a relational SQL pool is available for SQL queries.
+    pub fn has_relational_engine(&self) -> bool {
+        !self.vector_store_only && self.pool.is_some()
+    }
+
+    /// Checks health of the attached external vector store.
+    pub async fn vector_health(&self) -> Result<Value> {
+        let Some(ref store) = self.vector_store else {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "error": "no vector store configured",
+            }));
+        };
+        Ok(store.health()?)
+    }
+
+    fn require_pool(&self) -> Result<&AnyPool> {
+        if self.vector_store_only {
+            return Err("adapter is configured in vector-only mode and has no relational database connection".into());
+        }
+        self.pool
+            .as_ref()
+            .ok_or_else(|| "adapter is configured in vector-only mode and has no relational database connection".into())
     }
 
     /// Verify the connection is alive.
     pub async fn connect_check(&self) -> Result<()> {
-        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        if self.vector_store_only || self.pool.is_none() {
+            let store = self
+                .vector_store
+                .as_ref()
+                .ok_or("no vector store or relational database configured")?;
+            store.health()?;
+            return Ok(());
+        }
+        let pool = self.require_pool()?;
+        sqlx::query("SELECT 1").execute(pool).await?;
         Ok(())
     }
 
     /// Close the pool.
     pub async fn disconnect(&self) -> Result<()> {
-        self.pool.close().await;
+        if let Some(ref pool) = self.pool {
+            pool.close().await;
+        }
         Ok(())
     }
 
@@ -393,9 +494,9 @@ impl An5Adapter {
         &self.connection_string
     }
 
-    /// Underlying pool, for escape-hatch queries.
-    pub fn pool(&self) -> &AnyPool {
-        &self.pool
+    /// Underlying pool, if a relational database is configured.
+    pub fn pool(&self) -> Option<&AnyPool> {
+        self.pool.as_ref()
     }
 
     /// Register the metadata emitted by the generated client.
@@ -430,11 +531,12 @@ impl An5Adapter {
 
     /// Execute a SELECT and return rows as JSON maps.
     pub async fn query_raw(&self, sql: &str, args: &[Value]) -> Result<Vec<RowMap>> {
+        let pool = self.require_pool()?;
         let mut q = sqlx::query(sql);
         for a in args {
             q = bind_value(q, a);
         }
-        let rows = q.fetch_all(&self.pool).await?;
+        let rows = q.fetch_all(pool).await?;
         rows_to_maps(&rows)
     }
 
@@ -479,20 +581,22 @@ impl An5Adapter {
 
     /// Execute a non-SELECT statement and return the affected row count.
     pub async fn execute_raw(&self, sql: &str, args: &[Value]) -> Result<u64> {
+        let pool = self.require_pool()?;
         let mut q = sqlx::query(sql);
         for a in args {
             q = bind_value(q, a);
         }
-        Ok(q.execute(&self.pool).await?.rows_affected())
+        Ok(q.execute(pool).await?.rows_affected())
     }
 
     /// Execute an INSERT statement and return the database-generated insert id if the driver reports one.
     async fn execute_insert(&self, sql: &str, args: &[Value]) -> Result<Option<i64>> {
+        let pool = self.require_pool()?;
         let mut q = sqlx::query(sql);
         for a in args {
             q = bind_value(q, a);
         }
-        Ok(q.execute(&self.pool).await?.last_insert_id())
+        Ok(q.execute(pool).await?.last_insert_id())
     }
 
     /// Run `f` inside a transaction, committing on success and rolling back on
@@ -507,7 +611,8 @@ impl An5Adapter {
             &'c mut AnyConnection,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'c>>,
     {
-        let mut conn = self.pool.acquire().await?;
+        let pool = self.require_pool()?;
+        let mut conn = pool.acquire().await?;
         sqlx::raw_sql("BEGIN").execute(&mut *conn).await?;
         match f(&mut conn).await {
             Ok(v) => {
@@ -1502,12 +1607,174 @@ impl TableClient {
         Ok(scored.into_iter().map(|(row, _)| row).collect())
     }
 
+    /// Upserts vectors from matching relational rows into the attached external vector store.
+    pub async fn index_vectors(&self, args: &IndexVectorsArgs) -> Result<usize> {
+        let store = self
+            .adapter
+            .vector_store
+            .as_ref()
+            .ok_or("no vector store configured on this adapter")?;
+        if !self.adapter.has_relational_engine() {
+            return Err("index_vectors requires a relational database, but this adapter is vector-only".into());
+        }
+        let vector_field = if args.vector_field.trim().is_empty() {
+            "embedding"
+        } else {
+            args.vector_field.trim()
+        };
+        let batch_size = if args.batch_size > 0 { args.batch_size } else { 200 };
+        let pk = resolve_id_field_meta(&self.table_name)
+            .map(|(n, _)| n)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "id".to_string());
+        let col = args
+            .collection
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| args.namespace.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+
+        let rows = self
+            .find_many(&FindManyArgs {
+                r#where: args.r#where.clone(),
+                take: args.take,
+                ..Default::default()
+            })
+            .await?;
+
+        let mut indexed = 0usize;
+        for chunk in rows.chunks(batch_size) {
+            let mut records = Vec::with_capacity(chunk.len());
+            for row in chunk {
+                let Some(vec) = row.get(vector_field).and_then(decode_vector) else {
+                    continue;
+                };
+                if vec.is_empty() {
+                    continue;
+                }
+                let Some(raw_id) = row.get(&pk).and_then(value_to_string_id) else {
+                    continue;
+                };
+                let mut meta = Map::new();
+                meta.insert(store.id_field().to_string(), Value::String(raw_id.clone()));
+                meta.insert(
+                    store.model_field().to_string(),
+                    Value::String(self.table_name.clone()),
+                );
+                records.push(VectorRecord {
+                    id: format!("{}:{raw_id}", self.table_name),
+                    vector: vec,
+                    metadata: Some(meta),
+                });
+            }
+            if !records.is_empty() {
+                indexed += store.upsert(&records, col)?;
+            }
+        }
+        Ok(indexed)
+    }
+
+    async fn search_via_vector_store(
+        &self,
+        store: &dyn VectorStoreProvider,
+        vector: &[f64],
+        opts: &VectorSearchOptions,
+        take: i64,
+    ) -> Result<Vec<RowMap>> {
+        let hits = store.search(vector, opts)?;
+        let mut ids = Vec::with_capacity(hits.len());
+        let mut distances: HashMap<String, f64> = HashMap::with_capacity(hits.len());
+        for hit in hits {
+            let from_meta = hit
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get(store.id_field()))
+                .and_then(value_to_string_id);
+            let rid = from_meta.unwrap_or_else(|| {
+                hit.id
+                    .split_once(':')
+                    .map(|(_, rest)| rest.to_string())
+                    .unwrap_or_else(|| hit.id.clone())
+            });
+            if rid.is_empty() || distances.contains_key(&rid) {
+                continue;
+            }
+            ids.push(rid.clone());
+            distances.insert(rid, hit.distance);
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let (pk, id_type) = resolve_id_field_meta(&self.table_name)
+            .filter(|(n, _)| !n.is_empty())
+            .unwrap_or_else(|| ("id".to_string(), String::new()));
+        let parse_numeric = !id_type.is_empty() && !is_string_declared_type(&id_type);
+        let mut phs = Vec::with_capacity(ids.len());
+        let mut query_args = Vec::with_capacity(ids.len());
+        for (i, rid) in ids.iter().enumerate() {
+            phs.push(self.ph(i + 1));
+            if parse_numeric {
+                if let Ok(num_id) = rid.parse::<i64>() {
+                    query_args.push(Value::from(num_id));
+                    continue;
+                }
+            }
+            query_args.push(Value::String(rid.clone()));
+        }
+
+        let sql = format!(
+            "SELECT * FROM {}{} WHERE {} IN ({})",
+            self.quoted_table(),
+            self.nolock(),
+            self.adapter.dialect.quote_identifier(&pk),
+            phs.join(", ")
+        );
+        let mut rows = self.adapter.query_raw(&sql, &query_args).await?;
+        if self.adapter.dialect == Dialect::Mysql {
+            normalize_mysql_rows(&self.table_name, &mut rows);
+        }
+        let mut by_key: HashMap<String, RowMap> = HashMap::with_capacity(rows.len());
+        for row in rows {
+            if let Some(key) = row.get(&pk).and_then(value_to_string_id) {
+                by_key.insert(key, row);
+            }
+        }
+
+        let limit = take.max(0) as usize;
+        let mut hydrated = Vec::with_capacity(ids.len().min(limit));
+        for rid in ids {
+            let Some(mut row) = by_key.remove(&rid) else {
+                continue;
+            };
+            if let Some(d) = distances.get(&rid) {
+                row.insert("distance".to_string(), Value::from(*d));
+            }
+            hydrated.push(row);
+            if hydrated.len() >= limit {
+                break;
+            }
+        }
+        Ok(self.decode_vector_rows(hydrated))
+    }
+
     /// Vector similarity search.
     ///
-    /// Tries the database's native distance function first and falls back to
-    /// in-memory scoring when the engine does not provide one, mirroring the
-    /// behaviour of the Go and TypeScript adapters.
+    /// Routes through an attached external [`VectorStoreProvider`] when present
+    /// (returning vector-only metadata or hydrating relational rows in rank
+    /// order and falling back to native SQL / in-memory scoring on provider
+    /// errors), otherwise tries native distance SQL before in-memory scoring.
     pub async fn vector_search(&self, args: &VectorSearchArgs) -> Result<Vec<RowMap>> {
+        self.vector_search_with_scope(args, None, None).await
+    }
+
+    /// Vector similarity search with optional per-call external `collection` and `namespace` overrides.
+    pub async fn vector_search_with_scope(
+        &self,
+        args: &VectorSearchArgs,
+        collection: Option<&str>,
+        namespace: Option<&str>,
+    ) -> Result<Vec<RowMap>> {
         let take = if args.take > 0 { args.take } else { 10 };
         let field = if args.vector_field.is_empty() {
             "embedding"
@@ -1519,6 +1786,44 @@ impl TableClient {
         } else {
             &args.distance_metric
         };
+
+        if let Some(ref store) = self.adapter.vector_store {
+            let opts = VectorSearchOptions {
+                k: Some(take as usize),
+                distance_metric: Some(metric.to_string()),
+                filter: None,
+                include_metadata: Some(true),
+                include_vectors: Some(false),
+                collection: collection.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                namespace: namespace.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            };
+            if !self.adapter.has_relational_engine() {
+                let hits = store.search(&args.vector, &opts)?;
+                let out = hits
+                    .into_iter()
+                    .map(|h| {
+                        let mut row = h.metadata.unwrap_or_default();
+                        row.insert("id".to_string(), Value::String(h.id));
+                        row.insert("distance".to_string(), Value::from(h.distance));
+                        row
+                    })
+                    .collect();
+                return Ok(out);
+            }
+            match self
+                .search_via_vector_store(store.as_ref(), &args.vector, &opts, take)
+                .await
+            {
+                Ok(rows) => return Ok(rows),
+                Err(err) => {
+                    if !err.is::<VectorProviderError>() {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        self.adapter.require_pool()?;
+
         let quoted_field = self.adapter.dialect.quote_identifier(field);
         let w = self.build_where(&args.r#where)?;
 
@@ -1998,9 +2303,28 @@ impl ViewClient {
     pub async fn vector_search(&self, args: &VectorSearchArgs) -> Result<Vec<RowMap>> {
         self.table.vector_search(args).await
     }
+    pub async fn vector_search_with_scope(
+        &self,
+        args: &VectorSearchArgs,
+        collection: Option<&str>,
+        namespace: Option<&str>,
+    ) -> Result<Vec<RowMap>> {
+        self.table
+            .vector_search_with_scope(args, collection, namespace)
+            .await
+    }
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+fn value_to_string_id(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
 
 fn push_clauses(sql: &mut String, w: &Where, order: &str, extra: &str) {
     if !w.is_empty() {

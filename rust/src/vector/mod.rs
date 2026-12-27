@@ -310,6 +310,12 @@ fn parse_vector_conn(prefix: &str, conn_str: &str, default_scheme: &str, fallbac
 pub trait VectorStoreProvider: Send + Sync {
     fn provider(&self) -> VectorProviderKind;
     fn endpoint(&self) -> &str;
+    fn id_field(&self) -> &str {
+        "an5Id"
+    }
+    fn model_field(&self) -> &str {
+        "an5Model"
+    }
     fn health(&self) -> VectorResult<Value>;
     fn upsert(&self, vectors: &[VectorRecord], collection: Option<&str>) -> VectorResult<usize>;
     fn search(&self, vector: &[f64], opts: &VectorSearchOptions) -> VectorResult<Vec<VectorSearchHit>>;
@@ -328,6 +334,8 @@ pub struct HttpVectorClient {
     token: Option<String>,
     /// NBase search mode: auto, exact or hnsw.
     method: Option<String>,
+    id_field: String,
+    model_field: String,
     timeout_ms: u64,
     transport: Arc<dyn VectorTransport>,
     chroma_collection_ids: Mutex<HashMap<String, String>>,
@@ -386,6 +394,8 @@ impl HttpVectorClient {
             db_name: non_empty("dbName"),
             token,
             method: non_empty("method"),
+            id_field: non_empty("idField").unwrap_or_else(|| "an5Id".into()),
+            model_field: non_empty("modelField").unwrap_or_else(|| "an5Model".into()),
             timeout_ms,
             transport,
             chroma_collection_ids: Mutex::new(HashMap::new()),
@@ -428,6 +438,14 @@ impl VectorStoreProvider for HttpVectorClient {
         &self.endpoint
     }
 
+    fn id_field(&self) -> &str {
+        &self.id_field
+    }
+
+    fn model_field(&self) -> &str {
+        &self.model_field
+    }
+
     fn health(&self) -> VectorResult<Value> {
         match self.kind {
             VectorProviderKind::NBase => nbase::health(self),
@@ -443,7 +461,10 @@ impl VectorStoreProvider for HttpVectorClient {
         if vectors.is_empty() {
             return Ok(0);
         }
-        let col = collection.unwrap_or(&self.collection);
+        let col = collection
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.collection);
         match self.kind {
             VectorProviderKind::NBase => nbase::upsert(self, vectors, col),
             VectorProviderKind::Qdrant => qdrant::upsert(self, vectors, col),
@@ -457,7 +478,19 @@ impl VectorStoreProvider for HttpVectorClient {
     fn search(&self, vector: &[f64], opts: &VectorSearchOptions) -> VectorResult<Vec<VectorSearchHit>> {
         let k = opts.k.unwrap_or(10);
         let metric = opts.distance_metric.as_deref().unwrap_or("cosine");
-        let col = opts.collection.as_deref().unwrap_or(&self.collection);
+        let col = opts
+            .collection
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if self.kind == VectorProviderKind::NBase {
+                    opts.namespace.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(&self.collection);
         match self.kind {
             VectorProviderKind::NBase => nbase::search(self, vector, opts, k, metric, col),
             VectorProviderKind::Qdrant => qdrant::search(self, vector, opts, k, metric, col),
@@ -472,7 +505,10 @@ impl VectorStoreProvider for HttpVectorClient {
         if ids.is_empty() {
             return Ok(0);
         }
-        let col = collection.unwrap_or(&self.collection);
+        let col = collection
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.collection);
         match self.kind {
             VectorProviderKind::NBase => nbase::delete(self, ids, col),
             VectorProviderKind::Qdrant => qdrant::delete(self, ids, col),
@@ -734,6 +770,27 @@ mod tests {
         assert_eq!(nb_sc.delete(&["Doc:2".into()], None).unwrap(), 1);
         let nb_bad = HttpVectorClient::from_connection_string_with_transport("nbase://localhost:1307?collection=bad/name", Arc::new(StubTransport(HashMap::new()))).unwrap();
         assert!(nb_bad.search(&[1.0, 0.0], &VectorSearchOptions::default()).unwrap_err().message.contains("NBase collection name"));
+
+        // Per-call collection & custom idField/modelField overrides on NBase
+        let mut nb_ovr_routes = HashMap::new();
+        nb_ovr_routes.insert("POST /api/collections/alt_docs/vectors".into(), json!({ "added": 1 }));
+        nb_ovr_routes.insert("POST /api/collections/alt_docs/search".into(), json!({
+            "results": [{ "id": 1, "distance": 0.02, "metadata": { "docKey": "42", "docType": "Article" } }]
+        }));
+        let nb_ovr_rec = Arc::new(RecordingTransport { routes: nb_ovr_routes, calls: Mutex::new(Vec::new()) });
+        let nb_ovr = HttpVectorClient::from_connection_string_with_transport(
+            "nbase://localhost:1307?collection=docs_v2&idField=docKey&modelField=docType",
+            nb_ovr_rec.clone(),
+        ).unwrap();
+        assert_eq!(nb_ovr.id_field(), "docKey");
+        assert_eq!(nb_ovr.model_field(), "docType");
+        assert_eq!(
+            nb_ovr.upsert(&[VectorRecord { id: "Article:42".into(), vector: vec![1.0, 0.0], metadata: None }], Some("alt_docs")).unwrap(),
+            1
+        );
+        let ovr_hits = nb_ovr.search(&[1.0, 0.0], &VectorSearchOptions { collection: Some("alt_docs".into()), ..Default::default() }).unwrap();
+        assert_eq!(ovr_hits[0].id, "Article:42");
+        assert_eq!(nb_ovr_rec.calls.lock().unwrap()[0].1, "/api/collections/alt_docs/vectors");
 
         let mut pc_routes = HashMap::new();
         pc_routes.insert("POST /vectors/upsert".into(), json!({ "upsertedCount": 1 }));

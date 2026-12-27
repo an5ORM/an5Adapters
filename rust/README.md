@@ -56,12 +56,17 @@ dynamic `db.table("User")` access shown above.
 
 ### Features
 
-- `An5Adapter::connect` / `create_an5_adapter`, with the connection string read
-  from `DATABASE_URL` when omitted
-- Dialect detection and identifier quoting for MSSQL, PostgreSQL and SQLite
+- `An5Adapter::connect` / `connect_vector` / `create_an5_adapter`, with the
+  connection string read from `DATABASE_URL` when omitted and automatic
+  external vector DB detection (`nbase://`, `qdrant://`, `chroma://`,
+  `pinecone://`, `weaviate://`, `milvus://`)
+- Dialect detection and identifier quoting for MSSQL, PostgreSQL, MySQL and SQLite
 - `TableClient`: `find_many`, `find_first`, `find_unique`, `count`, `create`,
-  `create_many`, `update`, `update_many`, `delete_many`, `upsert`, `aggregate`,
-  `group_by` and `vector_search`
+  `create_many`, `update`, `update_many`, `delete`, `delete_many`, `upsert`,
+  `aggregate`, `group_by`, `vector_search`, `vector_search_with_scope`, and
+  `index_vectors`
+- External vector stores (`HttpVectorClient` / `VectorStoreProvider`) with
+  `vector_health()`, vector-only mode, and sidecar SQL hydration/fallback
 - Transactions, raw SQL execution and view clients
 - `base` module with the where/order-by builders, adapter metadata and vector
   distance math

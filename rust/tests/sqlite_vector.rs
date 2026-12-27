@@ -8,12 +8,14 @@
 //! test/sqlite-vector.test.js (TypeScript) is the mirror of this coverage.
 
 use an5_adapters::{
-    blob_value, AdapterMetadata, An5Adapter, FindManyArgs, RowMap, UpdateArgs, VectorSearchArgs,
+    blob_value, AdapterMetadata, An5Adapter, FindManyArgs, IndexVectorsArgs, RowMap, UpdateArgs,
+    VectorProviderError, VectorProviderKind, VectorRecord, VectorResult, VectorSearchArgs,
+    VectorSearchHit, VectorSearchOptions, VectorStoreProvider,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Once;
+use std::sync::{Arc, Mutex, Once};
 
 static DRIVER: Once = Once::new();
 
@@ -311,4 +313,231 @@ async fn a_vector_column_round_trips() {
         .and_then(Value::as_array)
         .expect("legacy JSON text decodes to an array");
     assert_eq!(vector.len(), 3);
+}
+
+#[derive(Default)]
+struct MockVectorStoreState {
+    upserts: Vec<(Option<String>, Vec<VectorRecord>)>,
+    search_collections: Vec<Option<String>>,
+    hits: Vec<VectorSearchHit>,
+    fail_search: bool,
+}
+
+#[derive(Clone)]
+struct MockVectorStore {
+    state: Arc<Mutex<MockVectorStoreState>>,
+}
+
+impl MockVectorStore {
+    fn new(hits: Vec<VectorSearchHit>) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MockVectorStoreState {
+                hits,
+                ..Default::default()
+            })),
+        }
+    }
+}
+
+impl VectorStoreProvider for MockVectorStore {
+    fn provider(&self) -> VectorProviderKind {
+        VectorProviderKind::NBase
+    }
+
+    fn endpoint(&self) -> &str {
+        "http://mock-vector.local:1307"
+    }
+
+    fn health(&self) -> VectorResult<Value> {
+        Ok(json!({ "status": "ok", "provider": "nbase" }))
+    }
+
+    fn upsert(&self, vectors: &[VectorRecord], collection: Option<&str>) -> VectorResult<usize> {
+        let mut st = self.state.lock().unwrap();
+        st.upserts
+            .push((collection.map(str::to_string), vectors.to_vec()));
+        Ok(vectors.len())
+    }
+
+    fn search(&self, _vector: &[f64], opts: &VectorSearchOptions) -> VectorResult<Vec<VectorSearchHit>> {
+        let mut st = self.state.lock().unwrap();
+        st.search_collections.push(opts.collection.clone());
+        if st.fail_search {
+            return Err(VectorProviderError {
+                provider: "nbase".into(),
+                status: Some(503),
+                message: "service unavailable".into(),
+            });
+        }
+        Ok(st.hits.clone())
+    }
+
+    fn delete(&self, ids: &[String], _collection: Option<&str>) -> VectorResult<usize> {
+        Ok(ids.len())
+    }
+}
+
+#[tokio::test]
+async fn vector_only_adapter_guards_sql_and_routes_search() {
+    let connected = An5Adapter::connect("nbase://localhost:1307?collection=docs_v2")
+        .await
+        .expect("connect auto-detects vector URI");
+    assert!(connected.is_vector_store_only());
+    assert!(!connected.has_relational_engine());
+    assert!(connected.pool().is_none());
+
+    let mut meta = serde_json::Map::new();
+    meta.insert("an5Id".into(), json!("99"));
+    meta.insert("title".into(), json!("Remote only"));
+    let mock = MockVectorStore::new(vec![VectorSearchHit {
+        id: "Doc:99".into(),
+        distance: 0.03,
+        metadata: Some(meta),
+        vector: None,
+    }]);
+    let adapter = An5Adapter::from_vector_store(Arc::new(mock), "nbase://mock:1307");
+
+    let health = adapter.vector_health().await.expect("vector_health");
+    assert_eq!(health.get("status").and_then(Value::as_str), Some("ok"));
+    assert!(adapter.connect_check().await.is_ok());
+
+    let sql_err = adapter
+        .query_raw("SELECT 1", &[])
+        .await
+        .expect_err("query_raw must reject vector-only mode");
+    assert!(sql_err.to_string().contains("vector-only"));
+
+    let exec_err = adapter
+        .execute_raw("DELETE FROM documents", &[])
+        .await
+        .expect_err("execute_raw must reject vector-only mode");
+    assert!(exec_err.to_string().contains("vector-only"));
+
+    let tx_err = adapter
+        .transaction(|_| Box::pin(async { Ok(()) }))
+        .await
+        .expect_err("transaction must reject vector-only mode");
+    assert!(tx_err.to_string().contains("vector-only"));
+
+    let idx_err = adapter
+        .table("documents")
+        .index_vectors(&IndexVectorsArgs::default())
+        .await
+        .expect_err("index_vectors must reject vector-only mode");
+    assert!(idx_err.to_string().contains("vector-only"));
+
+    let hits = adapter
+        .table("documents")
+        .vector_search(&VectorSearchArgs {
+            vector: vec![1.0, 0.0, 0.0],
+            take: 5,
+            ..Default::default()
+        })
+        .await
+        .expect("vector-only search");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].get("id").and_then(Value::as_str), Some("Doc:99"));
+    assert_eq!(hits[0].get("title").and_then(Value::as_str), Some("Remote only"));
+    assert!((hits[0].get("distance").and_then(Value::as_f64).unwrap() - 0.03).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn sidecar_vector_store_indexes_hydrates_in_rank_order_and_falls_back() {
+    let (mut db, _guard) = documents("BLOB", "blob").await;
+    assert_eq!(
+        db.vector_health()
+            .await
+            .expect("unconfigured health")
+            .get("ok")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+
+    let mut m2 = serde_json::Map::new();
+    m2.insert("an5Id".into(), json!("d2"));
+    m2.insert("an5Model".into(), json!("documents"));
+    let mut m3 = serde_json::Map::new();
+    m3.insert("an5Id".into(), json!("d3"));
+    m3.insert("an5Model".into(), json!("documents"));
+    let mock = MockVectorStore::new(vec![
+        VectorSearchHit {
+            id: "documents:d2".into(),
+            distance: 0.01,
+            metadata: Some(m2),
+            vector: None,
+        },
+        VectorSearchHit {
+            id: "documents:d3".into(),
+            distance: 0.04,
+            metadata: Some(m3),
+            vector: None,
+        },
+    ]);
+    db.set_vector_store(Arc::new(mock.clone()));
+
+    let client = db.table("documents");
+    let indexed = client
+        .index_vectors(&IndexVectorsArgs {
+            vector_field: "embedding".into(),
+            collection: Some("docs_v2".into()),
+            batch_size: 2,
+            ..Default::default()
+        })
+        .await
+        .expect("index_vectors");
+    assert_eq!(indexed, 4, "skips NULL embedding row and indexes d1..d4");
+    {
+        let st = mock.state.lock().unwrap();
+        assert_eq!(st.upserts.len(), 2, "batch_size=2 splits 4 rows into 2 batches");
+        assert_eq!(st.upserts[0].0.as_deref(), Some("docs_v2"));
+        assert_eq!(
+            st.upserts[0].1[0]
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("an5Id"))
+                .and_then(Value::as_str),
+            Some("d1")
+        );
+    }
+
+    // Sidecar vector_search preserves external hit rank order (d2 then d3) and decodes BLOB vectors.
+    let sidecar_hits = client
+        .vector_search_with_scope(
+            &VectorSearchArgs {
+                vector: vec![1.0, 0.0, 0.0],
+                take: 2,
+                vector_field: "embedding".into(),
+                distance_metric: "cosine".into(),
+                ..Default::default()
+            },
+            Some("docs_v2"),
+            None,
+        )
+        .await
+        .expect("sidecar vector_search");
+    assert_eq!(ids(&sidecar_hits), "d2,d3");
+    assert_eq!(sidecar_hits[0].get("title").and_then(Value::as_str), Some("doc d2"));
+    assert_eq!(
+        sidecar_hits[0].get("embedding").and_then(Value::as_array).map(Vec::len),
+        Some(3)
+    );
+    assert!((sidecar_hits[0].get("distance").and_then(Value::as_f64).unwrap() - 0.01).abs() < 1e-9);
+    assert_eq!(
+        mock.state.lock().unwrap().search_collections,
+        vec![Some("docs_v2".to_string())]
+    );
+
+    // When the external vector store returns VectorProviderError (e.g. HTTP 503), fall back to SQLite scoring.
+    mock.state.lock().unwrap().fail_search = true;
+    let fallback_hits = client
+        .vector_search(&VectorSearchArgs {
+            vector: vec![1.0, 0.0, 0.0],
+            take: 3,
+            vector_field: "embedding".into(),
+            distance_metric: "cosine".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("fallback vector_search");
+    assert_eq!(ids(&fallback_hits), "d1,d2,d3");
 }
