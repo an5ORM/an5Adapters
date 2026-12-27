@@ -86,6 +86,32 @@ namespace An5Adapters.Vector
             return true;
         }
 
+        private string NBasePath(string path)
+        {
+            var col = Collection?.Trim();
+            if (string.IsNullOrEmpty(col) || string.Equals(col, "default", StringComparison.OrdinalIgnoreCase))
+            {
+                return path;
+            }
+            if (col.Length > 64)
+            {
+                throw new ArgumentException("NBase collection name must match [A-Za-z0-9_-]{1,64}.");
+            }
+            foreach (var ch in col)
+            {
+                var ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+                if (!ok)
+                {
+                    throw new ArgumentException("NBase collection name must match [A-Za-z0-9_-]{1,64}.");
+                }
+            }
+            if (path.StartsWith("/api/", StringComparison.Ordinal) && !path.StartsWith("/api/collections", StringComparison.Ordinal))
+            {
+                return $"/api/collections/{Uri.EscapeDataString(col)}{path.Substring(4)}";
+            }
+            return path;
+        }
+
         private async Task<int> NBaseUpsertAsync(List<VectorRecord> list, CancellationToken ct)
         {
             // nbase wants a `vectors` array of uint64 ids, even for one vector,
@@ -93,7 +119,7 @@ namespace An5Adapters.Vector
             var count = list.Count;
             using var doc = await SendJsonAsync(
                 HttpMethod.Post,
-                "/api/vectors",
+                NBasePath("/api/vectors"),
                 new { vectors = list.Select(v => new { id = NBaseIds.ToId(v.Id), vector = v.Vector, metadata = v.Metadata }) },
                 ct);
             if (doc.RootElement.TryGetProperty("added", out var added) && added.TryGetInt32(out var n)) count = n;
@@ -118,7 +144,7 @@ namespace An5Adapters.Vector
             }
 
             var hits = new List<VectorSearchHit>();
-            using var doc = await SendJsonAsync(HttpMethod.Post, "/api/search", body, ct);
+            using var doc = await SendJsonAsync(HttpMethod.Post, NBasePath("/api/search"), body, ct);
             if (!doc.RootElement.TryGetProperty("results", out var arr)) return hits;
             foreach (var el in arr.EnumerateArray())
             {
@@ -140,7 +166,7 @@ namespace An5Adapters.Vector
         {
             foreach (var id in ids)
             {
-                await SendJsonAsync(HttpMethod.Delete, $"/api/vectors/{Uri.EscapeDataString(NBaseIds.ToId(id))}", null, ct);
+                await SendJsonAsync(HttpMethod.Delete, NBasePath($"/api/vectors/{Uri.EscapeDataString(NBaseIds.ToId(id))}"), null, ct);
             }
             return ids.Count;
         }

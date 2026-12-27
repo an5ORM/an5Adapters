@@ -345,7 +345,7 @@ impl HttpVectorClient {
         let kind = detect_vector_provider(conn_str)
             .ok_or_else(|| format!("Unsupported vector database connection string: {conn_str}"))?;
         let (default_scheme, fallback_host, default_col) = match kind {
-            VectorProviderKind::NBase => ("http", "localhost:1307", "an5"),
+            VectorProviderKind::NBase => ("http", "localhost:1307", ""),
             VectorProviderKind::Qdrant => ("http", "localhost:6333", "an5"),
             VectorProviderKind::Chroma => ("http", "localhost:8000", "an5"),
             VectorProviderKind::Pinecone => ("https", "localhost", "an5"),
@@ -356,10 +356,16 @@ impl HttpVectorClient {
         let non_empty = |key: &str| {
             parsed.params.get(key).map(|s| s.as_str()).filter(|s| !s.is_empty()).map(str::to_string)
         };
-        let collection = non_empty("collection")
-            .or_else(|| non_empty("className"))
-            .or_else(|| parsed.path_param.clone())
-            .unwrap_or_else(|| default_col.to_string());
+        let collection = if kind == VectorProviderKind::NBase {
+            non_empty("collection")
+                .or_else(|| non_empty("namespace"))
+                .unwrap_or_default()
+        } else {
+            non_empty("collection")
+                .or_else(|| non_empty("className"))
+                .or_else(|| parsed.path_param.clone())
+                .unwrap_or_else(|| default_col.to_string())
+        };
         let namespace = non_empty("namespace")
             .or_else(|| if kind == VectorProviderKind::Pinecone { parsed.path_param.clone() } else { None });
         let token = non_empty("apiKey").or_else(|| non_empty("token"));
@@ -710,6 +716,24 @@ mod tests {
             Arc::new(StubTransport(nb_err_routes)),
         ).unwrap();
         assert!(nb_err.health().unwrap_err().message.contains("nbase unhealthy status: degraded"));
+
+        let mut nb_sc_routes = HashMap::new();
+        let nb_wire = nbase::to_nbase_id("Doc:2");
+        nb_sc_routes.insert("GET /health".into(), json!({ "status": "ok" }));
+        nb_sc_routes.insert("POST /api/collections/docs_v2/vectors".into(), json!({ "added": 1 }));
+        nb_sc_routes.insert("POST /api/collections/docs_v2/search".into(), json!({ "results": [{ "id": 1, "distance": 0.04, "metadata": { "an5Id": "2", "an5Model": "Doc" } }] }));
+        nb_sc_routes.insert(format!("DELETE /api/collections/docs_v2/vectors/{nb_wire}"), json!({}));
+        let nb_rec = Arc::new(RecordingTransport { routes: nb_sc_routes, calls: Mutex::new(Vec::new()) });
+        let nb_sc = HttpVectorClient::from_connection_string_with_transport(
+            "nbase://localhost:1307/ignored?collection=docs_v2&apiKey=k",
+            nb_rec.clone(),
+        ).unwrap();
+        assert!(nb_sc.health().is_ok());
+        assert_eq!(nb_sc.upsert(&[VectorRecord { id: "Doc:2".into(), vector: vec![1.0, 0.0], metadata: None }], None).unwrap(), 1);
+        assert_eq!(nb_sc.search(&[1.0, 0.0], &VectorSearchOptions::default()).unwrap()[0].id, "Doc:2");
+        assert_eq!(nb_sc.delete(&["Doc:2".into()], None).unwrap(), 1);
+        let nb_bad = HttpVectorClient::from_connection_string_with_transport("nbase://localhost:1307?collection=bad/name", Arc::new(StubTransport(HashMap::new()))).unwrap();
+        assert!(nb_bad.search(&[1.0, 0.0], &VectorSearchOptions::default()).unwrap_err().message.contains("NBase collection name"));
 
         let mut pc_routes = HashMap::new();
         pc_routes.insert("POST /vectors/upsert".into(), json!({ "upsertedCount": 1 }));

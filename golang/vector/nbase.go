@@ -4,6 +4,7 @@ package vector
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
@@ -13,7 +14,41 @@ import (
 
 type NBaseClient struct {
 	baseConfig
-	Method string
+	Method     string
+	Collection string
+}
+
+func normalizeNBaseCollection(name string) (string, error) {
+	col := strings.TrimSpace(name)
+	if col == "" || strings.EqualFold(col, "default") {
+		return "", nil
+	}
+	if len(col) > 64 {
+		return "", fmt.Errorf("nbase: collection name must match [A-Za-z0-9_-]{1,64}")
+	}
+	for i := 0; i < len(col); i++ {
+		ch := col[i]
+		ok := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'
+		if !ok {
+			return "", fmt.Errorf("nbase: collection name must match [A-Za-z0-9_-]{1,64}")
+		}
+	}
+	return col, nil
+}
+
+func nbaseScopedPath(configured, override, path string) (string, error) {
+	raw := override
+	if strings.TrimSpace(raw) == "" {
+		raw = configured
+	}
+	col, err := normalizeNBaseCollection(raw)
+	if err != nil {
+		return "", err
+	}
+	if col != "" && strings.HasPrefix(path, "/api/") && !strings.HasPrefix(path, "/api/collections") {
+		return "/api/collections/" + url.PathEscape(col) + path[len("/api"):], nil
+	}
+	return path, nil
 }
 
 func NewNBaseClient(endpoint, token string, httpClient HTTPDoer) *NBaseClient {
@@ -50,9 +85,17 @@ func (c *NBaseClient) Health(ctx context.Context) (map[string]interface{}, error
 	return res, nil
 }
 
-func (c *NBaseClient) Upsert(ctx context.Context, vectors []VectorRecord, _ *UpsertOptions) (int, error) {
+func (c *NBaseClient) Upsert(ctx context.Context, vectors []VectorRecord, opts *UpsertOptions) (int, error) {
 	if len(vectors) == 0 {
 		return 0, nil
+	}
+	override := ""
+	if opts != nil {
+		override = opts.Collection
+	}
+	path, err := nbaseScopedPath(c.Collection, override, "/api/vectors")
+	if err != nil {
+		return 0, err
 	}
 	payload := make([]map[string]interface{}, 0, len(vectors))
 	for _, v := range vectors {
@@ -67,7 +110,7 @@ func (c *NBaseClient) Upsert(ctx context.Context, vectors []VectorRecord, _ *Ups
 		Count int `json:"count"`
 	}
 	// nbase requires a `vectors` array, even when there is a single vector.
-	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/api/vectors", c.headers(), map[string]interface{}{"vectors": payload}, &res); err != nil {
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", path, c.headers(), map[string]interface{}{"vectors": payload}, &res); err != nil {
 		return 0, err
 	}
 	if res.Added != 0 {
@@ -125,7 +168,15 @@ func (c *NBaseClient) Search(ctx context.Context, vector []float64, opts *Search
 			Vector   []float64              `json:"vector"`
 		} `json:"results"`
 	}
-	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/api/search", c.headers(), body, &res); err != nil {
+	override := ""
+	if opts != nil {
+		override = opts.Collection
+	}
+	path, err := nbaseScopedPath(c.Collection, override, "/api/search")
+	if err != nil {
+		return nil, err
+	}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", path, c.headers(), body, &res); err != nil {
 		return nil, err
 	}
 	hits := make([]VectorSearchHit, 0, len(res.Results))
@@ -144,11 +195,19 @@ func (c *NBaseClient) Search(ctx context.Context, vector []float64, opts *Search
 	return hits, nil
 }
 
-func (c *NBaseClient) Delete(ctx context.Context, ids []string, _ *DeleteOptions) (int, error) {
+func (c *NBaseClient) Delete(ctx context.Context, ids []string, opts *DeleteOptions) (int, error) {
+	override := ""
+	if opts != nil {
+		override = opts.Collection
+	}
 	deleted := 0
 	for _, id := range ids {
 		wireID := toNBaseID(id)
-		if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "DELETE", "/api/vectors/"+url.PathEscape(wireID), c.headers(), nil, nil); err != nil {
+		path, err := nbaseScopedPath(c.Collection, override, "/api/vectors/"+url.PathEscape(wireID))
+		if err != nil {
+			return deleted, err
+		}
+		if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "DELETE", path, c.headers(), nil, nil); err != nil {
 			return deleted, err
 		}
 		deleted++

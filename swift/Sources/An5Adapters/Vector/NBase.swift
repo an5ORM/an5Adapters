@@ -5,7 +5,7 @@ enum NBaseVectorProvider {
     static let descriptor = VectorProviderDescriptor(
         scheme: "http",
         endpoint: "localhost:1307",
-        collection: "an5"
+        collection: ""
     )
 }
 
@@ -70,6 +70,27 @@ extension HttpVectorStoreClient {
         return true
     }
 
+    private func nbaseScopedPath(_ path: String) throws -> String {
+        let trimmed = collection.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.lowercased() == "default" {
+            return path
+        }
+        let valid = trimmed.count <= 64 && trimmed.unicodeScalars.allSatisfy { s in
+            (s.value >= 65 && s.value <= 90)
+                || (s.value >= 97 && s.value <= 122)
+                || (s.value >= 48 && s.value <= 57)
+                || s == "_" || s == "-"
+        }
+        guard valid else {
+            throw An5Error.invalidQuery("NBase collection name must match [A-Za-z0-9_-]{1,64}.")
+        }
+        if path.hasPrefix("/api/"), !path.hasPrefix("/api/collections") {
+            let tail = String(path.dropFirst(4))
+            return "/api/collections/\(Self.pathSegment(trimmed))\(tail)"
+        }
+        return path
+    }
+
     func nbaseUpsert(_ vectors: [VectorRecord]) throws -> Int {
         let items: [[String: Any]] = vectors.map { v in
             var row: [String: Any] = [
@@ -81,7 +102,8 @@ extension HttpVectorStoreClient {
             }
             return row
         }
-        let doc = try sendJSON(method: "POST", path: "/api/vectors", payload: ["vectors": items])
+        let path = try nbaseScopedPath("/api/vectors")
+        let doc = try sendJSON(method: "POST", path: path, payload: ["vectors": items])
         if let added = doc["added"] as? NSNumber { return added.intValue }
         if let count = doc["count"] as? NSNumber { return count.intValue }
         return vectors.count
@@ -97,7 +119,8 @@ extension HttpVectorStoreClient {
         if let method, !method.isEmpty {
             body["mode"] = method == "clustered" ? "auto" : method
         }
-        let doc = try sendJSON(method: "POST", path: "/api/search", payload: body)
+        let path = try nbaseScopedPath("/api/search")
+        let doc = try sendJSON(method: "POST", path: path, payload: body)
         guard let arr = doc["results"] as? [[String: Any]] else { return [] }
         return arr.map { el in
             let wireId = Self.readId(el["id"])
@@ -115,7 +138,8 @@ extension HttpVectorStoreClient {
     func nbaseDelete(_ ids: [String]) throws -> Int {
         for id in ids {
             let encoded = Self.pathSegment(NBaseIds.id(id))
-            _ = try sendJSON(method: "DELETE", path: "/api/vectors/\(encoded)")
+            let path = try nbaseScopedPath("/api/vectors/\(encoded)")
+            _ = try sendJSON(method: "DELETE", path: path)
         }
         return ids.count
     }

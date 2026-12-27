@@ -184,6 +184,17 @@ public final class An5AdaptersSmoke {
     nbaseBad.searchRaw(java.util.Arrays.asList(1.0, 0.0), 1, "cosine");
     equals("nbase clustered mode maps to auto", true, reqs.get(1).contains("\"mode\":\"auto\""));
 
+    reqs.clear();
+    VectorStoreProvider nbaseScoped = VectorStoreProvider.fromConnectionString("nbase://n.local/ignored?collection=docs_v2&token=nb-tok", recorder);
+    nbaseScoped.health();
+    nbaseScoped.upsert(Collections.singletonList(new VectorStoreProvider.VectorRecord("Doc:2", java.util.Arrays.asList(1.0, 0.0), meta)));
+    nbaseScoped.searchRaw(java.util.Arrays.asList(1.0, 0.0), 2, "cosine");
+    nbaseScoped.delete(Collections.singletonList("Doc:2"));
+    equals("nbase scoped health stays root", true, reqs.get(0).startsWith("GET http://n.local/health "));
+    equals("nbase scoped upsert route", true, reqs.get(1).startsWith("POST http://n.local/api/collections/docs_v2/vectors "));
+    equals("nbase scoped search route", true, reqs.get(2).startsWith("POST http://n.local/api/collections/docs_v2/search "));
+    equals("nbase scoped delete route", true, reqs.get(3).startsWith("DELETE http://n.local/api/collections/docs_v2/vectors/"));
+
     // Qdrant (percent-decoded path + blank query param filtering)
     reqs.clear();
     VectorStoreProvider qdrant = VectorStoreProvider.fromConnectionString("qdrant://q.local/my%20docs?apiKey=&token=q-secret&collection=", recorder);

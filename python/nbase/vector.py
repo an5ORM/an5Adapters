@@ -20,6 +20,18 @@ _NBASE_FNV_PRIME = 0x100000001B3
 _NBASE_UINT64_MAX = 0xFFFFFFFFFFFFFFFF
 _NBASE_INT63_MAX = 0x7FFFFFFFFFFFFFFF
 _DECIMAL_ID = re.compile(r"^\d{1,20}$")
+_COLLECTION_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _normalize_collection_name(name: Optional[str]) -> Optional[str]:
+    if name is None:
+        return None
+    cleaned = name.strip()
+    if not cleaned or cleaned.lower() == "default":
+        return None
+    if not _COLLECTION_NAME.match(cleaned):
+        raise ValueError("NBase collection name must match [A-Za-z0-9_-]{1,64}.")
+    return cleaned
 
 
 def hash_nbase_id(value: str) -> int:
@@ -72,12 +84,32 @@ def resolve_nbase_hit(
 class NBaseVectorClient(VectorStoreProvider):
     provider = "nbase"
 
-    def __init__(self, url: str = "http://localhost:1307", method: Optional[str] = None, **kwargs: Any):
+    def __init__(
+        self,
+        url: str = "http://localhost:1307",
+        method: Optional[str] = None,
+        collection: Optional[str] = None,
+        **kwargs: Any,
+    ):
         super().__init__(_normalize_url(url, "http", "localhost:1307"), **kwargs)
         self.method = method
+        self.collection = _normalize_collection_name(collection)
 
     def _default_headers(self) -> Dict[str, str]:
         return {"Authorization": f"Bearer {self.token}"} if self.token else {}
+
+    def _scoped_path(
+        self,
+        path: str,
+        collection: Optional[str] = None,
+        namespace: Optional[str] = None,
+    ) -> str:
+        col = _normalize_collection_name(collection if collection is not None else namespace)
+        if col is None:
+            col = self.collection
+        if col and path.startswith("/api/") and not path.startswith("/api/collections"):
+            return f"/api/collections/{urllib.parse.quote(col, safe='')}{path[4:]}"
+        return path
 
     def health(self) -> Dict[str, Any]:
         try:
@@ -102,11 +134,13 @@ class NBaseVectorClient(VectorStoreProvider):
                 "id": to_nbase_id(v["id"]),
                 "vector": v["vector"],
                 **({"metadata": v["metadata"]} if v.get("metadata") is not None else {}),
+                **({"text": v["text"]} if "text" in v else {}),
             }
             for v in vectors
         ]
         # nbase requires an array of vectors, even for a single vector.
-        res = self._request("POST", "/api/vectors", {"vectors": payload})
+        path = self._scoped_path("/api/vectors", collection=collection, namespace=namespace)
+        res = self._request("POST", path, {"vectors": payload})
         return {
             "count": int(res.get("added", res.get("count", len(vectors)))),
             "ids": [p["id"] for p in payload],
@@ -139,7 +173,8 @@ class NBaseVectorClient(VectorStoreProvider):
             )
         if filter is not None:
             payload["filters"] = filter
-        res = self._request("POST", "/api/search", payload)
+        path = self._scoped_path("/api/search", collection=collection, namespace=namespace)
+        res = self._request("POST", path, payload)
         hits: List[Dict[str, Any]] = []
         for h in res.get("results") or []:
             resolved = resolve_nbase_hit(h, self.id_field, self.model_field)
@@ -153,6 +188,7 @@ class NBaseVectorClient(VectorStoreProvider):
                 "distance": float(h.get("distance", 0.0)),
                 **({"metadata": h["metadata"]} if "metadata" in h and h["metadata"] is not None else {}),
                 **({"vector": h["vector"]} if "vector" in h and h["vector"] is not None else {}),
+                **({"text": h["text"]} if "text" in h and h["text"] is not None else {}),
             })
         return hits
 
@@ -160,6 +196,7 @@ class NBaseVectorClient(VectorStoreProvider):
         deleted = 0
         for vid in ids:
             wire_id = to_nbase_id(vid)
-            self._request("DELETE", f"/api/vectors/{urllib.parse.quote(wire_id, safe='')}")
+            path = self._scoped_path(f"/api/vectors/{urllib.parse.quote(wire_id, safe='')}", collection=collection, namespace=namespace)
+            self._request("DELETE", path)
             deleted += 1
         return {"deleted": deleted}

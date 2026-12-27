@@ -69,6 +69,21 @@ public final class NBaseVectorProvider implements WireProvider {
         return true;
     }
 
+    private static String scopedPath(VectorStoreProvider client, String path) {
+        String raw = client.collection();
+        String col = raw == null ? "" : raw.trim();
+        if (col.isEmpty() || "default".equalsIgnoreCase(col)) {
+            return path;
+        }
+        if (!col.matches("[A-Za-z0-9_-]{1,64}")) {
+            throw new IllegalArgumentException("NBase collection name must match [A-Za-z0-9_-]{1,64}.");
+        }
+        if (path.startsWith("/api/") && !path.startsWith("/api/collections")) {
+            return "/api/collections/" + VectorStoreProvider.enc(col) + path.substring(4);
+        }
+        return path;
+    }
+
     @Override
     public int upsert(VectorStoreProvider client, List<VectorStoreProvider.VectorRecord> vectors)
             throws IOException, InterruptedException {
@@ -85,7 +100,7 @@ public final class NBaseVectorProvider implements WireProvider {
             sb.append('}');
         }
         sb.append("]}");
-        client.call("POST", "/api/vectors", sb.toString());
+        client.call("POST", scopedPath(client, "/api/vectors"), sb.toString());
         return vectors.size();
     }
 
@@ -100,14 +115,14 @@ public final class NBaseVectorProvider implements WireProvider {
         if (mode != null && !mode.isEmpty()) {
             sb.append(",\"mode\":").append(VectorStoreProvider.quote("clustered".equals(mode) ? "auto" : mode));
         }
-        return client.call("POST", "/api/search", sb.append('}').toString());
+        return client.call("POST", scopedPath(client, "/api/search"), sb.append('}').toString());
     }
 
     @Override
     public int delete(VectorStoreProvider client, List<String> ids)
             throws IOException, InterruptedException {
         for (String id : ids) {
-            client.call("DELETE", "/api/vectors/" + VectorStoreProvider.enc(toNBaseId(id)), null);
+            client.call("DELETE", scopedPath(client, "/api/vectors/" + VectorStoreProvider.enc(toNBaseId(id))), null);
         }
         return ids.size();
     }

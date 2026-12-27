@@ -278,6 +278,10 @@ func CreateVectorStore(connStr string) (VectorStoreProvider, error) {
 		}
 		c := NewNBaseClient(cfg.URL, pickToken(cfg.Token, cfg.APIKey), nil)
 		c.Method = cfg.Method
+		c.Collection = cfg.Query.Get("collection")
+		if c.Collection == "" {
+			c.Collection = cfg.Query.Get("namespace")
+		}
 		c.idField = cfg.IDField
 		c.modelField = cfg.ModelField
 		c.timeout = cfg.Timeout

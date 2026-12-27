@@ -1386,6 +1386,26 @@ INSERT INTO grp_orders VALUES
         var nbaseBadHandler = new MockVectorHttpHandler(_ => (HttpStatusCode.OK, "{\"status\":\"error\"}"));
         Check("nbase unhealthy status false", HttpVectorStoreClient.FromConnectionString("nbase://localhost:7474", new HttpClient(nbaseBadHandler)).HealthAsync().GetAwaiter().GetResult(), false);
 
+        var nbaseScopedHandler = new MockVectorHttpHandler(req => req.PathAndQuery switch
+        {
+            "/health" => (HttpStatusCode.OK, "{}"),
+            "/api/collections/docs_v2/vectors" => (HttpStatusCode.OK, "{\"added\":1}"),
+            "/api/collections/docs_v2/search" => (HttpStatusCode.OK, "{\"results\":[{\"id\":99,\"distance\":0.1,\"metadata\":{\"an5Id\":\"ext-2\"}}]}"),
+            _ when req.Method == "DELETE" && req.PathAndQuery.StartsWith("/api/collections/docs_v2/vectors/", StringComparison.Ordinal) => (HttpStatusCode.OK, "{}"),
+            _ => (HttpStatusCode.NotFound, "{}"),
+        });
+        var nbaseScoped = HttpVectorStoreClient.FromConnectionString("nbase://localhost:7474?collection=docs_v2", new HttpClient(nbaseScopedHandler));
+        Check("nbase scoped health", nbaseScoped.HealthAsync().GetAwaiter().GetResult(), true);
+        Check("nbase scoped upsert", nbaseScoped.UpsertAsync(new[] { new VectorRecord { Id = "ext-2", Vector = new List<double> { 1.0, 0.0 } } }).GetAwaiter().GetResult(), 1);
+        var scopedHits = nbaseScoped.SearchAsync(new[] { 1.0, 0.0 }, 2, "cosine").GetAwaiter().GetResult();
+        Check("nbase scoped search count", scopedHits.Count, 1);
+        Check("nbase scoped delete", nbaseScoped.DeleteAsync(new[] { "ext-2" }).GetAwaiter().GetResult(), 1);
+        Check("nbase scoped upsert path", nbaseScopedHandler.Requests[1].PathAndQuery, "/api/collections/docs_v2/vectors");
+        Check("nbase scoped search path", nbaseScopedHandler.Requests[2].PathAndQuery, "/api/collections/docs_v2/search");
+        CheckThrows<ArgumentException>("nbase invalid collection rejected", () =>
+            HttpVectorStoreClient.FromConnectionString("nbase://localhost:7474?collection=bad/name", new HttpClient(nbaseScopedHandler))
+                .SearchAsync(new[] { 1.0, 0.0 }, 1, "cosine").GetAwaiter().GetResult());
+
         // 2. Qdrant (including percent-decoded path segments, blank param filtering, and payload hydration)
         var qdrantHandler = new MockVectorHttpHandler(req => req.PathAndQuery switch
         {

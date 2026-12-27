@@ -152,7 +152,9 @@ namespace An5Adapters.Vector
                 _ => "localhost"
             };
             var url = string.IsNullOrEmpty(host) ? $"{scheme}://{fallback}" : (host.Contains("://") ? host : $"{scheme}://{host}");
-            var col = query.GetValueOrDefault("collection") ?? query.GetValueOrDefault("className") ?? pathParam ?? (kind == VectorProviderKind.Weaviate ? "An5Vector" : "an5");
+            var col = kind == VectorProviderKind.NBase
+                ? (query.GetValueOrDefault("collection") ?? query.GetValueOrDefault("namespace") ?? string.Empty)
+                : (query.GetValueOrDefault("collection") ?? query.GetValueOrDefault("className") ?? pathParam ?? (kind == VectorProviderKind.Weaviate ? "An5Vector" : "an5"));
             var ns = query.GetValueOrDefault("namespace") ?? (kind == VectorProviderKind.Pinecone ? pathParam : null);
             var token = query.GetValueOrDefault("apiKey") ?? query.GetValueOrDefault("token");
 

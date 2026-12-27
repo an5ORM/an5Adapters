@@ -215,6 +215,31 @@ class TestPythonVectorProviders(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["error"], "index unavailable")
 
+    def test_nbase_collection_scoping_and_text_forwarding(self):
+        wire_id = to_nbase_id("Doc:2")
+        req_sc, calls_sc = make_requester({
+            "GET /health": {"status": "ok"},
+            "POST /api/collections/docs_v2/vectors": {"added": 1},
+            "POST /api/collections/docs_v2/search": {
+                "results": [
+                    {"id": int(wire_id), "distance": 0.05, "metadata": {"an5Id": "2", "an5Model": "Doc"}, "text": "hello"}
+                ]
+            },
+            f"DELETE /api/collections/docs_v2/vectors/{wire_id}": {"deleted": True},
+        })
+        scoped = create_vector_store("nbase://localhost:1307?collection=docs_v2&apiKey=k", requester=req_sc)
+        self.assertTrue(scoped.health()["ok"])
+        self.assertEqual(scoped.upsert([{"id": "Doc:2", "vector": [1.0, 0.0], "text": "hello"}])["count"], 1)
+        self.assertEqual(calls_sc[1]["key"], "POST /api/collections/docs_v2/vectors")
+        self.assertEqual(calls_sc[1]["body"]["vectors"][0]["text"], "hello")
+        hits = scoped.search([1.0, 0.0])
+        self.assertEqual(calls_sc[2]["key"], "POST /api/collections/docs_v2/search")
+        self.assertEqual(hits[0]["text"], "hello")
+        self.assertEqual(scoped.delete(["Doc:2"])["deleted"], 1)
+        self.assertEqual(calls_sc[3]["key"], f"DELETE /api/collections/docs_v2/vectors/{wire_id}")
+        with self.assertRaises(ValueError):
+            create_vector_store("nbase://localhost:1307?collection=bad/name")
+
     def test_adapter_connection_string_providers(self):
         for uri, expected in [
             ("nbase://localhost:1307", "nbase"),

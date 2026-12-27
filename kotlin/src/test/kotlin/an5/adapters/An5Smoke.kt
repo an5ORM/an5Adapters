@@ -106,6 +106,17 @@ object An5Smoke {
         nbaseBad.searchRaw(listOf(1.0, 0.0), 1, "cosine")
         check("kotlin nbase clustered maps auto") { reqs.last().indexOf("\"mode\":\"auto\"") >= 0 }
 
+        reqs.clear()
+        val nbaseScoped = VectorProviders.connect("nbase://n.local/ignored?collection=docs_v2&token=nb-tok", recorder)
+        nbaseScoped.health()
+        nbaseScoped.upsert(listOf(VectorProviders.record("Doc:2", listOf(1.0, 0.0), meta)))
+        nbaseScoped.searchRaw(listOf(1.0, 0.0), 2, "cosine")
+        nbaseScoped.delete(listOf("Doc:2"))
+        check("kotlin nbase scoped health root") { reqs[0].indexOf("GET http://n.local/health ") == 0 }
+        check("kotlin nbase scoped upsert route") { reqs[1].indexOf("POST http://n.local/api/collections/docs_v2/vectors ") == 0 }
+        check("kotlin nbase scoped search route") { reqs[2].indexOf("POST http://n.local/api/collections/docs_v2/search ") == 0 }
+        check("kotlin nbase scoped delete route") { reqs[3].indexOf("DELETE http://n.local/api/collections/docs_v2/vectors/") == 0 }
+
         // 2. Qdrant (percent-decoded path + blank query param filtering)
         reqs.clear()
         val qdrant = VectorProviders.connect("qdrant://q.local/my%20docs?apiKey=&token=q-key&collection=", recorder)

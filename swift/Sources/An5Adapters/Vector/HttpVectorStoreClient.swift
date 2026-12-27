@@ -108,7 +108,9 @@ public final class HttpVectorStoreClient {
         let endpoint = host.isEmpty
             ? "\(scheme)://\(defaults.endpoint)"
             : (host.contains("://") ? host : "\(scheme)://\(host)")
-        let col = params["collection"] ?? params["className"] ?? pathParam ?? defaults.collection
+        let col = kind == .nbase
+            ? (params["collection"] ?? params["namespace"] ?? defaults.collection)
+            : (params["collection"] ?? params["className"] ?? pathParam ?? defaults.collection)
         let ns = params["namespace"] ?? (kind == .pinecone ? pathParam : nil)
         let tok = params["apiKey"] ?? params["token"]
         let tenant = params["tenant"] ?? "default_tenant"

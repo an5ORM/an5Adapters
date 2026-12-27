@@ -74,13 +74,34 @@ pub(super) fn health(client: &HttpVectorClient) -> VectorResult<Value> {
     }
 }
 
+fn scoped_path(col: &str, path: &str) -> VectorResult<String> {
+    let trimmed = col.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return Ok(path.to_string());
+    }
+    if trimmed.len() > 64 || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err(VectorProviderError {
+            provider: "nbase".into(),
+            status: None,
+            message: "NBase collection name must match [A-Za-z0-9_-]{1,64}.".into(),
+        });
+    }
+    if let Some(rest) = path.strip_prefix("/api/") {
+        if !path.starts_with("/api/collections") {
+            return Ok(format!("/api/collections/{}/{rest}", url_encode_segment(trimmed)));
+        }
+    }
+    Ok(path.to_string())
+}
+
 pub(super) fn upsert(
     client: &HttpVectorClient,
     vectors: &[VectorRecord],
-    _col: &str,
+    col: &str,
 ) -> VectorResult<usize> {
     // nbase wants a `vectors` array of uint64 ids, never a bare array or a
     // `Model:id` string.
+    let path = scoped_path(col, "/api/vectors")?;
     let payload: Vec<Value> = vectors
         .iter()
         .map(|v| {
@@ -92,7 +113,7 @@ pub(super) fn upsert(
         })
         .collect();
     let body = json!({ "vectors": payload });
-    let res = client.call("POST", "/api/vectors", Some(&body))?;
+    let res = client.call("POST", &path, Some(&body))?;
     let count = res
         .get("added")
         .or_else(|| res.get("count"))
@@ -107,10 +128,11 @@ pub(super) fn search(
     opts: &VectorSearchOptions,
     k: usize,
     metric: &str,
-    _col: &str,
+    col: &str,
 ) -> VectorResult<Vec<VectorSearchHit>> {
     // nbase 1.x reads query/metric/mode and returns `distance`;
     // vector/distanceMetric/dist were silently ignored.
+    let path = scoped_path(col, "/api/search")?;
     let mut body = json!({
         "query": vector,
         "k": k,
@@ -124,7 +146,7 @@ pub(super) fn search(
     if let Some(ref filter) = opts.filter {
         body["filters"] = filter.clone();
     }
-    let res = client.call("POST", "/api/search", Some(&body))?;
+    let res = client.call("POST", &path, Some(&body))?;
     let hits = res.get("results").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     Ok(hits
         .into_iter()
@@ -144,10 +166,11 @@ pub(super) fn search(
         .collect())
 }
 
-pub(super) fn delete(client: &HttpVectorClient, ids: &[String], _col: &str) -> VectorResult<usize> {
+pub(super) fn delete(client: &HttpVectorClient, ids: &[String], col: &str) -> VectorResult<usize> {
     for id in ids {
         let wire_id = to_nbase_id(id);
-        client.call("DELETE", &format!("/api/vectors/{wire_id}"), None)?;
+        let path = scoped_path(col, &format!("/api/vectors/{wire_id}"))?;
+        client.call("DELETE", &path, None)?;
     }
     Ok(ids.len())
 }

@@ -240,4 +240,37 @@ func TestAllGoVectorClients(t *testing.T) {
 	if _, err := mvErr.Search(ctx, []float64{1, 0}, nil); err == nil || !strings.Contains(err.Error(), "code 100") {
 		t.Fatalf("milvus non-zero code search should return error, got %v", err)
 	}
+
+	// 6. NBase scoped collection routing (?collection=docs_v2) & validation
+	nbWire := toNBaseID("Doc:2")
+	nbDoer, nbRec := stubHTTP(map[string]string{
+		"GET /health":                                      `{"status":"ok"}`,
+		"POST /api/collections/docs_v2/vectors":            `{"added":1}`,
+		"POST /api/collections/docs_v2/search":             `{"results":[{"id":1,"distance":0.05,"metadata":{"an5Id":"2","an5Model":"Doc"}}]}`,
+		"DELETE /api/collections/docs_v2/vectors/" + nbWire: `{}`,
+	})
+	nbScoped := NewNBaseClient("http://localhost:1307", "nb-tok", nbDoer)
+	nbScoped.Collection = "docs_v2"
+	if h, err := nbScoped.Health(ctx); err != nil || h["ok"] != true {
+		t.Fatalf("nbase scoped health failed: %v %v", h, err)
+	}
+	if n, err := nbScoped.Upsert(ctx, []VectorRecord{{ID: "Doc:2", Vector: []float64{1, 0}}}, nil); err != nil || n != 1 {
+		t.Fatalf("nbase scoped upsert failed: %d %v", n, err)
+	}
+	if hits, err := nbScoped.Search(ctx, []float64{1, 0}, nil); err != nil || len(hits) != 1 || hits[0].ID != "Doc:2" {
+		t.Fatalf("nbase scoped search failed: %v %v", hits, err)
+	}
+	if d, err := nbScoped.Delete(ctx, []string{"Doc:2"}, nil); err != nil || d != 1 {
+		t.Fatalf("nbase scoped delete failed: %d %v", d, err)
+	}
+	if nbRec.Reqs[0].Key != "GET /health" || nbRec.Reqs[1].Key != "POST /api/collections/docs_v2/vectors" || nbRec.Reqs[2].Key != "POST /api/collections/docs_v2/search" {
+		t.Fatalf("nbase scoped paths unexpected: %+v", nbRec.Reqs)
+	}
+	if store, err := CreateVectorStore("nbase://localhost:1307?collection=docs_v2"); err != nil || store.(*NBaseClient).Collection != "docs_v2" {
+		t.Fatalf("CreateVectorStore nbase collection unexpected: %+v %v", store, err)
+	}
+	nbScoped.Collection = "bad/name"
+	if _, err := nbScoped.Search(ctx, []float64{1, 0}, nil); err == nil || !strings.Contains(err.Error(), "collection name") {
+		t.Fatalf("expected invalid nbase collection name error, got %v", err)
+	}
 }

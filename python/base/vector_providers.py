@@ -220,6 +220,7 @@ def create_vector_store(
             url=cfg["url"],
             token=cfg.get("token") or cfg.get("apiKey"),
             method=cfg.get("method"),
+            collection=cfg.get("collection") or cfg.get("namespace"),
             timeout_ms=cfg.get("timeout_ms", 30_000),
             id_field=cfg.get("idField", "an5Id"),
             model_field=cfg.get("modelField", "an5Model"),

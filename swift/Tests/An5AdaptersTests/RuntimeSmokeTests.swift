@@ -115,6 +115,28 @@ final class RuntimeSmokeTests: XCTestCase {
         _ = try nbaseBad.search([1.0, 0.0], k: 1)
         XCTAssertTrue(nbRec.items.last?.body.contains("\"mode\":\"auto\"") == true)
 
+        let nbScRec = RecordedRequests()
+        let nbaseScoped = try HttpVectorStoreClient.fromConnectionString(
+            "nbase://localhost:1307/ignored?collection=docs_v2&token=nb-tok",
+            transport: makeTransport(nbScRec) { method, url in
+                if url.hasSuffix("/health") { return (200, "{}") }
+                if url.hasSuffix("/api/collections/docs_v2/vectors") && method == "POST" { return (200, "{\"added\":1}") }
+                if url.hasSuffix("/api/collections/docs_v2/search") {
+                    return (200, "{\"results\":[{\"id\":99,\"distance\":0.05,\"metadata\":{\"an5Id\":\"ext-2\"}}]}")
+                }
+                if method == "DELETE" && url.contains("/api/collections/docs_v2/vectors/") { return (200, "{}") }
+                return (404, "{}")
+            }
+        )
+        XCTAssertTrue(nbaseScoped.health())
+        XCTAssertEqual(try nbaseScoped.upsert([VectorRecord(id: "ext-2", vector: [1.0, 0.0])]), 1)
+        XCTAssertEqual(try nbaseScoped.search([1.0, 0.0], k: 2)[0].id, "ext-2")
+        XCTAssertEqual(try nbaseScoped.delete(["ext-2"]), 1)
+        XCTAssertThrowsError(try HttpVectorStoreClient.fromConnectionString(
+            "nbase://localhost:1307?collection=bad/name",
+            transport: makeTransport(nbScRec) { _, _ in (200, "{}") }
+        ).search([1.0, 0.0], k: 1))
+
         // 2. Qdrant (including percent-decoded path segments and blank param filtering)
         let qRec = RecordedRequests()
         let qdrant = try HttpVectorStoreClient.fromConnectionString(

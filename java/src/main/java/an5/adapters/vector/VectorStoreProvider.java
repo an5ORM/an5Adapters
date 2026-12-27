@@ -287,8 +287,10 @@ public final class VectorStoreProvider {
                 ? defaultScheme + "://" + fallbackHost
                 : (host.contains("://") ? host : defaultScheme + "://" + host);
         String defaultCol = kind == Kind.WEAVIATE ? "An5Vector" : "an5";
-        String col = params.getOrDefault("collection",
-                params.getOrDefault("className", pathParam != null && !pathParam.isEmpty() ? pathParam : defaultCol));
+        String col = kind == Kind.NBASE
+                ? params.getOrDefault("collection", params.getOrDefault("namespace", ""))
+                : params.getOrDefault("collection",
+                        params.getOrDefault("className", pathParam != null && !pathParam.isEmpty() ? pathParam : defaultCol));
         String ns = params.getOrDefault("namespace", kind == Kind.PINECONE ? pathParam : null);
         String tok = params.getOrDefault("apiKey", params.get("token"));
         long ms = 30_000L;
