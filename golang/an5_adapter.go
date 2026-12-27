@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -158,9 +159,53 @@ func (a *An5Adapter) VectorHealth(ctx context.Context) (map[string]interface{}, 
 	return a.VectorStore.Health(ctx)
 }
 
+func (a *An5Adapter) requireRelationalDB() error {
+	if a.VectorStoreOnly || a.DB == nil {
+		return fmt.Errorf("adapter is configured in vector-only mode and has no relational database connection")
+	}
+	return nil
+}
+
+func (a *An5Adapter) searchVectorStoreOnly(ctx context.Context, targetVector []float64, take int, distanceMetric, collection, namespace string) ([]map[string]interface{}, error) {
+	if a.VectorStore == nil {
+		return nil, fmt.Errorf("no vector store configured on this adapter")
+	}
+	if take <= 0 {
+		take = 10
+	}
+	if distanceMetric == "" {
+		distanceMetric = "cosine"
+	}
+	includeMeta := true
+	hits, err := a.VectorStore.Search(ctx, targetVector, &vector.SearchOptions{
+		K:               take,
+		DistanceMetric:  distanceMetric,
+		IncludeMetadata: &includeMeta,
+		Collection:      collection,
+		Namespace:       namespace,
+	})
+	if err != nil {
+		return nil, err
+	}
+	results := make([]map[string]interface{}, 0, len(hits))
+	for _, h := range hits {
+		row := make(map[string]interface{}, len(h.Metadata)+2)
+		for k, v := range h.Metadata {
+			row[k] = v
+		}
+		row["id"] = h.ID
+		row["distance"] = h.Distance
+		results = append(results, row)
+	}
+	return results, nil
+}
+
 // Connect validates the database connection (ping).
 func (a *An5Adapter) Connect(ctx context.Context) error {
-	if a.VectorStoreOnly && a.VectorStore != nil {
+	if a.VectorStoreOnly || a.DB == nil {
+		if a.VectorStore == nil {
+			return fmt.Errorf("no vector store or relational database configured")
+		}
 		_, err := a.VectorStore.Health(ctx)
 		return err
 	}
@@ -177,6 +222,9 @@ func (a *An5Adapter) Disconnect() error {
 
 // QueryRaw executes a SELECT query and returns rows as maps.
 func (a *An5Adapter) QueryRaw(ctx context.Context, query string, args ...interface{}) ([]map[string]interface{}, error) {
+	if err := a.requireRelationalDB(); err != nil {
+		return nil, err
+	}
 	rows, err := a.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -215,6 +263,9 @@ func (a *An5Adapter) QueryRaw(ctx context.Context, query string, args ...interfa
 
 // ExecuteRaw executes an INSERT, UPDATE, or DELETE query and returns affected rows count.
 func (a *An5Adapter) ExecuteRaw(ctx context.Context, query string, args ...interface{}) (int64, error) {
+	if err := a.requireRelationalDB(); err != nil {
+		return 0, err
+	}
 	res, err := a.DB.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
@@ -224,6 +275,9 @@ func (a *An5Adapter) ExecuteRaw(ctx context.Context, query string, args ...inter
 
 // Transaction executes a function within a database transaction.
 func (a *An5Adapter) Transaction(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	if err := a.requireRelationalDB(); err != nil {
+		return err
+	}
 	tx, err := a.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -244,6 +298,9 @@ func (a *An5Adapter) Transaction(ctx context.Context, fn func(tx *sql.Tx) error)
 
 // VectorSearch ranks rows by vector distance using native SQL execution with in-memory fallback.
 func (a *An5Adapter) VectorSearch(ctx context.Context, tableName string, targetVector []float64, take int, whereClause string, vectorField string, distanceMetric string, args ...interface{}) ([]map[string]interface{}, error) {
+	if a.VectorStoreOnly || a.DB == nil {
+		return a.searchVectorStoreOnly(ctx, targetVector, take, distanceMetric, "", "")
+	}
 	if vectorField == "" {
 		vectorField = "embedding"
 	}

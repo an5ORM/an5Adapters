@@ -1,16 +1,20 @@
 package an5adapters_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
 
 	an5adapters "an5adapters"
 	"an5adapters/base"
+	"an5adapters/vector"
 )
 
 type recordedQuery struct {
@@ -935,3 +939,191 @@ func TestWriteParityProjectionsSkipDuplicatesAndStringIdTypes(t *testing.T) {
 type contextError string
 
 func (e contextError) Error() string { return string(e) }
+
+type vectorStubCall struct {
+	method string
+	uri    string
+	body   map[string]interface{}
+}
+
+type vectorMockHTTP struct {
+	calls   []vectorStubCall
+	handler func(req *http.Request, body map[string]interface{}) (int, string)
+}
+
+func (m *vectorMockHTTP) Do(req *http.Request) (*http.Response, error) {
+	var body map[string]interface{}
+	if req.Body != nil {
+		raw, _ := io.ReadAll(req.Body)
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &body)
+		}
+	}
+	m.calls = append(m.calls, vectorStubCall{method: req.Method, uri: req.URL.RequestURI(), body: body})
+	status, payload := m.handler(req, body)
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(bytes.NewBufferString(payload)),
+	}, nil
+}
+
+func TestVectorStoreIntegrationOnlySidecarAndFallback(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Vector-only adapter (nil *sql.DB): Connect/VectorSearch succeed without panicking,
+	//    while relational-only calls fail cleanly instead of dereferencing a nil DB.
+	onlyHTTP := &vectorMockHTTP{
+		handler: func(req *http.Request, body map[string]interface{}) (int, string) {
+			switch req.URL.RequestURI() {
+			case "/health":
+				return 200, `{"status":"ok"}`
+			case "/api/search", "/api/collections/docs_only/search":
+				return 200, `{"results":[{"id":42,"distance":0.12,"metadata":{"an5Id":"d42","an5Model":"Document","title":"Guide"}}]}`
+			default:
+				return 404, `{"error":"unexpected route"}`
+			}
+		},
+	}
+	onlyStore := vector.NewNBaseClient("http://localhost:1307", "", onlyHTTP)
+	onlyAdapter := &an5adapters.An5Adapter{
+		Dialect:         an5adapters.DialectSqlite,
+		VectorStore:     onlyStore,
+		VectorStoreOnly: true,
+	}
+	if err := onlyAdapter.Connect(ctx); err != nil {
+		t.Fatalf("VectorStoreOnly Connect failed: %v", err)
+	}
+	if _, err := onlyAdapter.QueryRaw(ctx, "SELECT 1"); err == nil {
+		t.Fatalf("expected QueryRaw on vector-only adapter to fail cleanly")
+	}
+	if _, err := onlyAdapter.ExecuteRaw(ctx, "DELETE FROM docs"); err == nil {
+		t.Fatalf("expected ExecuteRaw on vector-only adapter to fail cleanly")
+	}
+	if err := onlyAdapter.Transaction(ctx, func(_ *sql.Tx) error { return nil }); err == nil {
+		t.Fatalf("expected Transaction on vector-only adapter to fail cleanly")
+	}
+	if _, err := onlyAdapter.Table("Document").IndexVectors(ctx, nil); err == nil {
+		t.Fatalf("expected IndexVectors on vector-only adapter to fail cleanly")
+	}
+
+	onlyHits, err := onlyAdapter.Table("Document").VectorSearch(ctx, &an5adapters.VectorSearchArgs{
+		Vector:     []float64{1, 0, 0},
+		Take:       3,
+		Collection: "docs_only",
+	})
+	if err != nil {
+		t.Fatalf("VectorStoreOnly VectorSearch failed: %v", err)
+	}
+	if len(onlyHits) != 1 || onlyHits[0]["id"] != "Document:d42" || onlyHits[0]["title"] != "Guide" || onlyHits[0]["distance"] != 0.12 {
+		t.Fatalf("unexpected VectorStoreOnly hits: %#v", onlyHits)
+	}
+
+	// Direct An5Adapter.VectorSearch must also avoid nil-DB panics in VectorStoreOnly mode.
+	directHits, err := onlyAdapter.VectorSearch(ctx, "Document", []float64{1, 0, 0}, 2, "", "embedding", "cosine")
+	if err != nil {
+		t.Fatalf("direct VectorStoreOnly VectorSearch error: %v", err)
+	}
+	if len(directHits) != 1 {
+		t.Fatalf("expected 1 direct hit on vector-only adapter, got %#v", directHits)
+	}
+
+	// 2. Sidecar relational DB + attached VectorStore: IndexVectors & hydrated VectorSearch.
+	base.SetAdapterMetadata(base.AdapterMetadata{
+		ModelToTable: map[string]string{"Document": "documents"},
+		ModelFields: map[string]interface{}{
+			"Document": map[string]interface{}{
+				"id":        map[string]interface{}{"ts": "string", "sql": "TEXT", "isId": true},
+				"title":     map[string]interface{}{"ts": "string", "sql": "TEXT"},
+				"embedding": map[string]interface{}{"ts": "number[] | string", "sql": "VECTOR(3)"},
+			},
+		},
+	})
+	defer base.SetAdapterMetadata(base.AdapterMetadata{})
+
+	sidecarAdapter, st := openMockAdapter(t, "vector-sidecar", "sqlite:vector-sidecar.db", nil)
+	defer sidecarAdapter.Disconnect()
+	embA := base.EncodeVector([]float64{1, 0, 0})
+	embB := base.EncodeVector([]float64{0, 1, 0})
+	st.queryFn = func(query string, args []driver.NamedValue) ([]string, [][]driver.Value) {
+		if strings.Contains(query, "WHERE") && strings.Contains(query, "IN (") {
+			// Intentionally return d1 before d2 to verify VectorSearch restores vector rank order [d2, d1].
+			return []string{"id", "title", "embedding"}, [][]driver.Value{
+				{"d1", "Doc One", embA},
+				{"d2", "Doc Two", embB},
+			}
+		}
+		return []string{"id", "title", "embedding"}, [][]driver.Value{
+			{"d1", "Doc One", embA},
+			{"d2", "Doc Two", embB},
+		}
+	}
+
+	sidecarFail := false
+	sidecarHTTP := &vectorMockHTTP{
+		handler: func(req *http.Request, body map[string]interface{}) (int, string) {
+			if sidecarFail {
+				return 503, `{"error":"nbase temporarily unavailable"}`
+			}
+			switch req.URL.RequestURI() {
+			case "/api/collections/docs_col/vectors":
+				return 200, `{"added":1}`
+			case "/api/collections/docs_col/search":
+				return 200, `{"results":[{"id":2,"distance":0.05,"metadata":{"an5Id":"d2","an5Model":"Document"}},{"id":1,"distance":0.25,"metadata":{"an5Id":"d1","an5Model":"Document"}}]}`
+			default:
+				return 404, `{"error":"unexpected route"}`
+			}
+		},
+	}
+	sidecarStore := vector.NewNBaseClient("http://localhost:1307", "", sidecarHTTP)
+	sidecarAdapter.SetVectorStore(sidecarStore)
+
+	idxRes, err := sidecarAdapter.Table("Document").IndexVectors(ctx, &an5adapters.IndexVectorsArgs{
+		VectorField: "embedding",
+		BatchSize:   1,
+		Collection:  "docs_col",
+	})
+	if err != nil {
+		t.Fatalf("IndexVectors failed: %v", err)
+	}
+	if idxRes["indexed"] != 2 {
+		t.Fatalf("expected 2 indexed vectors across 2 batches, got %#v", idxRes)
+	}
+	if len(sidecarHTTP.calls) != 2 || sidecarHTTP.calls[0].uri != "/api/collections/docs_col/vectors" {
+		t.Fatalf("unexpected IndexVectors HTTP calls: %#v", sidecarHTTP.calls)
+	}
+
+	sidecarHits, err := sidecarAdapter.Table("Document").VectorSearch(ctx, &an5adapters.VectorSearchArgs{
+		Vector:     []float64{0, 1, 0},
+		Take:       2,
+		Collection: "docs_col",
+	})
+	if err != nil {
+		t.Fatalf("sidecar VectorSearch failed: %v", err)
+	}
+	if len(sidecarHits) != 2 || sidecarHits[0]["id"] != "d2" || sidecarHits[1]["id"] != "d1" {
+		t.Fatalf("expected vector rank order [d2, d1], got %#v", sidecarHits)
+	}
+	if sidecarHits[0]["distance"] != 0.05 || sidecarHits[0]["title"] != "Doc Two" {
+		t.Fatalf("expected hydrated row fields and distance on first hit: %#v", sidecarHits[0])
+	}
+	if vec, ok := sidecarHits[0]["embedding"].([]float64); !ok || len(vec) != 3 || vec[1] != 1 {
+		t.Fatalf("expected decoded embedding vector on hydrated hit: %#v", sidecarHits[0]["embedding"])
+	}
+
+	// 3. VectorProviderError fallback: if external store fails, sidecar falls back to SQL/in-memory ranking.
+	sidecarFail = true
+	fallbackHits, err := sidecarAdapter.Table("Document").VectorSearch(ctx, &an5adapters.VectorSearchArgs{
+		Vector:         []float64{1, 0, 0},
+		Take:           1,
+		VectorField:    "embedding",
+		DistanceMetric: "cosine",
+		Collection:     "docs_col",
+	})
+	if err != nil {
+		t.Fatalf("fallback VectorSearch failed: %v", err)
+	}
+	if len(fallbackHits) != 1 || fallbackHits[0]["id"] != "d1" {
+		t.Fatalf("expected SQL/in-memory fallback to rank d1 closest to [1,0,0], got %#v", fallbackHits)
+	}
+}

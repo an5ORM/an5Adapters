@@ -5,11 +5,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"an5adapters/base"
+	"an5adapters/vector"
 )
 
 // TableClient provides table-scoped CRUD, aggregate, and vector search operations for dynamic map rows.
@@ -163,6 +166,18 @@ type VectorSearchArgs struct {
 	Where          interface{}
 	VectorField    string
 	DistanceMetric string
+	Collection     string
+	Namespace      string
+}
+
+// IndexVectorsArgs configures an IndexVectors batch indexing run into the attached VectorStore.
+type IndexVectorsArgs struct {
+	VectorField string
+	Where       interface{}
+	Take        int
+	BatchSize   int
+	Collection  string
+	Namespace   string
 }
 
 func (t *TableClient) quotedTable() string {
@@ -1330,7 +1345,201 @@ func (t *TableClient) GroupBy(ctx context.Context, args *GroupByArgs) ([]map[str
 	return reshaped, nil
 }
 
-// VectorSearch ranks table rows by vector distance using native SQL or fallback.
+func resolveRowFieldValue(row map[string]interface{}, field string) (interface{}, bool) {
+	if v, ok := row[field]; ok {
+		return v, true
+	}
+	for k, v := range row {
+		if strings.EqualFold(k, field) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+// IndexVectors reads vector columns from the relational table and upserts them into the attached VectorStore.
+func (t *TableClient) IndexVectors(ctx context.Context, args *IndexVectorsArgs) (map[string]int, error) {
+	if t.Adapter.VectorStore == nil {
+		return nil, fmt.Errorf("no vector store configured on this adapter")
+	}
+	if err := t.Adapter.requireRelationalDB(); err != nil {
+		return nil, fmt.Errorf("index_vectors requires a relational database, but this adapter is vector-only")
+	}
+	if args == nil {
+		args = &IndexVectorsArgs{}
+	}
+	vectorField := args.VectorField
+	if vectorField == "" {
+		vectorField = "embedding"
+	}
+	batchSize := args.BatchSize
+	if batchSize <= 0 {
+		batchSize = 200
+	}
+	pk, _ := base.ResolveIdField(t.TableName)
+	if pk == "" {
+		pk = "id"
+	}
+	rows, err := t.FindMany(ctx, &FindManyArgs{
+		Where: args.Where,
+		Take:  args.Take,
+	})
+	if err != nil {
+		return nil, err
+	}
+	indexed := 0
+	for start := 0; start < len(rows); start += batchSize {
+		end := start + batchSize
+		if end > len(rows) {
+			end = len(rows)
+		}
+		records := make([]vector.VectorRecord, 0, end-start)
+		for _, row := range rows[start:end] {
+			rawVec, ok := resolveRowFieldValue(row, vectorField)
+			if !ok || rawVec == nil {
+				continue
+			}
+			vec := base.DecodeVector(rawVec)
+			if len(vec) == 0 {
+				continue
+			}
+			rawID, hasID := resolveRowFieldValue(row, pk)
+			if !hasID || rawID == nil {
+				continue
+			}
+			rid := fmt.Sprint(rawID)
+			if rid == "" {
+				continue
+			}
+			records = append(records, vector.VectorRecord{
+				ID:     fmt.Sprintf("%s:%s", t.TableName, rid),
+				Vector: vec,
+				Metadata: map[string]interface{}{
+					t.Adapter.VectorStore.IDField():    rid,
+					t.Adapter.VectorStore.ModelField(): t.TableName,
+				},
+			})
+		}
+		if len(records) > 0 {
+			count, err := t.Adapter.VectorStore.Upsert(ctx, records, &vector.UpsertOptions{
+				Collection: args.Collection,
+				Namespace:  args.Namespace,
+			})
+			if err != nil {
+				return nil, err
+			}
+			indexed += count
+		}
+	}
+	return map[string]int{"indexed": indexed}, nil
+}
+
+func (t *TableClient) searchViaVectorStore(
+	ctx context.Context,
+	store vector.VectorStoreProvider,
+	targetVector []float64,
+	take int,
+	distanceMetric string,
+	collection string,
+	namespace string,
+) ([]map[string]interface{}, error) {
+	includeMeta := true
+	hits, err := store.Search(ctx, targetVector, &vector.SearchOptions{
+		K:               take,
+		DistanceMetric:  distanceMetric,
+		IncludeMetadata: &includeMeta,
+		Collection:      collection,
+		Namespace:       namespace,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make([]string, 0, len(hits))
+	distances := make(map[string]float64, len(hits))
+	for _, h := range hits {
+		var rid string
+		if h.Metadata != nil {
+			if rawID, ok := h.Metadata[store.IDField()]; ok && rawID != nil {
+				rid = fmt.Sprint(rawID)
+			}
+		}
+		if rid == "" {
+			if idx := strings.Index(h.ID, ":"); idx >= 0 {
+				rid = h.ID[idx+1:]
+			} else {
+				rid = h.ID
+			}
+		}
+		if rid == "" {
+			continue
+		}
+		if _, seen := distances[rid]; !seen {
+			ids = append(ids, rid)
+			distances[rid] = h.Distance
+		}
+	}
+	if len(ids) == 0 {
+		return []map[string]interface{}{}, nil
+	}
+
+	pk, idType := base.ResolveIdField(t.TableName)
+	if pk == "" {
+		pk = "id"
+	}
+	parseNumericID := idType != "" && !isStringIdType(idType)
+	phs := make([]string, len(ids))
+	queryArgs := make([]interface{}, len(ids))
+	for i, rid := range ids {
+		phs[i] = placeholder(t.Adapter.Dialect, i+1)
+		if parseNumericID {
+			if numID, parseErr := strconv.ParseInt(rid, 10, 64); parseErr == nil {
+				queryArgs[i] = numID
+				continue
+			}
+		}
+		queryArgs[i] = rid
+	}
+
+	sqlQuery := fmt.Sprintf(
+		"SELECT * FROM %s%s WHERE %s IN (%s)",
+		t.quotedTable(),
+		t.nolock(),
+		base.QuoteIdentifier(pk, t.Adapter.Dialect),
+		strings.Join(phs, ", "),
+	)
+	rows, err := t.Adapter.QueryRaw(ctx, sqlQuery, queryArgs...)
+	if err != nil {
+		return nil, err
+	}
+
+	byKey := make(map[string]map[string]interface{}, len(rows))
+	for _, row := range rows {
+		if rawID, ok := resolveRowFieldValue(row, pk); ok && rawID != nil {
+			byKey[fmt.Sprint(rawID)] = row
+		}
+	}
+
+	hydrated := make([]map[string]interface{}, 0, len(ids))
+	for _, rid := range ids {
+		row, ok := byKey[rid]
+		if !ok {
+			continue
+		}
+		copied := make(map[string]interface{}, len(row)+1)
+		for k, v := range row {
+			copied[k] = v
+		}
+		copied["distance"] = distances[rid]
+		hydrated = append(hydrated, copied)
+		if len(hydrated) >= take {
+			break
+		}
+	}
+	return t.decodeVectorRows(hydrated), nil
+}
+
+// VectorSearch ranks table rows by vector distance using an attached VectorStore, native SQL, or in-memory fallback.
 func (t *TableClient) VectorSearch(ctx context.Context, args *VectorSearchArgs) ([]map[string]interface{}, error) {
 	if args == nil {
 		args = &VectorSearchArgs{}
@@ -1347,6 +1556,24 @@ func (t *TableClient) VectorSearch(ctx context.Context, args *VectorSearchArgs) 
 	if distanceMetric == "" {
 		distanceMetric = "cosine"
 	}
+
+	if store := t.Adapter.VectorStore; store != nil {
+		if t.Adapter.VectorStoreOnly || t.Adapter.DB == nil {
+			return t.Adapter.searchVectorStoreOnly(ctx, args.Vector, take, distanceMetric, args.Collection, args.Namespace)
+		}
+		hydrated, err := t.searchViaVectorStore(ctx, store, args.Vector, take, distanceMetric, args.Collection, args.Namespace)
+		if err == nil {
+			return hydrated, nil
+		}
+		var vpErr *vector.VectorProviderError
+		if !errors.As(err, &vpErr) {
+			return nil, err
+		}
+	}
+	if err := t.Adapter.requireRelationalDB(); err != nil {
+		return nil, err
+	}
+
 	whereCond, queryArgs, err := t.buildWhereE(args.Where)
 	if err != nil {
 		return nil, err
