@@ -1,5 +1,6 @@
 package an5.adapters
 
+import an5.adapters.vector.VectorStoreProvider
 import java.util.UUID
 
 /**
@@ -26,8 +27,27 @@ class An5 internal constructor(
     /** Opens a runtime for a connection string. */
     constructor(connectionString: String) : this(an5.adapters.An5Adapter(connectionString))
 
+    /** Opens a vector-only runtime from a pre-configured [VectorStoreProvider]. */
+    @JvmOverloads
+    constructor(
+        store: VectorStoreProvider,
+        connectionString: String = store.getEndpoint(),
+    ) : this(an5.adapters.An5Adapter(store, connectionString))
+
     /** The dialect the connection string points at. */
     val dialect: Dialect get() = delegate.dialect()
+
+    /** The attached external vector store provider, if any. */
+    val vectorStore: VectorStoreProvider? get() = delegate.vectorStore()
+
+    /** True when configured with a vector-only connection string and no SQL engine. */
+    val isVectorStoreOnly: Boolean get() = delegate.isVectorStoreOnly()
+
+    /** Attaches or replaces the external vector store for sidecar search and indexing. */
+    fun setVectorStore(store: VectorStoreProvider?) = delegate.setVectorStore(store)
+
+    /** Checks the health of the attached external vector store. */
+    fun vectorHealth(): Map<String, Any?> = delegate.vectorHealth()
 
     /** The table client for a model. */
     fun table(model: String): TableClient = TableClient(delegate, model)

@@ -29,6 +29,7 @@ object An5Smoke {
             sqliteVectorSearch()
             nbaseIds()
             vectorProvidersOffline()
+            vectorStoreAdapterIntegration()
         }
         liveDatabases(liveOnly)
 
@@ -188,6 +189,86 @@ object An5Smoke {
         val milvusNestedOk = VectorProviders.connect("milvus://m.local/docs") { _, _, _, _, _ -> "{\"code\":0,\"data\":[{\"id\":\"m1\",\"code\":500}]}" }
         check("kotlin milvus nested metadata code ignored") {
             milvusNestedOk.searchRaw(listOf(1.0, 0.0), 1, "cosine").indexOf("\"id\":\"m1\"") >= 0
+        }
+        val nbaseCustom = VectorProviders.connect("nbase://n.local?collection=docs_v2&idField=docKey&modelField=docType") { _, url, _, _, _ ->
+            if (url.indexOf("/search") >= 0) "{\"results\":[{\"id\":1,\"distance\":0.02,\"metadata\":{\"docKey\":\"42\",\"docType\":\"Article\"}}]}"
+            else "{\"added\":1}"
+        }
+        check("kotlin nbase custom idField search resolves logical id") {
+            nbaseCustom.search(listOf(1.0, 0.0), 1, "cosine", "alt_docs", null).firstOrNull()?.id == "Article:42"
+        }
+    }
+
+    private fun vectorStoreAdapterIntegration() {
+        val mockStore = VectorProviders.connect("nbase://mock:1307?collection=docs_v2") { _, url, _, _, _ ->
+            when {
+                url.indexOf("/health") >= 0 -> "{\"status\":\"ok\"}"
+                url.indexOf("/search") >= 0 -> "{\"results\":[{\"id\":\"Doc:99\",\"distance\":0.03,\"metadata\":{\"an5Id\":\"99\",\"title\":\"Remote only\"}}]}"
+                else -> "{\"added\":1}"
+            }
+        }
+        val vecOnly = An5(mockStore, "nbase://mock:1307?collection=docs_v2")
+        vecOnly.use {
+            check("kotlin vector-only flag") { it.isVectorStoreOnly }
+            check("kotlin vector-only health") { it.vectorHealth()["ok"] == true }
+            check("kotlin vector-only queryRaw guard") {
+                runCatching { it.queryRaw("SELECT 1") }.exceptionOrNull() is IllegalStateException
+            }
+            check("kotlin vector-only indexVectors guard") {
+                runCatching { it.table("Document").indexVectors() }.exceptionOrNull() is IllegalStateException
+            }
+            val onlyHits = it.table("Document").vectorSearch(doubleArrayOf(1.0, 0.0, 0.0), take = 5)
+            check("kotlin vector-only search result") { onlyHits.size == 1 && onlyHits.first().string("title") == "Remote only" }
+        }
+
+        var failSearch = false
+        val urls = mutableListOf<String>()
+        val sidecarProvider = VectorProviders.connect("nbase://mock:1307?collection=default_col") { method, url, _, _, _ ->
+            urls.add("$method $url")
+            if (url.indexOf("/search") >= 0) {
+                if (failSearch) throw java.io.IOException("simulated outage")
+                "{\"results\":[{\"id\":\"1\",\"distance\":0.01,\"metadata\":{\"an5Id\":\"d2\",\"an5Model\":\"Document\"}},{\"id\":\"2\",\"distance\":0.04,\"metadata\":{\"an5Id\":\"d3\",\"an5Model\":\"Document\"}}]}"
+            } else {
+                "{\"added\":2}"
+            }
+        }
+        an5.adapters.base.Metadata.setAdapterMetadata(blobMetadata())
+        val sidecar = An5(":memory:")
+        sidecar.use {
+            it.executeRaw("CREATE TABLE documents (id TEXT PRIMARY KEY, title TEXT, embedding BLOB)")
+            for ((id, vec) in listOf(
+                "d1" to doubleArrayOf(1.0, 0.0, 0.0),
+                "d2" to doubleArrayOf(0.8, 0.2, 0.0),
+                "d3" to doubleArrayOf(0.0, 1.0, 0.0),
+            )) {
+                it.executeRaw(
+                    "INSERT INTO documents (id, title, embedding) VALUES (?, ?, ?)",
+                    id, id, an5.adapters.base.SqliteVectors.encodeVector(vec),
+                )
+            }
+            it.executeRaw(
+                "INSERT INTO documents (id, title, embedding) VALUES ('d4', 'd4', ?)",
+                an5.adapters.base.SqliteVectors.encodeVector(doubleArrayOf(1.0, 0.0, 0.0, 1.0)),
+            )
+
+            it.setVectorStore(sidecarProvider)
+            val docs = it.table("Document")
+            val indexed = docs.indexVectors(batchSize = 2, collection = "docs_v2")
+            check("kotlin sidecar indexVectors count") { indexed == 4 }
+            check("kotlin sidecar indexVectors batched to docs_v2") {
+                urls.count { u -> u.indexOf("/api/collections/docs_v2/vectors") >= 0 } == 2
+            }
+            val sidecarHits = docs.vectorSearch(doubleArrayOf(1.0, 0.0, 0.0), take = 2, collection = "docs_v2")
+            check("kotlin sidecar vectorSearch preserves rank order") {
+                sidecarHits.joinToString(",") { r -> r.string("title").orEmpty() } == "d2,d3"
+            }
+            check("kotlin sidecar vectorSearch decodes BLOBs") { sidecarHits.first()["embedding"] is DoubleArray }
+
+            failSearch = true
+            val fallbackHits = docs.vectorSearch(doubleArrayOf(1.0, 0.0, 0.0), take = 3)
+            check("kotlin sidecar vectorSearch falls back to SQLite on outage") {
+                fallbackHits.joinToString(",") { r -> r.string("title").orEmpty() } == "d1,d2,d3"
+            }
         }
     }
 

@@ -133,8 +133,21 @@ class TableClient internal constructor(
     // ─── Vector search ────────────────────────────────────────────────────────────
 
     /**
-     * The rows nearest [vector], by the database's own vector functions where it has
-     * them and in memory where it does not.
+     * Upserts non-null vectors from matching relational rows into the attached external vector store.
+     */
+    @JvmOverloads
+    fun indexVectors(
+        vectorField: String = "embedding",
+        where: Where? = null,
+        take: Int? = null,
+        batchSize: Int = 200,
+        collection: String? = null,
+        namespace: String? = null,
+    ): Int = delegate.indexVectors(vectorField, where?.toJavaWhere(), take, batchSize, collection, namespace)
+
+    /**
+     * The rows nearest [vector], routing through an attached external vector store when present,
+     * native vector SQL where supported, and in-memory fallback otherwise.
      */
     @JvmOverloads
     fun vectorSearch(
@@ -143,7 +156,17 @@ class TableClient internal constructor(
         where: Where? = null,
         vectorField: String = "embedding",
         metric: DistanceMetric = DistanceMetric.COSINE,
-    ): List<Row> = delegate.vectorSearch(vector, take, where?.toJavaWhere(), vectorField, metric.sql)
+        collection: String? = null,
+        namespace: String? = null,
+    ): List<Row> = delegate.vectorSearch(
+        vector,
+        take,
+        where?.toJavaWhere(),
+        vectorField,
+        metric.sql,
+        collection,
+        namespace,
+    )
 
     override fun toString(): String = "TableClient($model)"
 }
@@ -200,7 +223,17 @@ class ViewClient internal constructor(
         where: Where? = null,
         vectorField: String = "embedding",
         metric: DistanceMetric = DistanceMetric.COSINE,
-    ): List<Row> = delegate.vectorSearch(vector, take, where?.toJavaWhere(), vectorField, metric.sql)
+        collection: String? = null,
+        namespace: String? = null,
+    ): List<Row> = delegate.vectorSearch(
+        vector,
+        take,
+        where?.toJavaWhere(),
+        vectorField,
+        metric.sql,
+        collection,
+        namespace,
+    )
 
     fun create(data: Data): Row = delegate.create(data.toJavaData())
 

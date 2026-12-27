@@ -7,6 +7,8 @@ import an5.adapters.base.RelationDef;
 import an5.adapters.base.SqlBuilder;
 import an5.adapters.base.SqliteVectors;
 import an5.adapters.base.Vectors;
+import an5.adapters.vector.VectorStoreProvider;
+import java.io.IOException;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -754,19 +756,217 @@ public class An5TableClient {
 
   // ─── Vector search ──────────────────────────────────────────────────────────────
 
+  /** Indexes non-null relational vector rows into the attached external vector store. */
+  public int indexVectors() throws SQLException, IOException, InterruptedException {
+    return indexVectors("embedding", null, null, null, null, null);
+  }
+
+  /** Indexes matching relational vector rows into the attached external vector store in batches. */
+  public int indexVectors(
+      String vectorField,
+      Map<String, Object> where,
+      Integer take,
+      Integer batchSize,
+      String collection,
+      String namespace)
+      throws SQLException, IOException, InterruptedException {
+    VectorStoreProvider store = adapter.vectorStore();
+    if (store == null) {
+      throw new IllegalStateException("No vector store configured on this adapter.");
+    }
+    if (!adapter.hasRelationalEngine()) {
+      throw new IllegalStateException(
+          "indexVectors requires a relational database, but this adapter is vector-only.");
+    }
+    String field = (vectorField == null || vectorField.trim().isEmpty())
+        ? "embedding"
+        : vectorField.trim();
+    int chunk = (batchSize != null && batchSize.intValue() > 0) ? batchSize.intValue() : 200;
+    FieldMeta idFieldMeta = resolveIdField(fields());
+    String pk = (idFieldMeta != null && idFieldMeta.name != null && !idFieldMeta.name.isEmpty())
+        ? idFieldMeta.name
+        : "id";
+    String colOverride = (collection != null && !collection.trim().isEmpty())
+        ? collection.trim()
+        : (namespace != null && !namespace.trim().isEmpty() ? namespace.trim() : null);
+
+    An5Query q = new An5Query().where(where);
+    if (take != null && take.intValue() > 0) {
+      q.take(take.intValue());
+    }
+    List<Map<String, Object>> rows = findMany(q);
+    int indexed = 0;
+    for (int start = 0; start < rows.size(); start += chunk) {
+      int end = Math.min(rows.size(), start + chunk);
+      List<VectorStoreProvider.VectorRecord> batch = new ArrayList<VectorStoreProvider.VectorRecord>();
+      for (int i = start; i < end; i++) {
+        Map<String, Object> row = rows.get(i);
+        Object rawVec = row.get(field);
+        if (rawVec == null) continue;
+        double[] decoded = SqliteVectors.decodeVector(rawVec, 0);
+        if (decoded == null || decoded.length == 0) continue;
+        Object rawId = row.get(pk);
+        if (rawId == null) continue;
+        String rid = String.valueOf(rawId);
+        if (rid.isEmpty()) continue;
+        List<Double> vecList = new ArrayList<Double>(decoded.length);
+        for (double v : decoded) {
+          vecList.add(Double.valueOf(v));
+        }
+        Map<String, Object> meta = new LinkedHashMap<String, Object>();
+        meta.put(store.idField(), rid);
+        meta.put(store.modelField(), modelName);
+        batch.add(new VectorStoreProvider.VectorRecord(modelName + ":" + rid, vecList, meta));
+      }
+      if (!batch.isEmpty()) {
+        indexed += store.upsert(batch, colOverride);
+      }
+    }
+    return indexed;
+  }
+
+  private List<Map<String, Object>> searchViaVectorStore(
+      VectorStoreProvider store,
+      List<Double> queryVec,
+      int limit,
+      String metric,
+      String collection,
+      String namespace)
+      throws SQLException, IOException, InterruptedException {
+    List<VectorStoreProvider.SearchHit> hits =
+        store.search(queryVec, limit, metric, collection, namespace);
+    if (adapter.isVectorStoreOnly()) {
+      List<Map<String, Object>> out = new ArrayList<Map<String, Object>>(hits.size());
+      for (VectorStoreProvider.SearchHit hit : hits) {
+        Map<String, Object> row = new LinkedHashMap<String, Object>();
+        if (hit.metadata != null) {
+          row.putAll(hit.metadata);
+        }
+        row.put("id", hit.id);
+        row.put("distance", Double.valueOf(hit.distance));
+        out.add(row);
+      }
+      return out;
+    }
+
+    List<String> ids = new ArrayList<String>(hits.size());
+    Map<String, Double> distances = new LinkedHashMap<String, Double>(hits.size());
+    String idMetaKey = store.idField();
+    for (VectorStoreProvider.SearchHit hit : hits) {
+      String rid = "";
+      if (hit.metadata != null) {
+        Object metaId = hit.metadata.get(idMetaKey);
+        if (metaId != null) {
+          rid = String.valueOf(metaId);
+        }
+      }
+      if (rid.isEmpty() && hit.id != null) {
+        int colon = hit.id.indexOf(':');
+        rid = colon >= 0 ? hit.id.substring(colon + 1) : hit.id;
+      }
+      if (rid.isEmpty() || distances.containsKey(rid)) {
+        continue;
+      }
+      ids.add(rid);
+      distances.put(rid, Double.valueOf(hit.distance));
+    }
+    if (ids.isEmpty()) {
+      return Collections.emptyList();
+    }
+
+    FieldMeta idFieldMeta = resolveIdField(fields());
+    String pk = (idFieldMeta != null && idFieldMeta.name != null && !idFieldMeta.name.isEmpty())
+        ? idFieldMeta.name
+        : "id";
+    String declaredIdType = idFieldMeta != null
+        ? (idFieldMeta.type != null && !idFieldMeta.type.isEmpty() ? idFieldMeta.type : idFieldMeta.sqlType)
+        : null;
+    boolean parseNumeric = declaredIdType != null && !declaredIdType.isEmpty() && !isStringIdType(declaredIdType);
+
+    List<String> phs = new ArrayList<String>(ids.size());
+    List<Object> params = new ArrayList<Object>(ids.size());
+    for (String rid : ids) {
+      phs.add(dialect.placeholder());
+      if (parseNumeric) {
+        try {
+          params.add(Long.valueOf(Long.parseLong(rid)));
+          continue;
+        } catch (NumberFormatException ignored) {}
+      }
+      params.add(rid);
+    }
+
+    String sql = "SELECT * FROM " + tableSql() + nolock()
+        + " WHERE " + dialect.quoteIdentifier(pk) + " IN (" + join(phs, ", ") + ")";
+    List<Map<String, Object>> rows = adapter.exec(sql, params);
+    Map<String, Map<String, Object>> byKey = new LinkedHashMap<String, Map<String, Object>>(rows.size());
+    for (Map<String, Object> row : rows) {
+      Object rawId = row.get(pk);
+      if (rawId != null) {
+        byKey.put(String.valueOf(rawId), row);
+      }
+    }
+
+    List<Map<String, Object>> hydrated = new ArrayList<Map<String, Object>>(Math.min(ids.size(), limit));
+    for (String rid : ids) {
+      Map<String, Object> row = byKey.get(rid);
+      if (row == null) continue;
+      Map<String, Object> copy = new LinkedHashMap<String, Object>(row);
+      copy.put("distance", distances.get(rid));
+      hydrated.add(copy);
+      if (hydrated.size() >= limit) break;
+    }
+    return decodeVectorRows(hydrated);
+  }
+
   /**
-   * Nearest rows to {@code vector}, by the database's own vector functions where it has
-   * them and in memory where it does not.
-   *
-   * <p>SQLite has no vector operators at all, so it goes straight to the fallback rather
-   * than building SQL that will only throw.
+   * Nearest rows to {@code vector}, routing through an attached external {@link VectorStoreProvider}
+   * when configured, native vector SQL where supported, and in-memory fallback otherwise.
    */
   public List<Map<String, Object>> vectorSearch(
       double[] vector, Integer take, Map<String, Object> where, String vectorField, String metric)
       throws SQLException {
-    int limit = take == null ? 10 : take;
+    return vectorSearch(vector, take, where, vectorField, metric, null, null);
+  }
+
+  /**
+   * Nearest rows to {@code vector}, with optional external vector store {@code collection} and
+   * {@code namespace} overrides.
+   */
+  public List<Map<String, Object>> vectorSearch(
+      double[] vector,
+      Integer take,
+      Map<String, Object> where,
+      String vectorField,
+      String metric,
+      String collection,
+      String namespace)
+      throws SQLException {
+    int limit = (take == null || take.intValue() <= 0) ? 10 : take.intValue();
     String field = vectorField == null || vectorField.isEmpty() ? "embedding" : vectorField;
     String distanceMetric = Vectors.normalizeMetric(metric);
+
+    VectorStoreProvider store = adapter.vectorStore();
+    if (store != null) {
+      List<Double> queryVec = new ArrayList<Double>(vector != null ? vector.length : 0);
+      if (vector != null) {
+        for (double v : vector) {
+          queryVec.add(Double.valueOf(v));
+        }
+      }
+      try {
+        return searchViaVectorStore(store, queryVec, limit, distanceMetric, collection, namespace);
+      } catch (IOException e) {
+        if (adapter.isVectorStoreOnly()) {
+          throw new SQLException("Vector store search failed: " + e.getMessage(), e);
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        if (adapter.isVectorStoreOnly()) {
+          throw new SQLException("Vector store search interrupted", e);
+        }
+      }
+    }
 
     Map<String, Object> params = new LinkedHashMap<String, Object>();
     SqlBuilder.Where clause = SqlBuilder.parseWhere(where, dialect, params, "", modelName);

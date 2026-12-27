@@ -69,6 +69,7 @@ public final class An5AdaptersSmoke {
       sqliteVectorColumnRoundTrip();
       checkNBaseProtocol();
       checkAllVectorProvidersProtocol();
+      checkVectorStoreAdapterIntegration();
     }
 
     boolean requireLive = "1".equals(System.getenv("REQUIRE_LIVE_DB"));
@@ -265,6 +266,156 @@ public final class An5AdaptersSmoke {
     VectorStoreProvider milvusNestedCodeOk = VectorStoreProvider.fromConnectionString("milvus://m.local/docs",
         (m, u, h, b, t) -> "{\"code\":0,\"data\":[{\"id\":\"m1\",\"code\":500}]}");
     equals("milvus nested metadata code ignored", true, milvusNestedCodeOk.searchRaw(java.util.Arrays.asList(1.0, 0.0), 1, "cosine").contains("\"id\":\"m1\""));
+
+    // Structured search() parsing + custom idField/modelField + per-call collection override across providers
+    reqs.clear();
+    VectorStoreProvider nbCustomKeys = VectorStoreProvider.fromConnectionString(
+        "nbase://n.local?collection=docs_v2&idField=docKey&modelField=docType",
+        (m, u, h, b, t) -> {
+          reqs.add(m + " " + u);
+          return "{\"results\":[{\"id\":1,\"distance\":0.02,\"metadata\":{\"docKey\":\"42\",\"docType\":\"Article\"}}]}";
+        });
+    equals("nbase custom idField parsed", "docKey", nbCustomKeys.idField());
+    equals("nbase custom modelField parsed", "docType", nbCustomKeys.modelField());
+    List<VectorStoreProvider.SearchHit> nbStructured = nbCustomKeys.search(
+        java.util.Arrays.asList(1.0, 0.0), 2, "cosine", "alt_docs", null);
+    equals("nbase structured hit count", 1, nbStructured.size());
+    equals("nbase custom id/model resolution", "Article:42", nbStructured.get(0).id);
+    equals("nbase per-call collection override route", true, reqs.get(0).contains("/api/collections/alt_docs/search"));
+
+    VectorStoreProvider qParsed = VectorStoreProvider.fromConnectionString(
+        "qdrant://q.local/docs",
+        (m, u, h, b, t) -> "{\"result\":[{\"id\":\"q1\",\"score\":0.9,\"payload\":{\"tag\":\"ok\"}}]}");
+    List<VectorStoreProvider.SearchHit> qHits = qParsed.search(java.util.Arrays.asList(1.0, 0.0), 1, "cosine");
+    equals("qdrant structured id", "q1", qHits.get(0).id);
+    equals("qdrant structured meta", "ok", qHits.get(0).metadata.get("tag"));
+
+    VectorStoreProvider cParsed = VectorStoreProvider.fromConnectionString(
+        "chroma://c.local/docs",
+        (m, u, h, b, t) -> u.endsWith("/query")
+            ? "{\"ids\":[[\"c1\"]],\"distances\":[[0.2]],\"metadatas\":[[{\"tag\":\"alpha\"}]]}"
+            : "{\"id\":\"cid-1\"}");
+    List<VectorStoreProvider.SearchHit> cHits = cParsed.search(java.util.Arrays.asList(1.0, 0.0), 1, "cosine");
+    equals("chroma structured id", "c1", cHits.get(0).id);
+
+    VectorStoreProvider pParsed = VectorStoreProvider.fromConnectionString(
+        "pinecone://idx.pinecone.io/ns1",
+        (m, u, h, b, t) -> "{\"matches\":[{\"id\":\"p1\",\"score\":0.8,\"metadata\":{\"tag\":\"beta\"}}]}");
+    List<VectorStoreProvider.SearchHit> pHits = pParsed.search(java.util.Arrays.asList(1.0, 0.0), 1, "cosine");
+    equals("pinecone structured id", "p1", pHits.get(0).id);
+
+    VectorStoreProvider wParsed = VectorStoreProvider.fromConnectionString(
+        "weaviate://w.local/Docs",
+        (m, u, h, b, t) -> "{\"data\":{\"Get\":{\"Docs\":[{\"tag\":\"ok\",\"_additional\":{\"id\":\"w1\",\"distance\":0.05}}]}}}");
+    List<VectorStoreProvider.SearchHit> wHits = wParsed.search(java.util.Arrays.asList(1.0, 0.0), 1, "cosine");
+    equals("weaviate structured id", "w1", wHits.get(0).id);
+
+    VectorStoreProvider mParsed = VectorStoreProvider.fromConnectionString(
+        "milvus://m.local/docs",
+        (m, u, h, b, t) -> "{\"code\":0,\"data\":[{\"id\":\"m1\",\"distance\":0.11,\"tag\":\"ok\"}]}");
+    List<VectorStoreProvider.SearchHit> mHits = mParsed.search(java.util.Arrays.asList(1.0, 0.0), 1, "cosine");
+    equals("milvus structured id", "m1", mHits.get(0).id);
+  }
+
+  private static void checkVectorStoreAdapterIntegration() throws Exception {
+    System.out.println("\n[vector store adapter integration (vector-only + sidecar SQLite + fallback)]");
+    // 1. Auto-detected vector-only connection string + SQL guards
+    An5Adapter autoVec = An5Adapter.createVector("nbase://localhost:1307?collection=docs_v2");
+    try {
+      equals("auto-detected vectorStoreOnly", true, autoVec.isVectorStoreOnly());
+      equals("auto-detected hasRelationalEngine false", false, autoVec.hasRelationalEngine());
+      boolean threwQuery = false;
+      try {
+        autoVec.queryRaw("SELECT 1");
+      } catch (IllegalStateException ex) {
+        threwQuery = ex.getMessage() != null && ex.getMessage().contains("vector-only");
+      }
+      equals("vector-only queryRaw throws IllegalStateException", true, threwQuery);
+      boolean threwTx = false;
+      try {
+        autoVec.transaction(tx -> null);
+      } catch (IllegalStateException ex) {
+        threwTx = ex.getMessage() != null && ex.getMessage().contains("vector-only");
+      }
+      equals("vector-only transaction throws IllegalStateException", true, threwTx);
+      boolean threwIndex = false;
+      try {
+        autoVec.table("Document").indexVectors();
+      } catch (IllegalStateException ex) {
+        threwIndex = ex.getMessage() != null && ex.getMessage().contains("vector-only");
+      }
+      equals("vector-only indexVectors throws IllegalStateException", true, threwIndex);
+    } finally {
+      autoVec.close();
+    }
+
+    // 2. Vector-only An5Adapter backed by mock transport
+    VectorStoreProvider mockRemote = VectorStoreProvider.fromConnectionString(
+        "nbase://mock:1307?collection=docs_v2",
+        (method, url, headers, body, timeout) -> {
+          if (url.endsWith("/health")) return "{\"status\":\"ok\"}";
+          if (url.endsWith("/search")) {
+            return "{\"results\":[{\"id\":\"Doc:99\",\"distance\":0.03,\"metadata\":{\"an5Id\":\"99\",\"title\":\"Remote only\"}}]}";
+          }
+          return "{\"added\":1}";
+        });
+    An5Adapter vecOnly = new An5Adapter(mockRemote, "nbase://mock:1307?collection=docs_v2");
+    try {
+      Map<String, Object> vh = vecOnly.vectorHealth();
+      equals("vector-only vectorHealth ok", Boolean.TRUE, vh.get("ok"));
+      equals("vector-only vectorHealth provider", "nbase", vh.get("provider"));
+      List<Map<String, Object>> onlyHits =
+          vecOnly.table("Document").vectorSearch(new double[] {1.0, 0.0, 0.0}, Integer.valueOf(5), null, "embedding", "cosine");
+      equals("vector-only hits count", 1, onlyHits.size());
+      equals("vector-only hit title", "Remote only", onlyHits.get(0).get("title"));
+    } finally {
+      vecOnly.close();
+    }
+
+    // 3. Sidecar SQLite + external VectorStoreProvider: indexVectors, rank-preserving hydration, and fallback
+    final boolean[] failSearch = {false};
+    final List<String> urlsSeen = new ArrayList<String>();
+    VectorStoreProvider sidecarStore = VectorStoreProvider.fromConnectionString(
+        "nbase://mock:1307?collection=default_col",
+        (method, url, headers, body, timeout) -> {
+          urlsSeen.add(method + " " + url);
+          if (url.endsWith("/search")) {
+            if (failSearch[0]) {
+              throw new java.io.IOException("simulated HTTP 503 outage");
+            }
+            return "{\"results\":["
+                + "{\"id\":\"1\",\"distance\":0.01,\"metadata\":{\"an5Id\":\"d2\",\"an5Model\":\"Document\"}},"
+                + "{\"id\":\"2\",\"distance\":0.04,\"metadata\":{\"an5Id\":\"d3\",\"an5Model\":\"Document\"}}"
+                + "]}";
+          }
+          return "{\"added\":2}";
+        });
+    An5Adapter sidecar = openWithBlobDocuments();
+    try {
+      equals("unconfigured vectorHealth ok false", Boolean.FALSE, sidecar.vectorHealth().get("ok"));
+      sidecar.setVectorStore(sidecarStore);
+      An5TableClient docs = sidecar.table("Document");
+      int indexed = docs.indexVectors("embedding", null, null, Integer.valueOf(2), "docs_v2", null);
+      equals("sidecar indexVectors count", 4, indexed);
+      equals("sidecar indexVectors routed 2 batches to docs_v2", true,
+          urlsSeen.size() == 2
+              && urlsSeen.get(0).contains("/api/collections/docs_v2/vectors")
+              && urlsSeen.get(1).contains("/api/collections/docs_v2/vectors"));
+
+      List<Map<String, Object>> sidecarHits =
+          docs.vectorSearch(new double[] {1, 0, 0}, Integer.valueOf(2), null, "embedding", "cosine", "docs_v2", null);
+      equals("sidecar vectorSearch preserves hit rank order", "d2,d3", titles(sidecarHits));
+      equals("sidecar vectorSearch decodes BLOB vectors", true, sidecarHits.get(0).get("embedding") instanceof double[]);
+      equals("sidecar vectorSearch collection override", true,
+          urlsSeen.get(urlsSeen.size() - 1).contains("/api/collections/docs_v2/search"));
+
+      failSearch[0] = true;
+      List<Map<String, Object>> fallbackHits =
+          docs.vectorSearch(new double[] {1, 0, 0}, Integer.valueOf(3), null, "embedding", "cosine");
+      equals("sidecar vectorSearch falls back to SQLite on IO outage", "d1,d2,d3", titles(fallbackHits));
+    } finally {
+      sidecar.close();
+    }
   }
 
   private static void checkDialectDetection() {

@@ -46,12 +46,20 @@ public final class NBaseVectorProvider implements WireProvider {
 
     /** Recovers the AN5 id a search hit was written with from metadata first or legacy {@code Model:id} id. */
     public static String resolveNBaseId(String wireId, Map<String, Object> metadata) {
+        return resolveNBaseId(wireId, metadata, "an5Id", "an5Model");
+    }
+
+    /** Recovers the AN5 id a search hit was written with using custom id/model metadata keys. */
+    public static String resolveNBaseId(
+            String wireId, Map<String, Object> metadata, String idField, String modelField) {
+        String idKey = (idField != null && !idField.trim().isEmpty()) ? idField.trim() : "an5Id";
+        String modelKey = (modelField != null && !modelField.trim().isEmpty()) ? modelField.trim() : "an5Model";
         String raw = "";
         String model = "";
         if (metadata != null) {
-            Object idVal = metadata.get("an5Id");
+            Object idVal = metadata.get(idKey);
             if (idVal != null) raw = String.valueOf(idVal);
-            Object modelVal = metadata.get("an5Model");
+            Object modelVal = metadata.get(modelKey);
             if (modelVal != null) model = String.valueOf(modelVal);
         }
         if (!raw.isEmpty()) {

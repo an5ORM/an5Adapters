@@ -2,6 +2,7 @@ package an5.adapters;
 
 import an5.adapters.base.Dialect;
 import an5.adapters.base.JdbcUrls;
+import an5.adapters.vector.VectorStoreProvider;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -36,6 +37,8 @@ public class An5Adapter implements AutoCloseable {
 
   private final Dialect dialect;
   private final String connectionString;
+  private VectorStoreProvider vectorStore;
+  private final boolean vectorStoreOnly;
 
   /**
    * Pins one SQLite vector strategy instead of probing for the fastest one available:
@@ -122,7 +125,76 @@ public class An5Adapter implements AutoCloseable {
 
   public An5Adapter(String connectionString) {
     this.connectionString = connectionString;
-    this.dialect = Dialect.detect(connectionString);
+    if (VectorStoreProvider.isVectorConnectionString(connectionString)) {
+      this.vectorStore = VectorStoreProvider.fromConnectionString(connectionString);
+      this.vectorStoreOnly = true;
+      this.dialect = Dialect.SQLITE;
+    } else {
+      this.vectorStore = null;
+      this.vectorStoreOnly = false;
+      this.dialect = Dialect.detect(connectionString);
+    }
+  }
+
+  /** Creates a vector-only adapter backed by a pre-built {@link VectorStoreProvider}. */
+  public An5Adapter(VectorStoreProvider vectorStore, String connectionString) {
+    if (vectorStore == null) {
+      throw new IllegalArgumentException("vectorStore must not be null");
+    }
+    this.vectorStore = vectorStore;
+    this.vectorStoreOnly = true;
+    this.dialect = Dialect.SQLITE;
+    this.connectionString =
+        connectionString != null && !connectionString.trim().isEmpty()
+            ? connectionString
+            : vectorStore.getEndpoint();
+  }
+
+  /** Creates a vector-only adapter from an external vector DB connection string. */
+  public static An5Adapter createVector(String connectionString) {
+    return new An5Adapter(connectionString);
+  }
+
+  /** Returns the attached external vector store provider, if any. */
+  public VectorStoreProvider vectorStore() {
+    return vectorStore;
+  }
+
+  /** Attaches or replaces the external vector store provider for sidecar search and indexing. */
+  public void setVectorStore(VectorStoreProvider store) {
+    this.vectorStore = store;
+  }
+
+  /** True when configured with an external vector connection string and no SQL engine. */
+  public boolean isVectorStoreOnly() {
+    return vectorStoreOnly;
+  }
+
+  /** True when this adapter can execute SQL statements against a relational database. */
+  public boolean hasRelationalEngine() {
+    return !vectorStoreOnly;
+  }
+
+  /** Checks health of the attached external vector store. */
+  public Map<String, Object> vectorHealth() {
+    Map<String, Object> out = new LinkedHashMap<String, Object>();
+    if (vectorStore == null) {
+      out.put("ok", Boolean.FALSE);
+      out.put("error", "No vector store configured.");
+      return out;
+    }
+    boolean healthy = vectorStore.health();
+    out.put("ok", Boolean.valueOf(healthy));
+    out.put("provider", vectorStore.getKind().id());
+    out.put("endpoint", vectorStore.getEndpoint());
+    return out;
+  }
+
+  private void requireRelationalDb() {
+    if (vectorStoreOnly) {
+      throw new IllegalStateException(
+          "Adapter is configured in vector-only mode and has no relational database connection.");
+    }
   }
 
   public Dialect dialect() {
@@ -131,6 +203,7 @@ public class An5Adapter implements AutoCloseable {
 
   /** Opens and returns a fresh connection; the caller closes it. */
   public Connection connect() throws SQLException {
+    requireRelationalDb();
     String url = JdbcUrls.url(connectionString);
     String[] credentials = JdbcUrls.credentials(connectionString);
     Properties properties = JdbcUrls.properties(credentials[0], credentials[1]);
@@ -289,6 +362,7 @@ public class An5Adapter implements AutoCloseable {
    * rollback a partial save, which is the opposite of what the caller asked for.
    */
   public <T> T transaction(TransactionWork<T> work) throws SQLException {
+    requireRelationalDb();
     if (transactionConnection != null) {
       throw new IllegalStateException("Nested transaction() is not supported");
     }

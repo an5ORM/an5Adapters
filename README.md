@@ -286,9 +286,9 @@ Zero-dependency REST clients for all six vector providers (`nbase`, `qdrant`, `c
 - **Python**: `python/base/vector_providers.py` (`create_vector_store`, `create_an5_adapter("qdrant://...")`, `vector_health()`); each client lives in its own package (`python/nbase/`, `python/qdrant/`, …)
 - **Go**: `golang/vector/` (`vector.CreateVectorStore`, `NewVectorAn5Adapter`, `SetVectorStore`, `VectorHealth`, `TableClient.VectorSearch`, `TableClient.IndexVectors`); one file per provider
 - **Rust**: `rust/src/vector/` (`an5_adapters::vector::HttpVectorClient`, `An5Adapter::connect_vector`, `set_vector_store`, `vector_health`, `TableClient::vector_search`, `TableClient::index_vectors`); one module per provider
-- **Java**: `java/src/main/java/an5/adapters/vector/VectorStoreProvider.java`; clients live in `an5/adapters/{nbase,qdrant,chroma,pinecone,weaviate,milvus}/`
+- **Java**: `java/src/main/java/an5/adapters/vector/VectorStoreProvider.java` (`fromConnectionString`, `An5Adapter.createVector`, `setVectorStore`, `vectorHealth`, `An5TableClient.vectorSearch`, `indexVectors`); clients live in `an5/adapters/{nbase,qdrant,chroma,pinecone,weaviate,milvus}/`
 - **.NET**: `dotnet/Vector/VectorProviders.cs` (`HttpVectorStoreClient.FromConnectionString`, `An5Adapter.CreateVector`, `SetVectorStore`, `VectorHealthAsync`/`VectorHealth`, `AdapterTableClient<T>.VectorSearch`, `AdapterTableClient<T>.IndexVectors`); clients live in `dotnet/{NBase,Qdrant,Chroma,Pinecone,Weaviate,Milvus}/`
-- **Kotlin**: `kotlin/src/main/kotlin/an5/adapters/VectorProviders.kt` (facade over the Java clients)
+- **Kotlin**: `kotlin/src/main/kotlin/an5/adapters/VectorProviders.kt` & `An5.kt` (`vectorHealth`, `setVectorStore`, `TableClient.vectorSearch`, `TableClient.indexVectors`)
 - **Swift**: `swift/Sources/An5Adapters/Vector/`; one file per provider
 
 ---

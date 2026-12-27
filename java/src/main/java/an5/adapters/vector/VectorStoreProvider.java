@@ -139,6 +139,8 @@ public final class VectorStoreProvider {
     private final Duration timeout;
     /** NBase search mode: auto, exact or hnsw. */
     private final String method;
+    private final String idField;
+    private final String modelField;
     private final Transport transport;
     private final WireProvider wire;
 
@@ -153,7 +155,10 @@ public final class VectorStoreProvider {
             String token,
             Duration timeout,
             String method,
-            Transport transport) {
+            String idField,
+            String modelField,
+            Transport transport,
+            WireProvider existingWire) {
         this.kind = kind;
         this.endpoint = endpoint;
         this.collection = collection;
@@ -164,8 +169,10 @@ public final class VectorStoreProvider {
         this.token = token;
         this.timeout = timeout;
         this.method = method;
+        this.idField = (idField != null && !idField.trim().isEmpty()) ? idField.trim() : "an5Id";
+        this.modelField = (modelField != null && !modelField.trim().isEmpty()) ? modelField.trim() : "an5Model";
         this.transport = transport != null ? transport : DEFAULT_TRANSPORT;
-        this.wire = wireFor(kind);
+        this.wire = existingWire != null ? existingWire : wireFor(kind);
     }
 
     private static WireProvider wireFor(Kind kind) {
@@ -200,6 +207,12 @@ public final class VectorStoreProvider {
     /** Recovers the logical AN5 id a search hit was written with from metadata or wire id. */
     public static String resolveNBaseId(String wireId, Map<String, Object> metadata) {
         return NBaseVectorProvider.resolveNBaseId(wireId, metadata);
+    }
+
+    /** Recovers the logical AN5 id using custom metadata field names. */
+    public static String resolveNBaseId(
+            String wireId, Map<String, Object> metadata, String idField, String modelField) {
+        return NBaseVectorProvider.resolveNBaseId(wireId, metadata, idField, modelField);
     }
 
     public static Kind detectProvider(String connStr) {
@@ -308,7 +321,10 @@ public final class VectorStoreProvider {
                 tok,
                 Duration.ofMillis(Math.max(ms, 100L)),
                 params.get("method"),
-                transport);
+                params.get("idField"),
+                params.get("modelField"),
+                transport,
+                null);
     }
 
     public Kind getKind() { return kind; }
@@ -320,6 +336,36 @@ public final class VectorStoreProvider {
     public String database() { return database; }
     public String dbName() { return dbName; }
     public String method() { return method; }
+    public String idField() { return idField; }
+    public String modelField() { return modelField; }
+
+    /** Returns a shallow view of this client with collection/namespace overridden for a single call. */
+    public VectorStoreProvider withCollection(String collectionOverride, String namespaceOverride) {
+        String colOver = collectionOverride != null ? collectionOverride.trim() : "";
+        String nsOver = namespaceOverride != null ? namespaceOverride.trim() : "";
+        if (colOver.isEmpty() && nsOver.isEmpty()) {
+            return this;
+        }
+        String nextCol = !colOver.isEmpty()
+                ? colOver
+                : (kind == Kind.NBASE && !nsOver.isEmpty() ? nsOver : this.collection);
+        String nextNs = !nsOver.isEmpty() ? nsOver : this.namespace;
+        return new VectorStoreProvider(
+                kind,
+                endpoint,
+                nextCol,
+                nextNs,
+                tenant,
+                database,
+                dbName,
+                token,
+                timeout,
+                method,
+                idField,
+                modelField,
+                transport,
+                wire);
+    }
 
     private Map<String, String> headers() {
         Map<String, String> h = new HashMap<>();
@@ -346,8 +392,14 @@ public final class VectorStoreProvider {
     }
 
     public int upsert(List<VectorRecord> vectors) throws IOException, InterruptedException {
+        return upsert(vectors, null);
+    }
+
+    public int upsert(List<VectorRecord> vectors, String collectionOverride)
+            throws IOException, InterruptedException {
         if (vectors == null || vectors.isEmpty()) return 0;
-        return wire.upsert(this, vectors);
+        VectorStoreProvider scoped = withCollection(collectionOverride, null);
+        return scoped.wire.upsert(scoped, vectors);
     }
 
     public String searchRaw(List<Double> vector, int k) throws IOException, InterruptedException {
@@ -364,9 +416,304 @@ public final class VectorStoreProvider {
         return wire.search(this, vector, k, metric);
     }
 
+    /** Executes similarity search and parses provider results into normalized {@link SearchHit} items. */
+    public List<SearchHit> search(List<Double> vector, int k, String metric)
+            throws IOException, InterruptedException {
+        return search(vector, k, metric, null, null);
+    }
+
+    /** Executes similarity search with optional per-call collection and namespace overrides. */
+    public List<SearchHit> search(
+            List<Double> vector, int k, String metric, String collectionOverride, String namespaceOverride)
+            throws IOException, InterruptedException {
+        VectorStoreProvider scoped = withCollection(collectionOverride, namespaceOverride);
+        String effectiveMetric = (metric == null || metric.trim().isEmpty())
+                ? "cosine"
+                : metric.trim().toLowerCase(Locale.ROOT);
+        int limit = k > 0 ? k : 10;
+        String raw = scoped.wire.search(scoped, vector, limit, effectiveMetric);
+        return parseSearchHits(scoped, raw, effectiveMetric);
+    }
+
     public int delete(List<String> ids) throws IOException, InterruptedException {
+        return delete(ids, null);
+    }
+
+    public int delete(List<String> ids, String collectionOverride)
+            throws IOException, InterruptedException {
         if (ids == null || ids.isEmpty()) return 0;
-        return wire.delete(this, ids);
+        VectorStoreProvider scoped = withCollection(collectionOverride, null);
+        return scoped.wire.delete(scoped, ids);
+    }
+
+    private static List<SearchHit> parseSearchHits(
+            VectorStoreProvider scoped, String rawJson, String metric) {
+        if (rawJson == null || rawJson.trim().isEmpty()) {
+            return Collections.emptyList();
+        }
+        Object parsed = new SimpleJson(rawJson).parseValue();
+        Map<String, Object> root = asStringMap(parsed);
+        List<SearchHit> hits = new ArrayList<SearchHit>();
+        switch (scoped.kind) {
+            case NBASE: {
+                for (Object itemObj : asObjectList(root.get("results"))) {
+                    Map<String, Object> item = asStringMap(itemObj);
+                    String wireId = asIdString(item.get("id"));
+                    Map<String, Object> meta = asStringMap(item.get("metadata"));
+                    String resolved = resolveNBaseId(wireId, meta, scoped.idField, scoped.modelField);
+                    String finalId = !resolved.isEmpty() ? resolved : wireId;
+                    hits.add(new SearchHit(finalId, asDouble(item.get("distance")), meta.isEmpty() ? null : meta));
+                }
+                break;
+            }
+            case QDRANT: {
+                for (Object itemObj : asObjectList(root.get("result"))) {
+                    Map<String, Object> item = asStringMap(itemObj);
+                    String id = asIdString(item.get("id"));
+                    double dist = similarityToDistance(asDouble(item.get("score")), metric);
+                    Map<String, Object> meta = asStringMap(item.get("payload"));
+                    hits.add(new SearchHit(id, dist, meta.isEmpty() ? null : meta));
+                }
+                break;
+            }
+            case CHROMA: {
+                List<Object> idsOuter = asObjectList(root.get("ids"));
+                List<Object> distsOuter = asObjectList(root.get("distances"));
+                List<Object> metasOuter = asObjectList(root.get("metadatas"));
+                List<Object> ids = idsOuter.isEmpty() ? Collections.emptyList() : asObjectList(idsOuter.get(0));
+                List<Object> dists = distsOuter.isEmpty() ? Collections.emptyList() : asObjectList(distsOuter.get(0));
+                List<Object> metas = metasOuter.isEmpty() ? Collections.emptyList() : asObjectList(metasOuter.get(0));
+                for (int i = 0; i < ids.size(); i++) {
+                    String id = asIdString(ids.get(i));
+                    double dist = i < dists.size() ? asDouble(dists.get(i)) : 0.0;
+                    Map<String, Object> meta = i < metas.size() ? asStringMap(metas.get(i)) : Collections.emptyMap();
+                    hits.add(new SearchHit(id, dist, meta.isEmpty() ? null : meta));
+                }
+                break;
+            }
+            case PINECONE: {
+                for (Object itemObj : asObjectList(root.get("matches"))) {
+                    Map<String, Object> item = asStringMap(itemObj);
+                    String id = asIdString(item.get("id"));
+                    double dist = similarityToDistance(asDouble(item.get("score")), metric);
+                    Map<String, Object> meta = asStringMap(item.get("metadata"));
+                    hits.add(new SearchHit(id, dist, meta.isEmpty() ? null : meta));
+                }
+                break;
+            }
+            case WEAVIATE: {
+                Map<String, Object> data = asStringMap(root.get("data"));
+                Map<String, Object> getMap = asStringMap(data.get("Get"));
+                List<Object> items = asObjectList(getMap.get(scoped.collection));
+                if (items.isEmpty() && !getMap.isEmpty()) {
+                    for (Object candidate : getMap.values()) {
+                        items = asObjectList(candidate);
+                        if (!items.isEmpty()) break;
+                    }
+                }
+                for (Object itemObj : items) {
+                    Map<String, Object> item = asStringMap(itemObj);
+                    Map<String, Object> add = asStringMap(item.get("_additional"));
+                    String id = asIdString(add.get("id"));
+                    double dist = asDouble(add.get("distance"));
+                    Map<String, Object> meta = new LinkedHashMap<String, Object>(item);
+                    meta.remove("_additional");
+                    hits.add(new SearchHit(id, dist, meta.isEmpty() ? null : meta));
+                }
+                break;
+            }
+            case MILVUS: {
+                for (Object itemObj : asObjectList(root.get("data"))) {
+                    Map<String, Object> item = asStringMap(itemObj);
+                    String id = asIdString(item.get("id"));
+                    double dist = asDouble(item.get("distance"));
+                    Map<String, Object> meta = new LinkedHashMap<String, Object>(item);
+                    meta.remove("id");
+                    meta.remove("distance");
+                    meta.remove("vector");
+                    hits.add(new SearchHit(id, dist, meta.isEmpty() ? null : meta));
+                }
+                break;
+            }
+        }
+        return hits;
+    }
+
+    private static double similarityToDistance(double score, String metric) {
+        if ("euclidean".equals(metric)) return score;
+        if ("dot".equals(metric)) return -score;
+        return 1.0 - score;
+    }
+
+    private static String asIdString(Object value) {
+        return value == null ? "" : String.valueOf(value);
+    }
+
+    private static double asDouble(Object value) {
+        return value instanceof Number ? ((Number) value).doubleValue() : 0.0;
+    }
+
+    private static Map<String, Object> asStringMap(Object value) {
+        Map<String, Object> out = new LinkedHashMap<String, Object>();
+        if (value instanceof Map<?, ?>) {
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+                if (entry.getKey() != null) {
+                    out.put(String.valueOf(entry.getKey()), entry.getValue());
+                }
+            }
+        }
+        return out;
+    }
+
+    private static List<Object> asObjectList(Object value) {
+        if (value instanceof List<?>) {
+            return new ArrayList<Object>((List<?>) value);
+        }
+        return Collections.emptyList();
+    }
+
+    /** Zero-dependency recursive-descent JSON reader for parsing search responses. */
+    private static final class SimpleJson {
+        private final String src;
+        private int pos;
+
+        SimpleJson(String src) {
+            this.src = src == null ? "" : src;
+        }
+
+        Object parseValue() {
+            skipWs();
+            if (pos >= src.length()) return null;
+            char ch = src.charAt(pos);
+            if (ch == '{') return parseObject();
+            if (ch == '[') return parseArray();
+            if (ch == '"') return parseString();
+            if (ch == 't' && src.startsWith("true", pos)) { pos += 4; return Boolean.TRUE; }
+            if (ch == 'f' && src.startsWith("false", pos)) { pos += 5; return Boolean.FALSE; }
+            if (ch == 'n' && src.startsWith("null", pos)) { pos += 4; return null; }
+            return parseNumber();
+        }
+
+        private Map<String, Object> parseObject() {
+            Map<String, Object> obj = new LinkedHashMap<String, Object>();
+            pos++;
+            skipWs();
+            if (pos < src.length() && src.charAt(pos) == '}') {
+                pos++;
+                return obj;
+            }
+            while (pos < src.length()) {
+                skipWs();
+                if (pos >= src.length() || src.charAt(pos) != '"') break;
+                String key = parseString();
+                skipWs();
+                if (pos < src.length() && src.charAt(pos) == ':') pos++;
+                Object val = parseValue();
+                obj.put(key, val);
+                skipWs();
+                if (pos < src.length() && src.charAt(pos) == ',') {
+                    pos++;
+                } else {
+                    if (pos < src.length() && src.charAt(pos) == '}') pos++;
+                    break;
+                }
+            }
+            return obj;
+        }
+
+        private List<Object> parseArray() {
+            List<Object> arr = new ArrayList<Object>();
+            pos++;
+            skipWs();
+            if (pos < src.length() && src.charAt(pos) == ']') {
+                pos++;
+                return arr;
+            }
+            while (pos < src.length()) {
+                arr.add(parseValue());
+                skipWs();
+                if (pos < src.length() && src.charAt(pos) == ',') {
+                    pos++;
+                } else {
+                    if (pos < src.length() && src.charAt(pos) == ']') pos++;
+                    break;
+                }
+            }
+            return arr;
+        }
+
+        private String parseString() {
+            StringBuilder out = new StringBuilder();
+            pos++;
+            while (pos < src.length()) {
+                char ch = src.charAt(pos++);
+                if (ch == '"') return out.toString();
+                if (ch != '\\') {
+                    out.append(ch);
+                    continue;
+                }
+                if (pos >= src.length()) break;
+                char esc = src.charAt(pos++);
+                switch (esc) {
+                    case '"': case '\\': case '/': out.append(esc); break;
+                    case 'b': out.append('\b'); break;
+                    case 'f': out.append('\f'); break;
+                    case 'n': out.append('\n'); break;
+                    case 'r': out.append('\r'); break;
+                    case 't': out.append('\t'); break;
+                    case 'u':
+                        if (pos + 4 <= src.length()) {
+                            try {
+                                out.append((char) Integer.parseInt(src.substring(pos, pos + 4), 16));
+                            } catch (NumberFormatException ignored) {}
+                            pos += 4;
+                        }
+                        break;
+                    default: out.append(esc); break;
+                }
+            }
+            return out.toString();
+        }
+
+        private Object parseNumber() {
+            int start = pos;
+            if (pos < src.length() && src.charAt(pos) == '-') pos++;
+            while (pos < src.length() && Character.isDigit(src.charAt(pos))) pos++;
+            boolean isFloat = false;
+            if (pos < src.length() && src.charAt(pos) == '.') {
+                isFloat = true;
+                pos++;
+                while (pos < src.length() && Character.isDigit(src.charAt(pos))) pos++;
+            }
+            if (pos < src.length() && (src.charAt(pos) == 'e' || src.charAt(pos) == 'E')) {
+                isFloat = true;
+                pos++;
+                if (pos < src.length() && (src.charAt(pos) == '+' || src.charAt(pos) == '-')) pos++;
+                while (pos < src.length() && Character.isDigit(src.charAt(pos))) pos++;
+            }
+            String token = src.substring(start, pos);
+            if (token.isEmpty()) {
+                pos++;
+                return null;
+            }
+            if (!isFloat) {
+                try {
+                    return Long.valueOf(token);
+                } catch (NumberFormatException ignored) {
+                    // Unsigned uint64 > Long.MAX_VALUE stays exact as String for NBase IDs, or Double if numeric
+                    return token;
+                }
+            }
+            try {
+                return Double.valueOf(token);
+            } catch (NumberFormatException ignored) {
+                return Double.valueOf(0.0);
+            }
+        }
+
+        private void skipWs() {
+            while (pos < src.length() && Character.isWhitespace(src.charAt(pos))) pos++;
+        }
     }
 
     /** Serialises a metadata value without pulling in a JSON dependency. */
