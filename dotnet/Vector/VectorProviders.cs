@@ -38,6 +38,8 @@ namespace An5Adapters.Vector
     {
         VectorProviderKind Provider { get; }
         string Endpoint { get; }
+        string IdField { get; }
+        string ModelField { get; }
         Task<bool> HealthAsync(CancellationToken ct = default);
         Task<int> UpsertAsync(IEnumerable<VectorRecord> vectors, string? collection = null, CancellationToken ct = default);
         Task<List<VectorSearchHit>> SearchAsync(IEnumerable<double> vector, int k = 10, string distanceMetric = "cosine", string? collection = null, CancellationToken ct = default);
@@ -59,6 +61,8 @@ namespace An5Adapters.Vector
         public string Tenant { get; }
         public string Database { get; }
         public string? DbName { get; }
+        public string IdField { get; }
+        public string ModelField { get; }
         /// <summary>NBase search mode: auto, exact or hnsw.</summary>
         public string? Method { get; }
         private readonly string? _token;
@@ -75,7 +79,9 @@ namespace An5Adapters.Vector
             string? dbName = null,
             string? token = null,
             HttpClient? httpClient = null,
-            string? method = null)
+            string? method = null,
+            string idField = "an5Id",
+            string modelField = "an5Model")
         {
             Provider = provider;
             Endpoint = endpoint.TrimEnd('/');
@@ -85,6 +91,8 @@ namespace An5Adapters.Vector
             Database = database;
             DbName = dbName;
             Method = method;
+            IdField = string.IsNullOrWhiteSpace(idField) ? "an5Id" : idField;
+            ModelField = string.IsNullOrWhiteSpace(modelField) ? "an5Model" : modelField;
             _token = token;
             _http = httpClient ?? SharedHttp;
         }
@@ -168,7 +176,9 @@ namespace An5Adapters.Vector
                 query.GetValueOrDefault("dbName"),
                 token,
                 httpClient,
-                query.GetValueOrDefault("method"));
+                query.GetValueOrDefault("method"),
+                query.GetValueOrDefault("idField") ?? "an5Id",
+                query.GetValueOrDefault("modelField") ?? "an5Model");
         }
 
         private static string ReadJsonId(JsonElement el, string prop = "id")
@@ -239,7 +249,7 @@ namespace An5Adapters.Vector
             var col = collection ?? Collection;
             return Provider switch
             {
-                VectorProviderKind.NBase => NBaseUpsertAsync(list, ct),
+                VectorProviderKind.NBase => NBaseUpsertAsync(list, col, ct),
                 VectorProviderKind.Qdrant => QdrantUpsertAsync(list, col, ct),
                 VectorProviderKind.Chroma => ChromaUpsertAsync(list, col, ct),
                 VectorProviderKind.Pinecone => PineconeUpsertAsync(list, ct),
@@ -255,7 +265,7 @@ namespace An5Adapters.Vector
             var col = collection ?? Collection;
             return Provider switch
             {
-                VectorProviderKind.NBase => NBaseSearchAsync(vec, k, distanceMetric, ct),
+                VectorProviderKind.NBase => NBaseSearchAsync(vec, k, distanceMetric, col, ct),
                 VectorProviderKind.Qdrant => QdrantSearchAsync(vec, k, distanceMetric, col, ct),
                 VectorProviderKind.Chroma => ChromaSearchAsync(vec, k, col, ct),
                 VectorProviderKind.Pinecone => PineconeSearchAsync(vec, k, distanceMetric, ct),
@@ -272,7 +282,7 @@ namespace An5Adapters.Vector
             var col = collection ?? Collection;
             return Provider switch
             {
-                VectorProviderKind.NBase => NBaseDeleteAsync(list, ct),
+                VectorProviderKind.NBase => NBaseDeleteAsync(list, col, ct),
                 VectorProviderKind.Qdrant => QdrantDeleteAsync(list, col, ct),
                 VectorProviderKind.Chroma => ChromaDeleteAsync(list, col, ct),
                 VectorProviderKind.Pinecone => PineconeDeleteAsync(list, ct),

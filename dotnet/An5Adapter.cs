@@ -3,9 +3,15 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using An5Adapters.Vector;
 
 namespace An5Orm
 {
@@ -14,7 +20,10 @@ namespace An5Orm
     public class An5Adapter : IDisposable
     {
         public string ConnectionString { get; }
-        public Dialect Dialect => _engine.Dialect;
+        public Dialect Dialect => _engine?.Dialect ?? Dialect.Sqlite;
+        public IVectorStoreProvider VectorStore { get; private set; }
+        public bool VectorStoreOnly { get; }
+        internal bool HasRelationalEngine => _engine != null;
         private readonly IQueryEngine _engine;
         private readonly int _commandTimeout;
 
@@ -25,19 +34,63 @@ namespace An5Orm
         {
             ConnectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
             _commandTimeout = commandTimeout;
-            _engine = DialectDetector.Detect(connectionString) switch
+            if (HttpVectorStoreClient.IsVectorConnectionString(connectionString))
             {
-                Dialect.Postgres => new PostgresEngine(connectionString, commandTimeout),
-                Dialect.Mysql => new MysqlEngine(connectionString, commandTimeout),
-                Dialect.Sqlite => new SqliteEngine(connectionString, commandTimeout, vectorSupport),
-                _ => new MssqlEngine(connectionString, commandTimeout)
-            };
+                VectorStore = HttpVectorStoreClient.FromConnectionString(connectionString);
+                VectorStoreOnly = true;
+                _engine = null;
+            }
+            else
+            {
+                _engine = DialectDetector.Detect(connectionString) switch
+                {
+                    Dialect.Postgres => new PostgresEngine(connectionString, commandTimeout),
+                    Dialect.Mysql => new MysqlEngine(connectionString, commandTimeout),
+                    Dialect.Sqlite => new SqliteEngine(connectionString, commandTimeout, vectorSupport),
+                    _ => new MssqlEngine(connectionString, commandTimeout)
+                };
+            }
         }
 
         public An5Adapter(An5AdapterOptions options)
             : this(options.ConnectionString, options.CommandTimeout,
                    new SqliteVectorSupport { SqliteVecPath = options.SqliteVec, Preference = options.VectorStrategy })
         { }
+
+        public static An5Adapter CreateVector(string connectionString) => new An5Adapter(connectionString);
+
+        public void SetVectorStore(IVectorStoreProvider store) => VectorStore = store;
+
+        public async Task<Dictionary<string, object>> VectorHealthAsync(CancellationToken ct = default)
+        {
+            if (VectorStore == null)
+            {
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = false,
+                    ["error"] = "No vector store configured.",
+                };
+            }
+            var healthy = await VectorStore.HealthAsync(ct);
+            return new Dictionary<string, object>
+            {
+                ["ok"] = healthy,
+                ["provider"] = VectorStore.Provider.ToString().ToLowerInvariant(),
+                ["endpoint"] = VectorStore.Endpoint,
+            };
+        }
+
+        public Dictionary<string, object> VectorHealth()
+            => VectorHealthAsync().GetAwaiter().GetResult();
+
+        private IQueryEngine RequireEngine()
+        {
+            if (VectorStoreOnly || _engine == null)
+            {
+                throw new InvalidOperationException("Adapter is configured in vector-only mode and has no relational database connection.");
+            }
+            return _engine;
+        }
 
         // ── Raw query execution ────────────────────────────────────────────────
 
@@ -46,19 +99,19 @@ namespace An5Orm
         /// the other providers. `VectorSearch` needs them to rank a `VECTOR(n)`
         /// column inside the database.
         /// </summary>
-        public SqliteVectorSupport VectorSupport => _engine.VectorSupport;
+        public SqliteVectorSupport VectorSupport => _engine?.VectorSupport;
 
         public List<Dictionary<string, object>> QueryRaw(string sql, Dictionary<string, object> parameters = null)
-            => _engine.QueryRaw(sql, parameters);
+            => RequireEngine().QueryRaw(sql, parameters);
 
         public List<T> QueryRaw<T>(string sql, Dictionary<string, object> parameters = null) where T : new()
-            => _engine.QueryRaw<T>(sql, parameters);
+            => RequireEngine().QueryRaw<T>(sql, parameters);
 
         public int ExecuteRaw(string sql, Dictionary<string, object> parameters = null)
-            => _engine.ExecuteRaw(sql, parameters);
+            => RequireEngine().ExecuteRaw(sql, parameters);
 
         internal long? ExecuteInsert(string sql, Dictionary<string, object> parameters = null)
-            => _engine.ExecuteInsert(sql, parameters);
+            => RequireEngine().ExecuteInsert(sql, parameters);
 
         // ── Stored Procedure Execution ────────────────────────────────────────
 
@@ -109,12 +162,12 @@ namespace An5Orm
 
         public An5Transaction BeginTransaction()
         {
-            return new An5Transaction(_engine.BeginTransaction());
+            return new An5Transaction(RequireEngine().BeginTransaction());
         }
 
         public TResult Transaction<TResult>(Func<An5Adapter, TResult> fn)
         {
-            using var txScope = _engine.BeginTransaction();
+            using var txScope = RequireEngine().BeginTransaction();
             try
             {
                 var result = fn(this);
@@ -131,13 +184,13 @@ namespace An5Orm
         // ── Table & View client factory ────────────────────────────────────────
 
         public AdapterTableClient<T> Table<T>(string tableName) where T : new()
-            => new AdapterTableClient<T>(this, tableName, _engine.Dialect);
+            => new AdapterTableClient<T>(this, tableName, Dialect);
 
         public ViewClient<T> View<T>(string viewName) where T : new()
-            => new ViewClient<T>(this, viewName, _engine.Dialect);
+            => new ViewClient<T>(this, viewName, Dialect);
 
         public ViewClient<T> View<T>(string viewName, string modelName) where T : new()
-            => new ViewClient<T>(this, viewName, modelName, _engine.Dialect);
+            => new ViewClient<T>(this, viewName, modelName, Dialect);
 
         public void Dispose() { }
     }
@@ -341,6 +394,18 @@ namespace An5Orm
         public object Where { get; set; }
         public string VectorField { get; set; } = "Embedding";
         public string DistanceMetric { get; set; } = "cosine";
+        public string Collection { get; set; }
+        public string Namespace { get; set; }
+    }
+
+    public class IndexVectorsArgs
+    {
+        public string VectorField { get; set; } = "Embedding";
+        public object Where { get; set; }
+        public int? Take { get; set; }
+        public int BatchSize { get; set; } = 200;
+        public string Collection { get; set; }
+        public string Namespace { get; set; }
     }
 
     internal class DictionaryModel
@@ -1263,21 +1328,70 @@ namespace An5Orm
         public List<(T Item, double Distance)> VectorSearch(VectorSearchArgs args)
         {
             args ??= new VectorSearchArgs();
-            Dictionary<string, object> parameters = null;
-            string whereSql = null;
-            if (args.Where != null)
-            {
-                parameters = new Dictionary<string, object>();
-                whereSql = SqlBuilder.ParseWhere(args.Where, parameters, _dialect, "", _modelName);
-            }
-            return VectorSearch(
+            return VectorSearchCore(
                 args.Vector,
                 args.Take,
-                string.IsNullOrEmpty(whereSql) ? null : whereSql,
-                parameters,
+                args.Where,
+                null,
+                null,
                 args.VectorField,
-                args.DistanceMetric);
+                args.DistanceMetric,
+                args.Collection,
+                args.Namespace);
         }
+
+        public async Task<int> IndexVectorsAsync(IndexVectorsArgs args = null, CancellationToken ct = default)
+        {
+            var store = _adapter.VectorStore ?? throw new InvalidOperationException("No vector store configured on this adapter.");
+            if (_adapter.VectorStoreOnly || !_adapter.HasRelationalEngine)
+            {
+                throw new InvalidOperationException("IndexVectors requires a relational database, but this adapter is vector-only.");
+            }
+            args ??= new IndexVectorsArgs();
+            var vectorField = string.IsNullOrWhiteSpace(args.VectorField) ? "Embedding" : args.VectorField;
+            var batchSize = args.BatchSize > 0 ? args.BatchSize : 200;
+            var (idFieldName, _) = An5Metadata.ResolveIdField(_modelName);
+            var pk = string.IsNullOrEmpty(idFieldName) ? "Id" : idFieldName;
+            var col = !string.IsNullOrWhiteSpace(args.Collection) ? args.Collection : (!string.IsNullOrWhiteSpace(args.Namespace) ? args.Namespace : null);
+
+            var rows = FindMany(new FindManyArgs { Where = args.Where, Take = args.Take });
+            int indexed = 0;
+            for (int i = 0; i < rows.Count; i += batchSize)
+            {
+                var batch = new List<VectorRecord>();
+                int limit = Math.Min(batchSize, rows.Count - i);
+                for (int j = 0; j < limit; j++)
+                {
+                    var row = rows[i + j];
+                    var rawVec = GetPropValue(row, vectorField);
+                    if (rawVec == null) continue;
+                    var vec = SqliteVectors.DecodeVector(rawVec);
+                    if (vec == null || vec.Count == 0) continue;
+                    var rawId = GetPropValue(row, pk);
+                    if (rawId == null) continue;
+                    var rid = Convert.ToString(rawId, System.Globalization.CultureInfo.InvariantCulture);
+                    if (string.IsNullOrEmpty(rid)) continue;
+                    batch.Add(new VectorRecord
+                    {
+                        Id = $"{_modelName}:{rid}",
+                        Vector = vec,
+                        Metadata = new Dictionary<string, object>
+                        {
+                            [store.IdField] = rid,
+                            [store.ModelField] = _modelName,
+                        },
+                    });
+                }
+                if (batch.Count > 0)
+                {
+                    indexed += await store.UpsertAsync(batch, col, ct);
+                }
+            }
+            return indexed;
+        }
+
+        public int IndexVectors(IndexVectorsArgs args = null)
+            => IndexVectorsAsync(args).GetAwaiter().GetResult();
 
         public T FindFirst(string whereClause = null, Dictionary<string, object> parameters = null, string orderBy = null)
         {
@@ -1850,7 +1964,56 @@ namespace An5Orm
             List<double> vector, int take = 10,
             string whereClause = null, Dictionary<string, object> parameters = null,
             string vectorField = "Embedding", string distanceMetric = "cosine")
+            => VectorSearchCore(vector, take, null, whereClause, parameters, vectorField, distanceMetric, null, null);
+
+        private List<(T Item, double Distance)> VectorSearchCore(
+            List<double> vector,
+            int take,
+            object whereObj,
+            string whereClause,
+            Dictionary<string, object> parameters,
+            string vectorField,
+            string distanceMetric,
+            string collection,
+            string ns)
         {
+            take = take > 0 ? take : 10;
+            vectorField = string.IsNullOrWhiteSpace(vectorField) ? "Embedding" : vectorField;
+            distanceMetric = string.IsNullOrWhiteSpace(distanceMetric) ? "cosine" : distanceMetric;
+            var col = !string.IsNullOrWhiteSpace(collection) ? collection : (!string.IsNullOrWhiteSpace(ns) ? ns : null);
+
+            // 0. External VectorStoreProvider (NBase, Qdrant, Chroma, Pinecone, Weaviate, Milvus).
+            var store = _adapter.VectorStore;
+            if (store != null)
+            {
+                if (_adapter.VectorStoreOnly || !_adapter.HasRelationalEngine)
+                {
+                    var hits = store.SearchAsync(vector, take, distanceMetric, col).GetAwaiter().GetResult();
+                    return MaterializeVectorHits(hits, take, vectorField);
+                }
+                try
+                {
+                    var hits = store.SearchAsync(vector, take, distanceMetric, col).GetAwaiter().GetResult();
+                    return HydrateVectorHitsFromRelationalDb(store, hits, take, vectorField);
+                }
+                catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException || ex is IOException || ex is InvalidOperationException)
+                {
+                    // Fall through to relational SQL / in-memory vector search when external vector store is unreachable.
+                }
+            }
+
+            if (_adapter.VectorStoreOnly || !_adapter.HasRelationalEngine)
+            {
+                throw new InvalidOperationException("Adapter is configured in vector-only mode and has no relational database connection.");
+            }
+
+            if (whereObj != null && string.IsNullOrEmpty(whereClause))
+            {
+                parameters = new Dictionary<string, object>();
+                whereClause = SqlBuilder.ParseWhere(whereObj, parameters, _dialect, "", _modelName);
+                if (string.IsNullOrEmpty(whereClause)) whereClause = null;
+            }
+
             // 1. SQLite ranks through sqlite-vec, a driver function or json_each,
             //    whichever this connection supports, so the table never has to
             //    leave the database.
@@ -1948,6 +2111,172 @@ namespace An5Orm
             return results.GetRange(0, Math.Min(take, results.Count));
         }
 
+        private static object UnwrapJsonValue(object value)
+        {
+            if (value is not JsonElement el) return value;
+            return el.ValueKind switch
+            {
+                JsonValueKind.String => el.GetString(),
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                JsonValueKind.Null => null,
+                JsonValueKind.Undefined => null,
+                JsonValueKind.Number => el.TryGetInt64(out var l) ? l : el.GetDouble(),
+                _ => el.GetRawText(),
+            };
+        }
+
+        private List<(T Item, double Distance)> MaterializeVectorHits(List<VectorSearchHit> hits, int take, string vectorField)
+        {
+            var results = new List<(T, double)>();
+            foreach (var hit in hits)
+            {
+                var row = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                if (hit.Metadata != null)
+                {
+                    foreach (var kv in hit.Metadata)
+                    {
+                        row[kv.Key] = UnwrapJsonValue(kv.Value);
+                    }
+                }
+                row["id"] = hit.Id;
+                row["distance"] = hit.Distance;
+                results.Add((MaterializeRow(row, vectorField), hit.Distance));
+                if (results.Count >= take) break;
+            }
+            return results;
+        }
+
+        private List<(T Item, double Distance)> HydrateVectorHitsFromRelationalDb(
+            IVectorStoreProvider store,
+            List<VectorSearchHit> hits,
+            int take,
+            string vectorField)
+        {
+            var ids = new List<string>();
+            var distances = new Dictionary<string, double>(StringComparer.Ordinal);
+            foreach (var hit in hits)
+            {
+                string rid = null;
+                if (hit.Metadata != null && TryFindKeyIgnoreCase(hit.Metadata, store.IdField, out _, out var rawIdObj) && rawIdObj != null)
+                {
+                    rid = Convert.ToString(UnwrapJsonValue(rawIdObj), System.Globalization.CultureInfo.InvariantCulture);
+                }
+                if (string.IsNullOrEmpty(rid) && !string.IsNullOrEmpty(hit.Id))
+                {
+                    var colon = hit.Id.IndexOf(':');
+                    rid = colon >= 0 ? hit.Id[(colon + 1)..] : hit.Id;
+                }
+                if (!string.IsNullOrEmpty(rid) && !distances.ContainsKey(rid))
+                {
+                    ids.Add(rid);
+                    distances[rid] = hit.Distance;
+                }
+            }
+            if (ids.Count == 0) return new List<(T, double)>();
+
+            var (idFieldName, idRawType) = An5Metadata.ResolveIdField(_modelName);
+            var pkField = string.IsNullOrEmpty(idFieldName) ? "Id" : idFieldName;
+            var pkCol = An5Metadata.ResolveFieldName(_modelName, pkField);
+            var parseNumeric = !string.IsNullOrEmpty(idRawType) && !IsStringIdType(idRawType);
+            var phs = new List<string>(ids.Count);
+            var p = new Dictionary<string, object>();
+            for (int i = 0; i < ids.Count; i++)
+            {
+                var pKey = $"p_{i}";
+                phs.Add($"@{pKey}");
+                p[pKey] = parseNumeric && long.TryParse(ids[i], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var numVal)
+                    ? (object)numVal
+                    : ids[i];
+            }
+            var sql = $"SELECT * FROM {_tableName}{Nolock} WHERE {SqlQuote.QuoteName(pkCol, _dialect)} IN ({string.Join(", ", phs)})";
+            var rows = _adapter.QueryRaw(sql, p);
+            var byKey = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
+            foreach (var r in rows)
+            {
+                var rawVal = GetPropValue(r, pkField) ?? GetPropValue(r, pkCol);
+                if (rawVal != null)
+                {
+                    var key = Convert.ToString(rawVal, System.Globalization.CultureInfo.InvariantCulture);
+                    if (!string.IsNullOrEmpty(key)) byKey[key] = r;
+                }
+            }
+
+            var hydrated = new List<(T, double)>();
+            foreach (var rid in ids)
+            {
+                if (!byKey.TryGetValue(rid, out var row)) continue;
+                var rowWithDist = new Dictionary<string, object>(row)
+                {
+                    ["distance"] = distances[rid],
+                };
+                hydrated.Add((MaterializeRow(rowWithDist, vectorField), distances[rid]));
+                if (hydrated.Count >= take) break;
+            }
+            return hydrated;
+        }
+
+        private static T MaterializeRow(Dictionary<string, object> row, string vectorField)
+        {
+            if (typeof(Dictionary<string, object>).IsAssignableFrom(typeof(T)))
+            {
+                var copy = new Dictionary<string, object>(row.Count);
+                foreach (var kv in row)
+                {
+                    var v = UnwrapJsonValue(kv.Value);
+                    if (v is byte[] && string.Equals(kv.Key, vectorField, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var decoded = SqliteVectors.DecodeVector(v);
+                        if (decoded != null) v = decoded;
+                    }
+                    copy[kv.Key] = v;
+                }
+                return (T)(object)copy;
+            }
+
+            var item = Activator.CreateInstance<T>();
+            foreach (var prop in typeof(T).GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            {
+                if (!prop.CanWrite) continue;
+                var value = GetDictValue(row, prop.Name);
+                if (value == null || value == DBNull.Value) continue;
+                value = UnwrapJsonValue(value);
+                if (value == null) continue;
+                if (prop.Name.Equals("Distance", StringComparison.OrdinalIgnoreCase))
+                {
+                    try { prop.SetValue(item, Convert.ToDouble(value, System.Globalization.CultureInfo.InvariantCulture)); } catch { }
+                    continue;
+                }
+                // A vector column arrives as float32 bytes; the entity declares
+                // it as float[] or List<double>.
+                if (prop.PropertyType == typeof(float[]))
+                {
+                    var vec = SqliteVectors.DecodeVector(value);
+                    if (vec != null)
+                    {
+                        prop.SetValue(item, vec.Select(v => (float)v).ToArray());
+                        continue;
+                    }
+                }
+                else if (prop.PropertyType == typeof(List<double>))
+                {
+                    var vec = SqliteVectors.DecodeVector(value);
+                    if (vec != null)
+                    {
+                        prop.SetValue(item, vec);
+                        continue;
+                    }
+                }
+                try
+                {
+                    var targetType = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+                    prop.SetValue(item, Convert.ChangeType(value, targetType, System.Globalization.CultureInfo.InvariantCulture));
+                }
+                catch { }
+            }
+            return item;
+        }
+
         /// <summary>
         /// Projects the ranked rows the in-database strategies return into the
         /// caller's entity type, taking `distance` from the added column.
@@ -1957,28 +2286,7 @@ namespace An5Orm
             var results = new List<(T, double)>();
             foreach (var row in rows)
             {
-                var item = Activator.CreateInstance<T>();
-                foreach (var prop in typeof(T).GetProperties(BindingFlags.Public | BindingFlags.Instance))
-                {
-                    if (!row.TryGetValue(prop.Name, out var value) || value == null) continue;
-                    if (prop.Name.Equals("Distance", StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (value is double d) prop.SetValue(item, d);
-                        continue;
-                    }
-                    // A vector column arrives as float32 bytes; the entity declares
-                    // it as float[].
-                    if (prop.PropertyType == typeof(float[]))
-                    {
-                        var vec = SqliteVectors.DecodeVector(value);
-                        if (vec != null)
-                        {
-                            prop.SetValue(item, vec.Select(v => (float)v).ToArray());
-                            continue;
-                        }
-                    }
-                    try { prop.SetValue(item, Convert.ChangeType(value, prop.PropertyType)); } catch { }
-                }
+                var item = MaterializeRow(row, null);
                 double distance = row.TryGetValue("distance", out var raw) && raw != null
                     ? Convert.ToDouble(raw)
                     : 0;

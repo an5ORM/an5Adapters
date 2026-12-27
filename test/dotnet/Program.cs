@@ -1529,6 +1529,135 @@ INSERT INTO grp_orders VALUES
         Check("milvus health sends dbName", milvusHandler.Requests[^1].Body.Contains("\"dbName\":\"custom_db\"", StringComparison.Ordinal), true);
         var milvusErrHandler = new MockVectorHttpHandler(_ => (HttpStatusCode.OK, "{\"code\":100,\"message\":\"collection missing\"}"));
         Check("milvus non-zero code health false", HttpVectorStoreClient.FromConnectionString("milvus://localhost:19530/docs", new HttpClient(milvusErrHandler)).HealthAsync().GetAwaiter().GetResult(), false);
+
+        // NBase per-call collection override
+        var nbaseOverrideHandler = new MockVectorHttpHandler(req =>
+        {
+            if (req.PathAndQuery == "/api/collections/override_col/vectors" && req.Method == "POST")
+                return (HttpStatusCode.OK, "{\"added\":1}");
+            if (req.PathAndQuery == "/api/collections/override_col/search")
+                return (HttpStatusCode.OK, "{\"results\":[{\"id\":9,\"distance\":0.02,\"metadata\":{\"an5Id\":\"9\",\"an5Model\":\"Doc\"}}]}");
+            if (req.Method == "DELETE" && req.PathAndQuery == "/api/collections/override_col/vectors/9")
+                return (HttpStatusCode.OK, "{\"deleted\":true}");
+            return (HttpStatusCode.NotFound, "{\"error\":\"unexpected\"}");
+        });
+        var nbaseClient = HttpVectorStoreClient.FromConnectionString("nbase://localhost:1307", new HttpClient(nbaseOverrideHandler));
+        Check("nbase override upsert", nbaseClient.UpsertAsync(new[] { new VectorRecord { Id = "9", Vector = new List<double> { 1.0, 0.0 } } }, "override_col").GetAwaiter().GetResult(), 1);
+        var overrideHits = nbaseClient.SearchAsync(new[] { 1.0, 0.0 }, 1, "cosine", "override_col").GetAwaiter().GetResult();
+        Check("nbase override search count", overrideHits.Count, 1);
+        Check("nbase override delete", nbaseClient.DeleteAsync(new[] { "9" }, "override_col").GetAwaiter().GetResult(), 1);
+    }
+
+    private static void VectorStoreIntegration(string dbPath)
+    {
+        Console.WriteLine("An5Adapter VectorStore Integration:");
+
+        // 1. Vector-only An5Adapter: connection string auto-detection, health, nil-engine guards, and VectorSearch
+        var vectorOnlyAdapter = new An5Adapter("nbase://localhost:1307?collection=init_col");
+        Check("vector-only flag set", vectorOnlyAdapter.VectorStoreOnly, true);
+        Check("vector-only dialect defaults sqlite", vectorOnlyAdapter.Dialect, Dialect.Sqlite);
+        CheckThrows<InvalidOperationException>("vector-only QueryRaw throws", () => vectorOnlyAdapter.QueryRaw("SELECT 1"));
+        CheckThrows<InvalidOperationException>("vector-only ExecuteRaw throws", () => vectorOnlyAdapter.ExecuteRaw("DELETE FROM docs"));
+        CheckThrows<InvalidOperationException>("vector-only Transaction throws", () => vectorOnlyAdapter.Transaction(_ => 1));
+        CheckThrows<InvalidOperationException>("vector-only IndexVectors throws", () => vectorOnlyAdapter.Table<VecDoc>("VecDoc").IndexVectors());
+
+        var onlyHandler = new MockVectorHttpHandler(req =>
+        {
+            if (req.PathAndQuery == "/health") return (HttpStatusCode.OK, "{\"status\":\"ok\"}");
+            if (req.PathAndQuery == "/api/collections/docs_only/search")
+                return (HttpStatusCode.OK, "{\"results\":[{\"id\":42,\"distance\":0.15,\"metadata\":{\"an5Id\":\"d42\",\"an5Model\":\"VecDoc\",\"tag\":\"guide\"}}]}");
+            return (HttpStatusCode.NotFound, "{\"error\":\"unexpected\"}");
+        });
+        vectorOnlyAdapter.SetVectorStore(HttpVectorStoreClient.FromConnectionString("nbase://localhost:1307", new HttpClient(onlyHandler)));
+        var health = vectorOnlyAdapter.VectorHealth();
+        Check("vector-only VectorHealth ok", health["ok"], true);
+        Check("vector-only VectorHealth provider", health["provider"], "nbase");
+
+        var onlyHits = vectorOnlyAdapter.Table<Dictionary<string, object>>("VecDoc").VectorSearch(new VectorSearchArgs
+        {
+            Vector = new List<double> { 1.0, 0.0, 0.0 },
+            Take = 2,
+            Collection = "docs_only",
+        });
+        Check("vector-only search count", onlyHits.Count, 1);
+        Check("vector-only search hit id", onlyHits[0].Item["id"], "VecDoc:d42");
+        Check("vector-only search hit tag", onlyHits[0].Item["tag"], "guide");
+        Check("vector-only search hit distance", Math.Abs(onlyHits[0].Distance - 0.15) < 1e-9, true);
+
+        // 2. Sidecar SQLite + SetVectorStore: IndexVectors, rank-preserving hydration, and fallback
+        var prevMeta = new AdapterMetadata
+        {
+            ModelToTable = new Dictionary<string, string> { ["VecDoc"] = "vec_docs" },
+            ModelFields = new Dictionary<string, object>
+            {
+                ["VecDoc"] = new Dictionary<string, object>
+                {
+                    ["Id"] = new Dictionary<string, object> { ["sql"] = "TEXT", ["isId"] = true },
+                    ["Embedding"] = new Dictionary<string, object> { ["sql"] = "VECTOR(3)" },
+                },
+            },
+        };
+        An5AdapterMetadata.Set(prevMeta);
+
+        var sidecarPath = Path.Combine(Path.GetTempPath(), $"an5-dotnet-vec-{Guid.NewGuid():N}.db");
+        try
+        {
+            var sidecarDb = new An5Adapter($"sqlite:{sidecarPath}");
+            sidecarDb.ExecuteRaw("CREATE TABLE vec_docs (Id TEXT PRIMARY KEY, Embedding BLOB)");
+            var docs = sidecarDb.Table<VecDoc>("VecDoc");
+            docs.Create(new VecDoc { Id = "v1", Embedding = new[] { 1f, 0f, 0f } });
+            docs.Create(new VecDoc { Id = "v2", Embedding = new[] { 0f, 1f, 0f } });
+
+            bool failStore = false;
+            var sidecarHandler = new MockVectorHttpHandler(req =>
+            {
+                if (failStore) return (HttpStatusCode.ServiceUnavailable, "{\"error\":\"unavailable\"}");
+                if (req.PathAndQuery == "/api/collections/docs_col/vectors" && req.Method == "POST")
+                    return (HttpStatusCode.OK, "{\"added\":1}");
+                if (req.PathAndQuery == "/api/collections/docs_col/search")
+                    return (HttpStatusCode.OK, "{\"results\":[{\"id\":2,\"distance\":0.05,\"metadata\":{\"an5Id\":\"v2\",\"an5Model\":\"VecDoc\"}},{\"id\":1,\"distance\":0.25,\"metadata\":{\"an5Id\":\"v1\",\"an5Model\":\"VecDoc\"}}]}");
+                return (HttpStatusCode.NotFound, "{\"error\":\"unexpected\"}");
+            });
+            sidecarDb.SetVectorStore(HttpVectorStoreClient.FromConnectionString("nbase://localhost:1307", new HttpClient(sidecarHandler)));
+
+            int indexed = docs.IndexVectors(new IndexVectorsArgs
+            {
+                VectorField = "Embedding",
+                BatchSize = 1,
+                Collection = "docs_col",
+            });
+            Check("sidecar IndexVectors count", indexed, 2);
+
+            var sidecarHits = docs.VectorSearch(new VectorSearchArgs
+            {
+                Vector = new List<double> { 0.0, 1.0, 0.0 },
+                Take = 2,
+                Collection = "docs_col",
+            });
+            Check("sidecar VectorSearch count", sidecarHits.Count, 2);
+            Check("sidecar rank order [0]", sidecarHits[0].Item.Id, "v2");
+            Check("sidecar rank order [1]", sidecarHits[1].Item.Id, "v1");
+            Check("sidecar hydrated Embedding[1]", sidecarHits[0].Item.Embedding != null && Math.Abs(sidecarHits[0].Item.Embedding[1] - 1f) < 1e-6, true);
+            Check("sidecar hit distance", Math.Abs(sidecarHits[0].Distance - 0.05) < 1e-9, true);
+
+            // External store outage falls back cleanly to SQLite vector ranking
+            failStore = true;
+            var fallbackHits = docs.VectorSearch(new VectorSearchArgs
+            {
+                Vector = new List<double> { 1.0, 0.0, 0.0 },
+                Take = 1,
+                VectorField = "Embedding",
+                Collection = "docs_col",
+            });
+            Check("sidecar fallback count", fallbackHits.Count, 1);
+            Check("sidecar fallback winner", fallbackHits[0].Item.Id, "v1");
+        }
+        finally
+        {
+            An5AdapterMetadata.Set(new AdapterMetadata());
+            foreach (var suffix in new[] { "", "-wal", "-shm" })
+                if (File.Exists(sidecarPath + suffix)) File.Delete(sidecarPath + suffix);
+        }
     }
 
     private static int Main(string[] args)
@@ -1556,6 +1685,10 @@ INSERT INTO grp_orders VALUES
             }
 
             VectorProviders();
+            if (!liveOnly)
+            {
+                VectorStoreIntegration(_dbPath);
+            }
 
             var requireLive = string.Equals(Environment.GetEnvironmentVariable("REQUIRE_LIVE_DB"), "1", StringComparison.Ordinal);
             var pgUrl = Environment.GetEnvironmentVariable("POSTGRES_DATABASE_URL");

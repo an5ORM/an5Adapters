@@ -86,9 +86,9 @@ namespace An5Adapters.Vector
             return true;
         }
 
-        private string NBasePath(string path)
+        private string NBasePath(string path, string? collectionOverride = null)
         {
-            var col = Collection?.Trim();
+            var col = (collectionOverride ?? Collection)?.Trim();
             if (string.IsNullOrEmpty(col) || string.Equals(col, "default", StringComparison.OrdinalIgnoreCase))
             {
                 return path;
@@ -112,14 +112,14 @@ namespace An5Adapters.Vector
             return path;
         }
 
-        private async Task<int> NBaseUpsertAsync(List<VectorRecord> list, CancellationToken ct)
+        private async Task<int> NBaseUpsertAsync(List<VectorRecord> list, string? col, CancellationToken ct)
         {
             // nbase wants a `vectors` array of uint64 ids, even for one vector,
             // and reports the batch size as `added`.
             var count = list.Count;
             using var doc = await SendJsonAsync(
                 HttpMethod.Post,
-                NBasePath("/api/vectors"),
+                NBasePath("/api/vectors", col),
                 new { vectors = list.Select(v => new { id = NBaseIds.ToId(v.Id), vector = v.Vector, metadata = v.Metadata }) },
                 ct);
             if (doc.RootElement.TryGetProperty("added", out var added) && added.TryGetInt32(out var n)) count = n;
@@ -127,7 +127,7 @@ namespace An5Adapters.Vector
             return count;
         }
 
-        private async Task<List<VectorSearchHit>> NBaseSearchAsync(List<double> vec, int k, string distanceMetric, CancellationToken ct)
+        private async Task<List<VectorSearchHit>> NBaseSearchAsync(List<double> vec, int k, string distanceMetric, string? col, CancellationToken ct)
         {
             // nbase 1.x reads query/metric/mode and returns `distance`;
             // vector/distanceMetric/dist were silently ignored.
@@ -144,13 +144,13 @@ namespace An5Adapters.Vector
             }
 
             var hits = new List<VectorSearchHit>();
-            using var doc = await SendJsonAsync(HttpMethod.Post, NBasePath("/api/search"), body, ct);
+            using var doc = await SendJsonAsync(HttpMethod.Post, NBasePath("/api/search", col), body, ct);
             if (!doc.RootElement.TryGetProperty("results", out var arr)) return hits;
             foreach (var el in arr.EnumerateArray())
             {
                 var wireId = el.TryGetProperty("id", out var idEl) ? idEl.GetRawText() : string.Empty;
                 var metadata = ReadJsonMetadata(el, "metadata");
-                var originalId = NBaseIds.Resolve(wireId, metadata);
+                var originalId = NBaseIds.Resolve(wireId, metadata, IdField, ModelField);
                 var distance = el.TryGetProperty("distance", out var d) ? d.GetDouble() : 0.0;
                 hits.Add(new VectorSearchHit
                 {
@@ -162,11 +162,11 @@ namespace An5Adapters.Vector
             return hits;
         }
 
-        private async Task<int> NBaseDeleteAsync(List<string> ids, CancellationToken ct)
+        private async Task<int> NBaseDeleteAsync(List<string> ids, string? col, CancellationToken ct)
         {
             foreach (var id in ids)
             {
-                await SendJsonAsync(HttpMethod.Delete, NBasePath($"/api/vectors/{Uri.EscapeDataString(NBaseIds.ToId(id))}"), null, ct);
+                await SendJsonAsync(HttpMethod.Delete, NBasePath($"/api/vectors/{Uri.EscapeDataString(NBaseIds.ToId(id))}", col), null, ct);
             }
             return ids.Count;
         }

@@ -287,7 +287,7 @@ Zero-dependency REST clients for all six vector providers (`nbase`, `qdrant`, `c
 - **Go**: `golang/vector/` (`vector.CreateVectorStore`, `NewVectorAn5Adapter`, `SetVectorStore`, `VectorHealth`, `TableClient.VectorSearch`, `TableClient.IndexVectors`); one file per provider
 - **Rust**: `rust/src/vector/` (`an5_adapters::vector::HttpVectorClient`); one module per provider
 - **Java**: `java/src/main/java/an5/adapters/vector/VectorStoreProvider.java`; clients live in `an5/adapters/{nbase,qdrant,chroma,pinecone,weaviate,milvus}/`
-- **.NET**: `dotnet/Vector/VectorProviders.cs`; clients live in `dotnet/{NBase,Qdrant,Chroma,Pinecone,Weaviate,Milvus}/`
+- **.NET**: `dotnet/Vector/VectorProviders.cs` (`HttpVectorStoreClient.FromConnectionString`, `An5Adapter.CreateVector`, `SetVectorStore`, `VectorHealthAsync`/`VectorHealth`, `AdapterTableClient<T>.VectorSearch`, `AdapterTableClient<T>.IndexVectors`); clients live in `dotnet/{NBase,Qdrant,Chroma,Pinecone,Weaviate,Milvus}/`
 - **Kotlin**: `kotlin/src/main/kotlin/an5/adapters/VectorProviders.kt` (facade over the Java clients)
 - **Swift**: `swift/Sources/An5Adapters/Vector/`; one file per provider
 
