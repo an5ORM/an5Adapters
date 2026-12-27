@@ -737,6 +737,47 @@ async function main() {
     assert.ok(execCalls.length >= 1);
   });
 
+  await atest('upstream GitHub SDK parity: collectionExists, ensureCollection, cacheSize, default guard, and add()', async () => {
+    const { nbase, calls } = client({
+      'GET /api/collections/existing': { body: { name: 'existing', dim: 4, metric: 'cosine' } },
+      'GET /api/collections/missing': { status: 404, body: { error: 'Not found' } },
+      'POST /api/collections': { body: { name: 'missing', dim: 4, metric: 'cosine', cacheSize: 16 } },
+      'GET /api/collections/broken': { status: 500, body: { error: 'Boom' } },
+      'POST /api/vectors': { body: { added: 1 } },
+    });
+    await assert.rejects(() => nbase.deleteCollection('default'), /Cannot delete the default collection/);
+    await assert.rejects(() => nbase.createCollection({ name: 'bad_cache', dim: 4, cacheSize: -1 }), /non-negative integer/);
+    await assert.rejects(() => nbase.createCollection({ name: 'bad_cache2', dim: 4, cacheSize: 1.5 }), /non-negative integer/);
+    assert.strictEqual(await nbase.collectionExists('existing'), true);
+    assert.strictEqual(await nbase.collectionExists('missing'), false);
+    await assert.rejects(() => nbase.collectionExists('broken'), /Boom/);
+    const existing = await nbase.ensureCollection({ name: 'existing', dim: 4 });
+    assert.strictEqual(existing.name, 'existing');
+    const created = await nbase.ensureCollection({ name: 'missing', dim: 4, metric: 'cosine', cacheSize: 16 });
+    assert.strictEqual(created.name, 'missing');
+    await nbase.add('Doc:9', [1, 2, 3, 4], { metadata: { src: 'gh' }, text: 'github sdk' });
+    const addCall = calls.find((c) => c.key === 'POST /api/vectors');
+    assert.ok(addCall, 'add() should POST /api/vectors');
+    assert.strictEqual(addCall.body.vectors[0].text, 'github sdk');
+  });
+
+  test('vendored NBase GitHub SDK manifest and SHA-256 checksums are valid', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { execFileSync } = require('node:child_process');
+    const manifestPath = path.join(__dirname, '../typescript/src/nbase/upstream.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    assert.strictEqual(manifest.repo, 'N2FlowJS/nbase');
+    assert.strictEqual(manifest.sdkPath, 'sdk/nodejs');
+    assert.match(manifest.commitSha, /^[0-9a-f]{40}$/);
+    const out = execFileSync(
+      process.execPath,
+      [path.join(__dirname, '../scripts/sync-nbase-sdk.js'), '--check', '--offline'],
+      { encoding: 'utf8' },
+    );
+    assert.match(out, /NBase SDK vendor OK/);
+  });
+
   console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);
   process.exit(failed > 0 ? 1 : 0);
 }

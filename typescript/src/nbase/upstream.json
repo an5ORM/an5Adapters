@@ -1,0 +1,25 @@
+{
+  "repo": "N2FlowJS/nbase",
+  "sdkPath": "sdk/nodejs",
+  "ref": "main",
+  "commitSha": "f05dfb7789db02192ca238bc1bcc376230ac1de6",
+  "sourceUrl": "https://github.com/N2FlowJS/nbase/tree/f05dfb7789db02192ca238bc1bcc376230ac1de6/sdk/nodejs",
+  "syncedAt": "2026-12-27T06:33:50.610Z",
+  "files": {
+    "index.js": {
+      "remotePath": "sdk/nodejs/src/index.js",
+      "sha256": "08b232549f91de6616ec1795e6eb420ad6f2d68f1f9488ecf1e0a489c1432127",
+      "bytes": 40250
+    },
+    "index.d.ts": {
+      "remotePath": "sdk/nodejs/types/index.d.ts",
+      "sha256": "85c7512c28e2b6edf39f19b88b6d1b68977fdae28f87c86c52209b273be0eb9c",
+      "bytes": 8568
+    },
+    "package.json": {
+      "remotePath": "sdk/nodejs/package.json",
+      "sha256": "7546fc681312ed746178bba3045d93bb25d940a745534e97d512704a835ffc26",
+      "bytes": 813
+    }
+  }
+}

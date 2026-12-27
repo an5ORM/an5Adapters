@@ -468,6 +468,9 @@ export class NBaseVectorClient {
     if (!VALID_METRICS.has(metric)) {
       throw new TypeError(`Invalid metric: ${metric}`);
     }
+    if (options.cacheSize !== undefined && (!Number.isInteger(options.cacheSize) || options.cacheSize < 0)) {
+      throw new RangeError('cacheSize must be a non-negative integer.');
+    }
     return this.request('/api/collections', {
       method: 'POST',
       body: JSON.stringify({
@@ -481,7 +484,31 @@ export class NBaseVectorClient {
 
   async deleteCollection(name: string): Promise<Record<string, unknown>> {
     assertCollectionName(name);
+    if (name === 'default') {
+      throw new TypeError('Cannot delete the default collection.');
+    }
     return this.request(`/api/collections/${encodeURIComponent(name)}`, { method: 'DELETE' });
+  }
+
+  async collectionExists(name: string): Promise<boolean> {
+    try {
+      await this.getCollection(name);
+      return true;
+    } catch (err) {
+      if (err instanceof NBaseError && err.status === 404) return false;
+      throw err;
+    }
+  }
+
+  async ensureCollection(options: NBaseCollectionOptions): Promise<NBaseCollectionInfo> {
+    try {
+      return await this.getCollection(options.name);
+    } catch (err) {
+      if (err instanceof NBaseError && err.status === 404) {
+        return this.createCollection(options);
+      }
+      throw err;
+    }
   }
 
   // ── Health & Stats ─────────────────────────────────────────────────────────
@@ -519,6 +546,27 @@ export class NBaseVectorClient {
    * some vectors were already written comes back as `500` with
    * `{"partial": true, "vectors_written": N}`; the error carries that body.
    */
+  async add(
+    id: string | number,
+    vector: number[],
+    options: { metadata?: Record<string, unknown> | null; text?: string | null } = {},
+  ): Promise<Record<string, unknown>> {
+    if (options.metadata !== undefined && options.metadata !== null) assertMetadataObject(options.metadata);
+    return this.request('/api/vectors', {
+      method: 'POST',
+      body: JSON.stringify({
+        vectors: [
+          {
+            id: toNBaseId(id),
+            vector,
+            ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
+            ...(options.text !== undefined ? { text: options.text } : {}),
+          },
+        ],
+      }),
+    });
+  }
+
   async addVectors(vectors: NBaseVector[]): Promise<{ count: number; ids: string[] }> {
     if (vectors.length === 0) return { count: 0, ids: [] };
     const payload = vectors.map((entry) => {

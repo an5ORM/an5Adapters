@@ -102,7 +102,9 @@
     "test:swift": "node scripts/swift-test.js",
     "build:sqlite:native": "node scripts/sqlite-native-build.js",
     "test:sqlite:native": "node scripts/sqlite-native-test.js",
-    "bench:sqlite:native": "node scripts/sqlite-native-test.js --benchmark"
+    "bench:sqlite:native": "node scripts/sqlite-native-test.js --benchmark",
+    "sync:nbase": "node scripts/sync-nbase-sdk.js",
+    "check:nbase": "node scripts/sync-nbase-sdk.js --check"
   },
   "dependencies": {
     "googleapis": "^183.0.0",
