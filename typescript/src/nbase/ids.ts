@@ -30,7 +30,7 @@ const MAX_UINT64 = 0xffffffffffffffffn;
 const MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
 
 /** Keys whose integer values must survive `JSON.parse` without rounding. */
-const PRECISION_KEYS = new Set(['id', 'ids', 'metadata']);
+const PRECISION_KEYS = new Set(['id', 'src', 'dst', 'ids', 'metadata']);
 
 const DECIMAL_ID = /^\d{1,20}$/;
 
@@ -163,7 +163,7 @@ export function preserveIdPrecision(raw: string): string {
 /** Rewrites the value that starts at `start` for a known precision key. */
 function transformValue(raw: string, start: number, key: string): { text: string; end: number } {
   const first = raw[start];
-  if (key === 'id') {
+  if (key === 'id' || key === 'src' || key === 'dst') {
     if (first !== undefined && first >= '0' && first <= '9') {
       let end = start;
       while (end < raw.length && /[0-9]/.test(raw[end] as string)) end++;

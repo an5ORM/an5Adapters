@@ -516,6 +516,226 @@ async function main() {
     await assert.rejects(() => db.table('User').indexVectorsInNBase(), /No NBase instance configured/);
   });
 
+  // ─── Full NBase SDK parity ──────────────────────────────────────────────────
+
+  console.log('\nFull NBase SDK parity:');
+
+  test('parseNBaseConnectionString accepts collection and namespace params', () => {
+    assert.strictEqual(parseNBaseConnectionString('nbase://localhost:1307?collection=docs_v2').collection, 'docs_v2');
+    assert.strictEqual(parseNBaseConnectionString('nbase://localhost:1307?namespace=ns_1').collection, 'ns_1');
+  });
+
+  test('preserveIdPrecision protects uint64 src/dst relationship ids', () => {
+    const raw = '{"src":9007199254740993,"dst":9007199254740995,"id":7}';
+    const parsed = JSON.parse(preserveIdPrecision(raw));
+    assert.strictEqual(parsed.src, '9007199254740993');
+    assert.strictEqual(parsed.dst, '9007199254740995');
+    assert.strictEqual(parsed.id, 7);
+  });
+
+  await atest('rejects HTTP redirects and reserved metadata keys', async () => {
+    let seenRedirect = null;
+    const { impl } = stubFetch({ 'GET /health': { body: { status: 'ok' } } });
+    const nbase = new NBaseVectorClient({
+      url: 'http://localhost:1307',
+      token: 'tok',
+      fetchImpl: (url, init) => { seenRedirect = init.redirect; return impl(url, init); },
+    });
+    await nbase.health();
+    assert.strictEqual(seenRedirect, 'error');
+    await assert.rejects(() => nbase.upsert('u1', [1, 2], { metadata: { constructor: 'bad' } }), /reserved key/);
+    await assert.rejects(() => nbase.deleteByFilter({}), /must not be empty/);
+    assert.throws(() => nbase.collection('bad/name'), /Collection name must match/);
+  });
+
+  await atest('multi-collection management and scoped request routing', async () => {
+    const { nbase, calls } = client({
+      'GET /api/collections': { body: { collections: [{ name: 'qwen3', dim: 4 }] } },
+      'POST /api/collections': { body: { name: 'qwen3', dim: 4, metric: 'cosine' } },
+      'GET /api/collections/qwen3': { body: { name: 'qwen3', dim: 4 } },
+      'DELETE /api/collections/qwen3': { body: { deleted: true } },
+      'GET /api/collections/qwen3/stats': { body: { active_vectors: 2 } },
+      'GET /health': { body: { status: 'ok' } },
+      'POST /api/collections/qwen3/vectors/upsert': { body: { success: true } },
+    });
+    await nbase.listCollections();
+    await nbase.createCollection({ name: 'qwen3', dim: 4, metric: 'cosine', cacheSize: 64 });
+    await nbase.getCollection('qwen3');
+    const scoped = nbase.collection('qwen3');
+    assert.strictEqual(scoped.activeCollection, 'qwen3');
+    await scoped.health();
+    await scoped.stats();
+    await scoped.upsert('User:1', [1, 2, 3, 4], { metadata: { tag: 'a' }, text: 'hello' });
+    await nbase.deleteCollection('qwen3');
+    assert.ok(calls.some((c) => c.key === 'GET /health'), 'health stays unscoped');
+    assert.ok(calls.some((c) => c.key === 'GET /api/collections/qwen3/stats'), 'stats is scoped');
+    assert.ok(calls.some((c) => c.key === 'POST /api/collections/qwen3/vectors/upsert'), 'writes are scoped');
+  });
+
+  await atest('batch CRUD, patch, metadata, and text helpers hit exact SDK routes', async () => {
+    const wire1 = toNBaseId('Doc:1');
+    const { nbase, calls } = client({
+      'POST /api/vectors/upsert': { body: { success: true } },
+      'PATCH /api/vectors/patch': { body: { updated: 1 } },
+      'POST /api/vectors/get': { body: { results: [] } },
+      'POST /api/vectors/exists': { body: { exists: [true] } },
+      'POST /api/vectors/delete': { body: { deleted: 1 } },
+      'GET /api/vectors/count': { body: { count: 3 } },
+      'POST /api/vectors/count': { body: { count: 1 } },
+      [`GET /api/vectors/${wire1}/metadata`]: { body: { tag: 'v1' } },
+      'POST /api/vectors/metadata': { body: { success: true } },
+      'POST /api/vectors/metadata/get': { body: { items: [] } },
+      'POST /api/vectors/metadata/delete': { body: { deleted: 1 } },
+      [`DELETE /api/vectors/${wire1}/metadata`]: { body: { deleted: true } },
+      [`GET /api/vectors/${wire1}/text`]: { body: { text: 'hello' } },
+      'POST /api/vectors/text': { body: { success: true } },
+      'POST /api/vectors/text/get': { body: { items: [] } },
+      'POST /api/vectors/text/delete': { body: { deleted: 1 } },
+      [`DELETE /api/vectors/${wire1}/text`]: { body: { deleted: true } },
+    });
+    await nbase.addMany([{ id: 'Doc:1', vector: [1, 0], text: 'hi' }], { upsert: true, threads: 2 });
+    await nbase.patch('Doc:1', { metadata: { tag: 'v2' }, replaceMetadata: true });
+    await nbase.getMany(['Doc:1'], { includeText: true });
+    await nbase.existsMany(['Doc:1']);
+    await nbase.deleteMany(['Doc:1']);
+    await nbase.deleteByFilter([{ key: 'tag', op: 'eq', value: 'old' }]);
+    assert.strictEqual((await nbase.count()).count, 3);
+    assert.strictEqual((await nbase.count({ tag: 'v2' })).count, 1);
+    await nbase.getMetadata('Doc:1');
+    await nbase.setMetadata('Doc:1', { tag: 'v2' });
+    await nbase.getMetadataMany(['Doc:1']);
+    await nbase.deleteMetadataMany(['Doc:1']);
+    await nbase.deleteMetadata('Doc:1');
+    await nbase.getText('Doc:1');
+    await nbase.setText('Doc:1', 'searchable text');
+    await nbase.getTextMany(['Doc:1']);
+    await nbase.deleteTextMany(['Doc:1']);
+    await nbase.deleteText('Doc:1');
+    assert.ok(calls.some((c) => c.key === 'PATCH /api/vectors/patch' && c.body.items[0].replaceMetadata === true));
+    assert.ok(calls.some((c) => c.key === 'POST /api/vectors/delete' && Array.isArray(c.body.filters)));
+  });
+
+  await atest('search suite (batch, metadata, similar, radius, text, hybrid, graph, distance, rerank)', async () => {
+    const { nbase, calls } = client({
+      'POST /api/search/batch': { body: { results: [] } },
+      'POST /api/search/metadata': { body: { results: [] } },
+      'POST /api/search/similar': { body: { results: [] } },
+      'POST /api/search/radius': { body: { results: [{ id: 1, distance: 0.1 }] } },
+      'POST /api/search/radius/batch': { body: { results: [] } },
+      'POST /api/search/text': { body: { results: [{ id: 2, distance: 0.2, text: 'doc' }] } },
+      'POST /api/search/text/batch': { body: { results: [] } },
+      'POST /api/search/hybrid': { body: { results: [{ id: 3, distance: 0.05 }] } },
+      'POST /api/search/hybrid/batch': { body: { results: [] } },
+      'POST /api/search/relationships': { body: { relationships: [] } },
+      'POST /api/search/communities': { body: { communities: [] } },
+      'POST /api/distance': { body: { distances: [0.0] } },
+      'POST /api/rerank': { body: { results: [] } },
+    });
+    await nbase.searchBatch([[1, 0]], { k: 2 });
+    await nbase.searchMetadata({ kind: 'doc' }, { limit: 10, includeText: true });
+    await nbase.searchSimilar(['Doc:1'], { k: 3 });
+    assert.strictEqual((await nbase.searchRadius([1, 0], 0.5)).length, 1);
+    await nbase.searchRadiusBatch([[1, 0]], 0.5);
+    assert.strictEqual((await nbase.searchText('hello', { k: 2 }))[0].text, 'doc');
+    await nbase.searchTextBatch(['hello'], { k: 2 });
+    assert.strictEqual((await nbase.searchHybrid([1, 0], 'hello', { alpha: 0.5, rrfK: 60 }))[0].distance, 0.05);
+    await nbase.searchHybridBatch([{ query: [1, 0], text: 'hello' }], { k: 2 });
+    await nbase.searchRelationships({ limit: 5 });
+    await nbase.searchCommunities({ limit: 5 });
+    assert.deepStrictEqual((await nbase.distance([1, 0], [[1, 0]], { metric: 'cosine' })).distances, [0.0]);
+    await nbase.rerank([{ id: 'Doc:1', distance: 0.2 }], { method: 'diversity', lambda: 0.5, k: 1 });
+    assert.ok(calls.some((c) => c.key === 'POST /api/search/hybrid' && c.body.text === 'hello'));
+    assert.ok(calls.some((c) => c.key === 'POST /api/rerank' && c.body.method === 'diversity'));
+  });
+
+  await atest('admin, cache, NDJSON export/import, and agent memory / MCP helpers', async () => {
+    const wireMem = toNBaseId('mem:1');
+    const ndjsonLine = '{"id":9007199254740993,"vector":[1,0],"text":"edge"}';
+    const { nbase, calls } = client({
+      'POST /api/admin/save': { body: { ok: true } },
+      'POST /api/admin/checkpoint': { body: { ok: true } },
+      'POST /api/admin/compact': { body: { ok: true } },
+      'POST /api/admin/rebuild': { body: { ok: true } },
+      'POST /api/admin/cache': { body: { ok: true } },
+      'POST /api/vectors/export': { raw: ndjsonLine + '\n' },
+      'POST /api/vectors/import?upsert=true&threads=2': { body: { success: true, imported: 1 } },
+      'POST /api/vectors/upsert': { body: { success: true } },
+      'POST /api/search/hybrid': { body: { results: [{ id: 1, distance: 0.1, text: 'fact' }] } },
+      'POST /api/search/text': { body: { results: [{ id: 1, distance: 0.2, text: 'fact' }] } },
+      'POST /api/search/metadata': { body: { results: [] } },
+      [`DELETE /api/vectors/${wireMem}`]: { body: { deleted: true } },
+    });
+    await nbase.save();
+    await nbase.checkpoint();
+    await nbase.compact();
+    await nbase.rebuild();
+    await nbase.setCacheCapacity(128);
+    await nbase.clearCache();
+    const exported = await nbase.exportVectors({ includeText: true });
+    assert.strictEqual(exported[0].id, '9007199254740993');
+    const imp = await nbase.importVectors([{ id: 'mem:1', vector: [1, 0], text: 'edge' }], { upsert: true, threads: 2 });
+    assert.strictEqual(imp.imported, 1);
+    await nbase.remember('mem:1', 'fact', { vector: [1, 0], category: 'prefs', agentId: 'a1' });
+    await nbase.recall('fact', { vector: [1, 0], category: 'prefs', agentId: 'a1' });
+    await nbase.recall('fact', { category: 'prefs', agentId: 'a1' });
+    await nbase.listMemories({ category: 'prefs', agentId: 'a1' });
+    await nbase.forget('mem:1');
+    const mcp = nbase.mcpConfig({ serverName: 'local-nbase' });
+    assert.deepStrictEqual(mcp.mcpServers['local-nbase'], { command: 'nbase-mcp', args: ['--url', 'http://localhost:1307'] });
+    assert.ok(calls.some((c) => c.key === 'POST /api/vectors/upsert' && c.body.metadata.kind === 'agent_memory'));
+    assert.ok(calls.some((c) => c.key === 'POST /api/admin/cache' && c.body.max_entries === 128));
+  });
+
+  await atest('AdapterTableClient forwards NBase collection, hybrid text, rerank, and textField upsert options', async () => {
+    const { db, nbaseCalls, execCalls } = setupAdapter({
+      'POST /api/collections/kb_v2/search/hybrid': {
+        body: { results: [{ id: 'User:u1', distance: 0.08, metadata: { an5Id: 'u1', an5Model: 'User' } }] },
+      },
+      'POST /api/collections/kb_v2/vectors/upsert': {
+        body: { success: true, added: 1 },
+      },
+    });
+
+    const rows = await db.table('User').vectorSearch({
+      vector: [1, 0],
+      text: 'alice profile',
+      collection: 'kb_v2',
+      take: 2,
+      rerank: true,
+      rerankingMethod: 'diversity',
+      rerankLambda: 0.6,
+      alpha: 0.5,
+      rrfK: 60,
+    });
+    assert.strictEqual(rows.length, 1);
+    assert.strictEqual(rows[0].email, 'alice@example.com');
+    const hybridCall = nbaseCalls.find((c) => c.key === 'POST /api/collections/kb_v2/search/hybrid');
+    assert.ok(hybridCall, 'vectorSearch should route hybrid query to scoped collection');
+    assert.strictEqual(hybridCall.body.text, 'alice profile');
+    assert.strictEqual(hybridCall.body.rerank, true);
+    assert.strictEqual(hybridCall.body.rerankingMethod, 'diversity');
+    assert.strictEqual(hybridCall.body.rerankLambda, 0.6);
+
+    const { impl, calls: idxCalls } = stubFetch({
+      'POST /api/collections/kb_v2/vectors/upsert': { body: { success: true, added: 1 } },
+    });
+    const { engine: idxEngine } = fakeEngine(() => [
+      { id: 'u1', email: 'alice@example.com', bio: 'engineer', embedding: JSON.stringify([1, 0]) },
+    ]);
+    const idxDb = createAn5Adapter({ connectionString: 'sqlserver://localhost:1433;database=test', engine: idxEngine });
+    attachNBase(idxDb, impl);
+    const indexed = await idxDb.table('User').indexVectors({
+      vectorField: 'embedding',
+      textField: 'bio',
+      collection: 'kb_v2',
+      upsert: true,
+    });
+    assert.strictEqual(indexed.indexed, 1);
+    const upsertCall = idxCalls.find((c) => c.key === 'POST /api/collections/kb_v2/vectors/upsert');
+    assert.ok(upsertCall, 'indexVectors should scope to kb_v2 and upsert when requested');
+    assert.strictEqual(upsertCall.body.vectors[0].text, 'engineer');
+    assert.ok(execCalls.length >= 1);
+  });
 
   console.log(`\n=== Results: ${passed} passed, ${failed} failed ===\n`);
   process.exit(failed > 0 ? 1 : 0);

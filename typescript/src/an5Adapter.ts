@@ -1637,6 +1637,53 @@ export class AdapterTableClient<T = any> {
     });
   }
 
+  // Runs vector or hybrid search against an optional collection-scoped NBase client.
+  private async runNBaseSearch(
+    nbase: { client: NBaseVectorClient; config: NBaseAdapterConfig },
+    args: {
+      vector?: number[] | null;
+      text?: string | null;
+      collection?: string;
+      namespace?: string;
+      efSearch?: number;
+      maxDistance?: number;
+      includeText?: boolean;
+      rerank?: boolean;
+      rerankingMethod?: string;
+      rerankLambda?: number;
+      rerankWeights?: Record<string, number>;
+      alpha?: number;
+      rrfK?: number;
+    },
+    metric: 'cosine' | 'euclidean' | 'dot',
+    take: number,
+  ) {
+    const { client, config } = nbase;
+    const scopeName = args.collection || args.namespace;
+    const targetClient = scopeName ? client.collection(scopeName) : client;
+    const searchOptions = {
+      k: take,
+      // NBase ranks by cosine, euclidean or inner product; the metric goes
+      // through unchanged so a dot-product request is ranked as one.
+      distanceMetric: metric,
+      includeMetadata: true,
+      ...(config.method ? { method: config.method } : {}),
+      ...(args.efSearch !== undefined ? { efSearch: args.efSearch } : {}),
+      ...(args.maxDistance !== undefined ? { maxDistance: args.maxDistance } : {}),
+      ...(args.includeText !== undefined ? { includeText: args.includeText } : {}),
+      ...(args.rerank !== undefined ? { rerank: args.rerank } : {}),
+      ...(args.rerankingMethod ? { rerankingMethod: args.rerankingMethod } : {}),
+      ...(args.rerankLambda !== undefined ? { rerankLambda: args.rerankLambda } : {}),
+      ...(args.rerankWeights ? { rerankWeights: args.rerankWeights } : {}),
+      ...(args.alpha !== undefined ? { alpha: args.alpha } : {}),
+      ...(args.rrfK !== undefined ? { rrfK: args.rrfK } : {}),
+    };
+    if (args.text) {
+      return targetClient.searchHybrid(args.vector ?? null, args.text, searchOptions);
+    }
+    return targetClient.search(args.vector ?? [], searchOptions);
+  }
+
   /**
    * Runs similarity search in NBase and hydrates the matching rows from the
    * relational table, keeping the `{ ...row, distance }` shape the other
@@ -1644,22 +1691,31 @@ export class AdapterTableClient<T = any> {
    */
   private async searchViaNBase(
     nbase: { client: NBaseVectorClient; config: NBaseAdapterConfig },
-    args: { vector: number[]; take?: number; where?: any },
+    args: {
+      vector?: number[] | null;
+      text?: string | null;
+      take?: number;
+      where?: any;
+      collection?: string;
+      namespace?: string;
+      efSearch?: number;
+      maxDistance?: number;
+      includeText?: boolean;
+      rerank?: boolean;
+      rerankingMethod?: string;
+      rerankLambda?: number;
+      rerankWeights?: Record<string, number>;
+      alpha?: number;
+      rrfK?: number;
+    },
     metric: 'cosine' | 'euclidean' | 'dot',
     take: number,
   ): Promise<(T & { distance: number })[]> {
-    const { client, config } = nbase;
+    const { config } = nbase;
     const idField = config.idField ?? 'an5Id';
     const modelField = config.modelField ?? 'an5Model';
 
-    const results = await client.search(args.vector, {
-      k: take,
-      // NBase ranks by cosine, euclidean or inner product; the metric goes
-      // through unchanged so a dot-product request is ranked as one.
-      distanceMetric: metric,
-      includeMetadata: true,
-      ...(config.method ? { method: config.method } : {}),
-    });
+    const results = await this.runNBaseSearch(nbase, args, metric, take);
 
     // Map each hit back to its row id. The wire id is the uint64 NBase
     // assigned, so the row id has to come from the metadata an5 wrote when the
@@ -1710,19 +1766,29 @@ export class AdapterTableClient<T = any> {
    */
   private async searchViaNBaseOnly(
     nbase: { client: NBaseVectorClient; config: NBaseAdapterConfig },
-    args: { vector: number[]; take?: number },
+    args: {
+      vector?: number[] | null;
+      text?: string | null;
+      take?: number;
+      collection?: string;
+      namespace?: string;
+      efSearch?: number;
+      maxDistance?: number;
+      includeText?: boolean;
+      rerank?: boolean;
+      rerankingMethod?: string;
+      rerankLambda?: number;
+      rerankWeights?: Record<string, number>;
+      alpha?: number;
+      rrfK?: number;
+    },
     metric: 'cosine' | 'euclidean' | 'dot',
     take: number,
   ): Promise<Array<Record<string, unknown> & { distance: number }>> {
-    const { client, config } = nbase;
+    const { config } = nbase;
     const idField = config.idField ?? 'an5Id';
     const modelField = config.modelField ?? 'an5Model';
-    const results = await client.search(args.vector, {
-      k: take,
-      distanceMetric: metric,
-      includeMetadata: true,
-      ...(config.method ? { method: config.method } : {}),
-    });
+    const results = await this.runNBaseSearch(nbase, args, metric, take);
 
     return results.map((hit) => {
       const metadata = { ...(hit.metadata ?? {}) };
@@ -1741,7 +1807,12 @@ export class AdapterTableClient<T = any> {
           ? `${resolved.model}:${resolved.id}`
           : resolved.id
         : hit.id;
-      return { id: originalId, ...metadata, distance: hit.distance };
+      return {
+        id: originalId,
+        ...metadata,
+        ...(hit.text !== undefined ? { text: hit.text } : {}),
+        distance: hit.distance,
+      };
     });
   }
 
@@ -1769,9 +1840,13 @@ export class AdapterTableClient<T = any> {
    */
   async indexVectorsInNBase(args: {
     vectorField?: string;
+    textField?: string;
     where?: any;
     take?: number;
     batchSize?: number;
+    collection?: string;
+    namespace?: string;
+    upsert?: boolean;
   } = {}): Promise<{ indexed: number }> {
     const nbase = this.adapter.nbaseClient?.() ?? null;
     if (!nbase) {
@@ -1786,6 +1861,9 @@ export class AdapterTableClient<T = any> {
       );
     }
     const vectorField = args.vectorField || 'embedding';
+    const textField = args.textField;
+    const scopeName = args.collection || args.namespace;
+    const targetClient = scopeName ? nbase.client.collection(scopeName) : nbase.client;
     const batchSize = args.batchSize ?? 200;
     const pk = this.primaryKeyColumn();
     const rows = await this.findMany({ ...(args.where ? { where: args.where } : {}), ...(args.take ? { take: args.take } : {}) });
@@ -1795,7 +1873,8 @@ export class AdapterTableClient<T = any> {
       const batch = rows.slice(i, i + batchSize);
       const vectors = batch
         .map((row) => {
-          const raw = (row as Record<string, unknown>)[vectorField];
+          const record = row as Record<string, unknown>;
+          const raw = record[vectorField];
           if (raw === undefined || raw === null) return null;
           let vector: number[];
           try {
@@ -1804,20 +1883,27 @@ export class AdapterTableClient<T = any> {
             return null;
           }
           if (!Array.isArray(vector) || vector.length === 0) return null;
+          const rawText = textField ? record[textField] : undefined;
           return {
-            id: buildVectorId(this.modelName, String((row as Record<string, unknown>)[pk])),
+            id: buildVectorId(this.modelName, String(record[pk])),
             vector,
             metadata: {
-              [nbase.config.idField ?? 'an5Id']: String((row as Record<string, unknown>)[pk]),
+              [nbase.config.idField ?? 'an5Id']: String(record[pk]),
               [nbase.config.modelField ?? 'an5Model']: this.modelName,
             },
+            ...(rawText !== undefined && rawText !== null ? { text: String(rawText) } : {}),
           };
         })
         .filter((v): v is NonNullable<typeof v> => v !== null);
 
       if (vectors.length === 0) continue;
-      const result = await nbase.client.addVectors(vectors);
-      indexed += result.count;
+      if (args.upsert) {
+        const result = await targetClient.addMany(vectors, { upsert: true });
+        indexed += Number(result.added ?? result.count ?? vectors.length);
+      } else {
+        const result = await targetClient.addVectors(vectors);
+        indexed += result.count;
+      }
     }
     return { indexed };
   }
@@ -1828,11 +1914,13 @@ export class AdapterTableClient<T = any> {
    */
   async indexVectors(args: {
     vectorField?: string;
+    textField?: string;
     where?: any;
     take?: number;
     batchSize?: number;
     collection?: string;
     namespace?: string;
+    upsert?: boolean;
   } = {}): Promise<{ indexed: number }> {
     const store = this.adapter.vectorStore?.() ?? null;
     if (!store) {
@@ -1964,7 +2052,8 @@ export class AdapterTableClient<T = any> {
   }
 
   async vectorSearch(args: {
-    vector: number[];
+    vector?: number[];
+    text?: string;
     take?: number;
     where?: any;
     vectorField?: string;
@@ -1973,6 +2062,15 @@ export class AdapterTableClient<T = any> {
     vectorStrategy?: VectorStrategyPreference;
     collection?: string;
     namespace?: string;
+    efSearch?: number;
+    maxDistance?: number;
+    includeText?: boolean;
+    rerank?: boolean;
+    rerankingMethod?: string;
+    rerankLambda?: number;
+    rerankWeights?: Record<string, number>;
+    alpha?: number;
+    rrfK?: number;
   }): Promise<(T & { distance: number })[]> {
     const vectorField = args.vectorField || 'embedding';
     const METRICS = ['cosine', 'euclidean', 'dot'];
@@ -1998,20 +2096,26 @@ export class AdapterTableClient<T = any> {
         return await this.searchViaNBase(nbase, args, metric, take);
       } catch (err) {
         if (!(err instanceof NBaseError)) throw err;
+        if (!Array.isArray(args.vector) || args.vector.length === 0) throw err;
         // A NBase outage must not take vector search down with it; fall through
         // to the database instead of failing the query.
         console.warn(`[an5] NBase vector search unavailable (${err.message}); falling back to ${this.dialect}.`);
       }
     }
 
+    if (!Array.isArray(args.vector)) {
+      throw new Error('vectorSearch requires a query vector when NBase is not configured.');
+    }
+    const denseArgs = { ...args, vector: args.vector };
+
     // 0b. External VectorStoreProvider (Qdrant, Chroma, Pinecone, Weaviate, Milvus).
     const vectorStore = this.adapter.vectorStore?.() ?? null;
     if (vectorStore) {
       try {
         if (this.adapter.vectorStoreOnly) {
-          return (await this.searchViaVectorStoreOnly(vectorStore, args, metric, take)) as (T & { distance: number })[];
+          return (await this.searchViaVectorStoreOnly(vectorStore, denseArgs, metric, take)) as (T & { distance: number })[];
         }
-        return await this.searchViaVectorStore(vectorStore, args, metric, take);
+        return await this.searchViaVectorStore(vectorStore, denseArgs, metric, take);
       } catch (err) {
         if (!(err instanceof VectorProviderError)) throw err;
         console.warn(`[an5] ${vectorStore.provider} vector search unavailable (${err.message}); falling back to ${this.dialect}.`);
@@ -2041,7 +2145,7 @@ export class AdapterTableClient<T = any> {
         rawTable: this.rawTableName,
         column: col,
         rawColumn: vectorField,
-        vector: args.vector,
+        vector: denseArgs.vector,
         metric,
         take,
         tail: whereSql ? ` WHERE ${whereSql}` : '',
@@ -2050,7 +2154,7 @@ export class AdapterTableClient<T = any> {
       });
       if (ranked) return this.decodeVectorFields(ranked.rows) as (T & { distance: number })[];
       // No in-database strategy: score the column in the client instead.
-      return this.scoreVectorsInMemory(args, metric, take, vectorField);
+      return this.scoreVectorsInMemory(denseArgs, metric, take, vectorField);
     } else if (this.dialect === 'mssql') {
       const distFn = metric === 'cosine' ? 'cosine' : metric === 'euclidean' ? 'euclidean' : 'dot';
       const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, '', this.whereContext());
@@ -2078,7 +2182,7 @@ export class AdapterTableClient<T = any> {
     }
 
     // 2. Fallback: in-memory similarity computation when native vector support is unavailable
-    return this.scoreVectorsInMemory(args, metric, take, vectorField);
+    return this.scoreVectorsInMemory(denseArgs, metric, take, vectorField);
   }
 
   /**

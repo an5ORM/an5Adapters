@@ -15,12 +15,26 @@ import {
   NBaseError,
   createNBaseVectorClient,
   type NBaseClientConfig,
+  type NBaseCollectionInfo,
+  type NBaseCollectionOptions,
+  type NBaseExportOptions,
+  type NBaseFilter,
+  type NBaseFilterCondition,
+  type NBaseFilterOp,
   type NBaseHealth,
+  type NBaseHybridQuery,
+  type NBaseImportOptions,
+  type NBaseMemoryOptions,
+  type NBaseMetadataItem,
   type NBaseMetric,
+  type NBasePatchItem,
+  type NBaseRecallOptions,
+  type NBaseRerankOptions,
   type NBaseSearchMode,
   type NBaseSearchOptions,
   type NBaseSearchResult,
   type NBaseStats,
+  type NBaseTextItem,
   type NBaseVector,
   type NBaseVectorRecord,
 } from './client';
@@ -79,10 +93,12 @@ function buildOptions(url: string, query?: string): NBaseAdapterConfig {
   const timeoutMs = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : undefined;
   const idField = nonEmptyNBaseParam(params, 'idField');
   const modelField = nonEmptyNBaseParam(params, 'modelField');
+  const collection = nonEmptyNBaseParam(params, 'collection', 'namespace');
   const method = nonEmptyNBaseParam(params, 'method') as 'hnsw' | 'clustered' | undefined;
   return {
     url: withScheme,
     ...(token ? { token } : {}),
+    ...(collection ? { collection } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(idField ? { idField } : {}),
     ...(modelField ? { modelField } : {}),
@@ -142,12 +158,26 @@ export { NBaseVectorClient, NBaseError, createNBaseVectorClient };
 export { hashNBaseId, isNBaseNumericId, originalIdFromMetadata, preserveIdPrecision, resolveNBaseHit, toNBaseId };
 export type {
   NBaseClientConfig,
+  NBaseCollectionInfo,
+  NBaseCollectionOptions,
+  NBaseExportOptions,
+  NBaseFilter,
+  NBaseFilterCondition,
+  NBaseFilterOp,
   NBaseHealth,
+  NBaseHybridQuery,
+  NBaseImportOptions,
+  NBaseMemoryOptions,
+  NBaseMetadataItem,
   NBaseMetric,
+  NBasePatchItem,
+  NBaseRecallOptions,
+  NBaseRerankOptions,
   NBaseSearchMode,
   NBaseSearchOptions,
   NBaseSearchResult,
   NBaseStats,
+  NBaseTextItem,
   NBaseVector,
   NBaseVectorRecord,
 };
