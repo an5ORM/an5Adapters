@@ -292,6 +292,75 @@ class TestPythonVectorProviders(unittest.TestCase):
             client.delete_collection("default")
         self.assertEqual(client.delete_collection("docs_v2")["deleted"], True)
 
+    def test_table_client_text_and_hybrid_vector_search(self):
+        from an5_adapter import An5Adapter
+        from base.metadata import set_adapter_metadata
+
+        set_adapter_metadata(
+            {
+                "modelToTable": {"Document": "documents"},
+                "modelFields": {
+                    "Document": [
+                        {"name": "id", "type": "string", "sql": "TEXT", "isId": True},
+                        {"name": "title", "type": "string", "sql": "TEXT"},
+                        {"name": "embedding", "type": "vector", "sql": "TEXT"},
+                    ]
+                },
+            }
+        )
+        db = None
+        try:
+            db = An5Adapter(":memory:")
+            db.execute("CREATE TABLE documents (id TEXT PRIMARY KEY, title TEXT, embedding TEXT)")
+            db.execute("INSERT INTO documents VALUES ('d1', 'Neural search', '[1.0, 0.0, 0.0]')")
+            db.execute("INSERT INTO documents VALUES ('d2', 'BM25 ranking', '[0.0, 1.0, 0.0]')")
+            calls = []
+
+            def req(method, url, headers, body, timeout_s):
+                path = "/" + url.split("://", 1)[1].split("/", 1)[1] if "://" in url else url
+                calls.append({"method": method, "path": path, "body": body})
+                if path == "/api/collections/docs_tc/vectors":
+                    return {"added": len(body["vectors"])}
+                if path == "/api/collections/docs_tc/search/text":
+                    return {"results": [{"id": 2, "distance": 0.12, "metadata": {"an5Id": "d2", "an5Model": "Document"}}]}
+                if path == "/api/collections/docs_tc/search/hybrid":
+                    return {"results": [{"id": 1, "distance": 0.03, "metadata": {"an5Id": "d1", "an5Model": "Document"}}, {"id": 2, "distance": 0.08, "metadata": {"an5Id": "d2", "an5Model": "Document"}}]}
+                raise VectorProviderError("nbase", f"unexpected {path}", status=404)
+
+            store = create_vector_store("nbase://localhost:1307?collection=docs_tc", requester=req)
+            db.set_vector_store(store)
+            docs = db.table("Document")
+            res = docs.index_vectors(vector_field="embedding", text_field="title", collection="docs_tc")
+            self.assertEqual(res["indexed"], 2)
+            self.assertEqual(calls[0]["body"]["vectors"][0]["text"], "Neural search")
+
+            txt_hits = docs.vector_search(text="ranking", take=2, rerank=True, include_text=True, collection="docs_tc")
+            self.assertEqual([r["id"] for r in txt_hits], ["d2"])
+            self.assertEqual(calls[1]["path"], "/api/collections/docs_tc/search/text")
+
+            hyb_hits = docs.vector_search(
+                vector=[1.0, 0.0, 0.0],
+                text="neural",
+                take=2,
+                alpha=0.7,
+                rrf_k=60,
+                rerank=True,
+                include_text=True,
+                collection="docs_tc",
+            )
+            self.assertEqual([r["id"] for r in hyb_hits], ["d1", "d2"])
+            self.assertEqual(calls[2]["body"]["alpha"], 0.7)
+            self.assertEqual(calls[2]["body"]["rrfK"], 60)
+
+            qdrant = create_vector_store("qdrant://localhost:6333/docs_q", requester=lambda *a: {})
+            db.set_vector_store(qdrant)
+            with self.assertRaises(ValueError):
+                docs.vector_search(vector=[1.0, 0.0, 0.0], text="neural")
+        finally:
+            if db is not None:
+                db.close()
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()

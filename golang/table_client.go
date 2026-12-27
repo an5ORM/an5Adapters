@@ -162,17 +162,23 @@ type GroupByArgs struct {
 // VectorSearchArgs configures a VectorSearch query.
 type VectorSearchArgs struct {
 	Vector         []float64
+	Text           string
 	Take           int
 	Where          interface{}
 	VectorField    string
 	DistanceMetric string
 	Collection     string
 	Namespace      string
+	Alpha          *float64
+	RrfK           *int
+	Rerank         *bool
+	IncludeText    bool
 }
 
 // IndexVectorsArgs configures an IndexVectors batch indexing run into the attached VectorStore.
 type IndexVectorsArgs struct {
 	VectorField string
+	TextField   string
 	Where       interface{}
 	Take        int
 	BatchSize   int
@@ -1411,14 +1417,20 @@ func (t *TableClient) IndexVectors(ctx context.Context, args *IndexVectorsArgs) 
 			if rid == "" {
 				continue
 			}
-			records = append(records, vector.VectorRecord{
+			rec := vector.VectorRecord{
 				ID:     fmt.Sprintf("%s:%s", t.TableName, rid),
 				Vector: vec,
 				Metadata: map[string]interface{}{
 					t.Adapter.VectorStore.IDField():    rid,
 					t.Adapter.VectorStore.ModelField(): t.TableName,
 				},
-			})
+			}
+			if args.TextField != "" {
+				if rawText, hasText := resolveRowFieldValue(row, args.TextField); hasText && rawText != nil {
+					rec.Text = fmt.Sprint(rawText)
+				}
+			}
+			records = append(records, rec)
 		}
 		if len(records) > 0 {
 			count, err := t.Adapter.VectorStore.Upsert(ctx, records, &vector.UpsertOptions{
@@ -1438,19 +1450,20 @@ func (t *TableClient) searchViaVectorStore(
 	ctx context.Context,
 	store vector.VectorStoreProvider,
 	targetVector []float64,
-	take int,
-	distanceMetric string,
-	collection string,
-	namespace string,
+	opts *vector.SearchOptions,
 ) ([]map[string]interface{}, error) {
 	includeMeta := true
-	hits, err := store.Search(ctx, targetVector, &vector.SearchOptions{
-		K:               take,
-		DistanceMetric:  distanceMetric,
-		IncludeMetadata: &includeMeta,
-		Collection:      collection,
-		Namespace:       namespace,
-	})
+	copied := vector.SearchOptions{}
+	if opts != nil {
+		copied = *opts
+	}
+	copied.IncludeMetadata = &includeMeta
+	take := copied.K
+	if take <= 0 {
+		take = 10
+		copied.K = take
+	}
+	hits, err := runVectorStoreSearch(ctx, store, targetVector, &copied)
 	if err != nil {
 		return nil, err
 	}
@@ -1557,18 +1570,36 @@ func (t *TableClient) VectorSearch(ctx context.Context, args *VectorSearchArgs) 
 		distanceMetric = "cosine"
 	}
 
+	if len(args.Vector) == 0 && strings.TrimSpace(args.Text) == "" {
+		return nil, fmt.Errorf("vectorSearch requires a query vector or non-empty text")
+	}
+
 	if store := t.Adapter.VectorStore; store != nil {
-		if t.Adapter.VectorStoreOnly || t.Adapter.DB == nil {
-			return t.Adapter.searchVectorStoreOnly(ctx, args.Vector, take, distanceMetric, args.Collection, args.Namespace)
+		searchOpts := &vector.SearchOptions{
+			K:              take,
+			DistanceMetric: distanceMetric,
+			Collection:     args.Collection,
+			Namespace:      args.Namespace,
+			Text:           args.Text,
+			Alpha:          args.Alpha,
+			RrfK:           args.RrfK,
+			Rerank:         args.Rerank,
+			IncludeText:    args.IncludeText,
 		}
-		hydrated, err := t.searchViaVectorStore(ctx, store, args.Vector, take, distanceMetric, args.Collection, args.Namespace)
+		if t.Adapter.VectorStoreOnly || t.Adapter.DB == nil {
+			return t.Adapter.searchVectorStoreHitsOnly(ctx, args.Vector, searchOpts)
+		}
+		hydrated, err := t.searchViaVectorStore(ctx, store, args.Vector, searchOpts)
 		if err == nil {
 			return hydrated, nil
 		}
 		var vpErr *vector.VectorProviderError
-		if !errors.As(err, &vpErr) {
+		if !errors.As(err, &vpErr) || len(args.Vector) == 0 {
 			return nil, err
 		}
+	}
+	if len(args.Vector) == 0 {
+		return nil, fmt.Errorf("text/hybrid vectorSearch requires an NBase vector store")
 	}
 	if err := t.Adapter.requireRelationalDB(); err != nil {
 		return nil, err

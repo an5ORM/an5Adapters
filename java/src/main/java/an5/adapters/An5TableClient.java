@@ -770,6 +770,22 @@ public class An5TableClient {
       String collection,
       String namespace)
       throws SQLException, IOException, InterruptedException {
+    return indexVectors(vectorField, null, where, take, batchSize, collection, namespace);
+  }
+
+  /**
+   * Indexes matching relational vector rows (plus optional BM25 {@code textField}) into the
+   * attached external vector store in batches.
+   */
+  public int indexVectors(
+      String vectorField,
+      String textField,
+      Map<String, Object> where,
+      Integer take,
+      Integer batchSize,
+      String collection,
+      String namespace)
+      throws SQLException, IOException, InterruptedException {
     VectorStoreProvider store = adapter.vectorStore();
     if (store == null) {
       throw new IllegalStateException("No vector store configured on this adapter.");
@@ -781,6 +797,7 @@ public class An5TableClient {
     String field = (vectorField == null || vectorField.trim().isEmpty())
         ? "embedding"
         : vectorField.trim();
+    String textCol = (textField == null || textField.trim().isEmpty()) ? null : textField.trim();
     int chunk = (batchSize != null && batchSize.intValue() > 0) ? batchSize.intValue() : 200;
     FieldMeta idFieldMeta = resolveIdField(fields());
     String pk = (idFieldMeta != null && idFieldMeta.name != null && !idFieldMeta.name.isEmpty())
@@ -816,7 +833,10 @@ public class An5TableClient {
         Map<String, Object> meta = new LinkedHashMap<String, Object>();
         meta.put(store.idField(), rid);
         meta.put(store.modelField(), modelName);
-        batch.add(new VectorStoreProvider.VectorRecord(modelName + ":" + rid, vecList, meta));
+        Object rawText = textCol != null ? row.get(textCol) : null;
+        String textVal = rawText != null ? String.valueOf(rawText) : null;
+        batch.add(new VectorStoreProvider.VectorRecord(
+            modelName + ":" + rid, vecList, meta, (textVal != null && !textVal.isEmpty()) ? textVal : null));
       }
       if (!batch.isEmpty()) {
         indexed += store.upsert(batch, colOverride);
@@ -828,13 +848,32 @@ public class An5TableClient {
   private List<Map<String, Object>> searchViaVectorStore(
       VectorStoreProvider store,
       List<Double> queryVec,
+      String text,
       int limit,
       String metric,
       String collection,
-      String namespace)
+      String namespace,
+      Double alpha,
+      Integer rrfK,
+      Boolean rerank,
+      Boolean includeText)
       throws SQLException, IOException, InterruptedException {
-    List<VectorStoreProvider.SearchHit> hits =
-        store.search(queryVec, limit, metric, collection, namespace);
+    boolean hasVec = queryVec != null && !queryVec.isEmpty();
+    boolean hasText = text != null && !text.trim().isEmpty();
+    String colOverride = (collection != null && !collection.trim().isEmpty())
+        ? collection.trim()
+        : (namespace != null && !namespace.trim().isEmpty() ? namespace.trim() : null);
+    List<VectorStoreProvider.SearchHit> hits;
+    if (hasText) {
+      if (store.getKind() != VectorStoreProvider.Kind.NBASE) {
+        throw new IllegalArgumentException("Text or hybrid vectorSearch requires an NBase vector store.");
+      }
+      hits = hasVec
+          ? store.searchHybrid(queryVec, text, limit, metric, alpha, rrfK, rerank, includeText, colOverride)
+          : store.searchText(text, limit, includeText, rerank, colOverride);
+    } else {
+      hits = store.search(queryVec, limit, metric, collection, namespace);
+    }
     if (adapter.isVectorStoreOnly()) {
       List<Map<String, Object>> out = new ArrayList<Map<String, Object>>(hits.size());
       for (VectorStoreProvider.SearchHit hit : hits) {
@@ -942,9 +981,35 @@ public class An5TableClient {
       String collection,
       String namespace)
       throws SQLException {
+    return vectorSearch(vector, null, take, where, vectorField, metric, collection, namespace, null, null, null, null);
+  }
+
+  /**
+   * Similarity, BM25 text, or hybrid search with optional NBase {@code text}, {@code alpha},
+   * {@code rrfK}, {@code rerank}, and {@code includeText} options.
+   */
+  public List<Map<String, Object>> vectorSearch(
+      double[] vector,
+      String text,
+      Integer take,
+      Map<String, Object> where,
+      String vectorField,
+      String metric,
+      String collection,
+      String namespace,
+      Double alpha,
+      Integer rrfK,
+      Boolean rerank,
+      Boolean includeText)
+      throws SQLException {
     int limit = (take == null || take.intValue() <= 0) ? 10 : take.intValue();
     String field = vectorField == null || vectorField.isEmpty() ? "embedding" : vectorField;
     String distanceMetric = Vectors.normalizeMetric(metric);
+    boolean hasVec = vector != null && vector.length > 0;
+    boolean hasText = text != null && !text.trim().isEmpty();
+    if (!hasVec && !hasText) {
+      throw new IllegalArgumentException("vectorSearch requires a query vector or non-empty text.");
+    }
 
     VectorStoreProvider store = adapter.vectorStore();
     if (store != null) {
@@ -955,17 +1020,23 @@ public class An5TableClient {
         }
       }
       try {
-        return searchViaVectorStore(store, queryVec, limit, distanceMetric, collection, namespace);
+        return searchViaVectorStore(
+            store, queryVec, text, limit, distanceMetric, collection, namespace, alpha, rrfK, rerank, includeText);
       } catch (IOException e) {
-        if (adapter.isVectorStoreOnly()) {
+        if (adapter.isVectorStoreOnly() || !hasVec) {
           throw new SQLException("Vector store search failed: " + e.getMessage(), e);
         }
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
-        if (adapter.isVectorStoreOnly()) {
+        if (adapter.isVectorStoreOnly() || !hasVec) {
           throw new SQLException("Vector store search interrupted", e);
         }
       }
+    } else if (hasText) {
+      throw new IllegalStateException("Text or hybrid vectorSearch requires an NBase vector store.");
+    }
+    if (!hasVec) {
+      throw new IllegalArgumentException("vectorSearch requires a query vector when NBase is unavailable.");
     }
 
     Map<String, Object> params = new LinkedHashMap<String, Object>();

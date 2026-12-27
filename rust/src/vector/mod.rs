@@ -332,7 +332,34 @@ pub trait VectorStoreProvider: Send + Sync {
     }
     fn health(&self) -> VectorResult<Value>;
     fn upsert(&self, vectors: &[VectorRecord], collection: Option<&str>) -> VectorResult<usize>;
+    fn upsert_with_texts(
+        &self,
+        vectors: &[VectorRecord],
+        _texts: &[Option<String>],
+        collection: Option<&str>,
+    ) -> VectorResult<usize> {
+        self.upsert(vectors, collection)
+    }
     fn search(&self, vector: &[f64], opts: &VectorSearchOptions) -> VectorResult<Vec<VectorSearchHit>>;
+    fn search_text(&self, _query: &str, _opts: &VectorSearchOptions) -> VectorResult<Vec<VectorSearchHit>> {
+        Err(VectorProviderError {
+            provider: self.provider().as_str().to_string(),
+            status: None,
+            message: "text search requires an NBase vector store".into(),
+        })
+    }
+    fn search_hybrid(
+        &self,
+        _vector: Option<&[f64]>,
+        _text: Option<&str>,
+        _opts: &VectorSearchOptions,
+    ) -> VectorResult<Vec<VectorSearchHit>> {
+        Err(VectorProviderError {
+            provider: self.provider().as_str().to_string(),
+            status: None,
+            message: "hybrid search requires an NBase vector store".into(),
+        })
+    }
     fn delete(&self, ids: &[String], collection: Option<&str>) -> VectorResult<usize>;
 }
 
@@ -567,6 +594,25 @@ impl VectorStoreProvider for HttpVectorClient {
         }
     }
 
+    fn upsert_with_texts(
+        &self,
+        vectors: &[VectorRecord],
+        texts: &[Option<String>],
+        collection: Option<&str>,
+    ) -> VectorResult<usize> {
+        if vectors.is_empty() {
+            return Ok(0);
+        }
+        let col = collection
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.collection);
+        match self.kind {
+            VectorProviderKind::NBase => nbase::upsert_with_texts(self, vectors, texts, col),
+            _ => self.upsert(vectors, collection),
+        }
+    }
+
     fn search(&self, vector: &[f64], opts: &VectorSearchOptions) -> VectorResult<Vec<VectorSearchHit>> {
         let k = opts.k.unwrap_or(10);
         let metric = opts.distance_metric.as_deref().unwrap_or("cosine");
@@ -609,6 +655,19 @@ impl VectorStoreProvider for HttpVectorClient {
             VectorProviderKind::Weaviate => weaviate::delete(self, ids, col),
             VectorProviderKind::Milvus => milvus::delete(self, ids, col),
         }
+    }
+
+    fn search_text(&self, query: &str, opts: &VectorSearchOptions) -> VectorResult<Vec<VectorSearchHit>> {
+        HttpVectorClient::search_text(self, query, opts)
+    }
+
+    fn search_hybrid(
+        &self,
+        vector: Option<&[f64]>,
+        text: Option<&str>,
+        opts: &VectorSearchOptions,
+    ) -> VectorResult<Vec<VectorSearchHit>> {
+        HttpVectorClient::search_hybrid(self, vector, text, opts)
     }
 }
 

@@ -1070,6 +1070,10 @@ func TestVectorStoreIntegrationOnlySidecarAndFallback(t *testing.T) {
 				return 200, `{"added":1}`
 			case "/api/collections/docs_col/search":
 				return 200, `{"results":[{"id":2,"distance":0.05,"metadata":{"an5Id":"d2","an5Model":"Document"}},{"id":1,"distance":0.25,"metadata":{"an5Id":"d1","an5Model":"Document"}}]}`
+			case "/api/collections/docs_col/search/text":
+				return 200, `{"results":[{"id":1,"distance":0.11,"metadata":{"an5Id":"d1","an5Model":"Document"}}]}`
+			case "/api/collections/docs_col/search/hybrid":
+				return 200, `{"results":[{"id":2,"distance":0.02,"metadata":{"an5Id":"d2","an5Model":"Document"}},{"id":1,"distance":0.09,"metadata":{"an5Id":"d1","an5Model":"Document"}}]}`
 			default:
 				return 404, `{"error":"unexpected route"}`
 			}
@@ -1080,6 +1084,7 @@ func TestVectorStoreIntegrationOnlySidecarAndFallback(t *testing.T) {
 
 	idxRes, err := sidecarAdapter.Table("Document").IndexVectors(ctx, &an5adapters.IndexVectorsArgs{
 		VectorField: "embedding",
+		TextField:   "title",
 		BatchSize:   1,
 		Collection:  "docs_col",
 	})
@@ -1091,6 +1096,9 @@ func TestVectorStoreIntegrationOnlySidecarAndFallback(t *testing.T) {
 	}
 	if len(sidecarHTTP.calls) != 2 || sidecarHTTP.calls[0].uri != "/api/collections/docs_col/vectors" {
 		t.Fatalf("unexpected IndexVectors HTTP calls: %#v", sidecarHTTP.calls)
+	}
+	if vectorsSlice, ok := sidecarHTTP.calls[0].body["vectors"].([]interface{}); !ok || vectorsSlice[0].(map[string]interface{})["text"] != "Doc One" {
+		t.Fatalf("expected IndexVectors TextField forwarded as text: %#v", sidecarHTTP.calls[0].body)
 	}
 
 	sidecarHits, err := sidecarAdapter.Table("Document").VectorSearch(ctx, &an5adapters.VectorSearchArgs{
@@ -1110,6 +1118,47 @@ func TestVectorStoreIntegrationOnlySidecarAndFallback(t *testing.T) {
 	if vec, ok := sidecarHits[0]["embedding"].([]float64); !ok || len(vec) != 3 || vec[1] != 1 {
 		t.Fatalf("expected decoded embedding vector on hydrated hit: %#v", sidecarHits[0]["embedding"])
 	}
+
+	rerank := true
+	alpha := 0.7
+	rrfK := 60
+	txtHits, err := sidecarAdapter.Table("Document").VectorSearch(ctx, &an5adapters.VectorSearchArgs{
+		Text:        "Doc One",
+		Take:        2,
+		Rerank:      &rerank,
+		IncludeText: true,
+		Collection:  "docs_col",
+	})
+	if err != nil || len(txtHits) != 1 || txtHits[0]["id"] != "d1" {
+		t.Fatalf("text VectorSearch failed: %#v err=%v", txtHits, err)
+	}
+	hybHits, err := sidecarAdapter.Table("Document").VectorSearch(ctx, &an5adapters.VectorSearchArgs{
+		Vector:      []float64{0, 1, 0},
+		Text:        "Doc Two",
+		Take:        2,
+		Alpha:       &alpha,
+		RrfK:        &rrfK,
+		Rerank:      &rerank,
+		IncludeText: true,
+		Collection:  "docs_col",
+	})
+	if err != nil || len(hybHits) != 2 || hybHits[0]["id"] != "d2" {
+		t.Fatalf("hybrid VectorSearch failed: %#v err=%v", hybHits, err)
+	}
+	lastCall := sidecarHTTP.calls[len(sidecarHTTP.calls)-1]
+	if lastCall.uri != "/api/collections/docs_col/search/hybrid" || lastCall.body["alpha"] != 0.7 {
+		t.Fatalf("expected hybrid payload alpha=0.7, got %#v", lastCall)
+	}
+
+	// Non-NBase stores reject text/hybrid queries rather than silently ignoring text.
+	sidecarAdapter.SetVectorStore(vector.NewQdrantClient("http://localhost:6333", "docs", "", sidecarHTTP))
+	if _, err := sidecarAdapter.Table("Document").VectorSearch(ctx, &an5adapters.VectorSearchArgs{
+		Vector: []float64{1, 0, 0},
+		Text:   "Doc One",
+	}); err == nil {
+		t.Fatalf("expected non-NBase hybrid VectorSearch to return an error")
+	}
+	sidecarAdapter.SetVectorStore(sidecarStore)
 
 	// 3. VectorProviderError fallback: if external store fails, sidecar falls back to SQL/in-memory ranking.
 	sidecarFail = true

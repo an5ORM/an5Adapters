@@ -650,3 +650,132 @@ fn nbase_collections_text_and_hybrid_search() {
     assert!(client.delete_collection("default").is_err());
     assert_eq!(client.delete_collection("docs_rs").unwrap()["deleted"].as_bool(), Some(true));
 }
+
+#[tokio::test]
+async fn table_client_text_and_hybrid_vector_search() {
+    struct HybridTransport {
+        calls: Mutex<Vec<(String, String, Option<Value>)>>,
+    }
+    impl VectorTransport for HybridTransport {
+        fn request_json(
+            &self,
+            method: &str,
+            url: &str,
+            _headers: &[(String, String)],
+            body: Option<&Value>,
+            _timeout_ms: u64,
+        ) -> VectorResult<Value> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_string(), url.to_string(), body.cloned()));
+            if url.ends_with("/api/collections/docs_rs/vectors") {
+                let count = body
+                    .and_then(|b| b.get("vectors"))
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                return Ok(json!({ "added": count }));
+            }
+            if url.ends_with("/api/collections/docs_rs/search/text") {
+                return Ok(json!({
+                    "results": [{ "id": 2, "distance": 0.11, "metadata": { "an5Id": "d2", "an5Model": "documents" } }]
+                }));
+            }
+            if url.ends_with("/api/collections/docs_rs/search/hybrid") {
+                return Ok(json!({
+                    "results": [
+                        { "id": 3, "distance": 0.02, "metadata": { "an5Id": "d3", "an5Model": "documents" } },
+                        { "id": 1, "distance": 0.08, "metadata": { "an5Id": "d1", "an5Model": "documents" } }
+                    ]
+                }));
+            }
+            Err(VectorProviderError {
+                provider: "nbase".into(),
+                status: Some(404),
+                message: format!("unexpected {method} {url}"),
+            })
+        }
+    }
+
+    let (mut db, _guard) = documents("BLOB", "blob").await;
+    let transport = Arc::new(HybridTransport {
+        calls: Mutex::new(Vec::new()),
+    });
+    let nbase = HttpVectorClient::from_connection_string_with_transport(
+        "nbase://localhost:1307?collection=docs_rs",
+        transport.clone(),
+    )
+    .expect("nbase");
+    db.set_vector_store(Arc::new(nbase));
+
+    let client = db.table("documents");
+    let indexed = client
+        .index_vectors_with_text(
+            &IndexVectorsArgs {
+                vector_field: "embedding".into(),
+                collection: Some("docs_rs".into()),
+                batch_size: 4,
+                ..Default::default()
+            },
+            Some("title"),
+        )
+        .await
+        .expect("index_vectors_with_text");
+    assert_eq!(indexed, 4);
+
+    let text_hits = client
+        .vector_search_hybrid(&an5_adapters::HybridVectorSearchArgs {
+            text: Some("doc d2".into()),
+            take: 2,
+            collection: Some("docs_rs".into()),
+            rerank: Some(true),
+            include_text: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect("text search");
+    assert_eq!(ids(&text_hits), "d2");
+
+    let hyb_hits = client
+        .vector_search_hybrid(&an5_adapters::HybridVectorSearchArgs {
+            vector: Some(vec![0.0, 1.0, 0.0]),
+            text: Some("doc d3".into()),
+            take: 2,
+            collection: Some("docs_rs".into()),
+            alpha: Some(0.7),
+            rrf_k: Some(60),
+            rerank: Some(true),
+            include_text: Some(true),
+            ..Default::default()
+        })
+        .await
+        .expect("hybrid search");
+    assert_eq!(ids(&hyb_hits), "d3,d1");
+
+    {
+        let calls = transport.calls.lock().unwrap();
+        let upsert_body = calls[0].2.as_ref().unwrap();
+        assert_eq!(upsert_body["vectors"][0]["text"].as_str(), Some("doc d1"));
+        let hyb_body = calls[2].2.as_ref().unwrap();
+        assert_eq!(hyb_body["alpha"].as_f64(), Some(0.7));
+        assert_eq!(hyb_body["rrfK"].as_u64(), Some(60));
+    }
+
+    let qdrant = HttpVectorClient::from_connection_string_with_transport(
+        "qdrant://localhost:6333/docs",
+        transport,
+    )
+    .expect("qdrant");
+    db.set_vector_store(Arc::new(qdrant));
+    let err = db
+        .table("documents")
+        .vector_search_hybrid(&an5_adapters::HybridVectorSearchArgs {
+            vector: Some(vec![1.0, 0.0, 0.0]),
+            text: Some("doc d1".into()),
+            ..Default::default()
+        })
+        .await
+        .expect_err("non-NBase hybrid rejected");
+    assert!(err.to_string().contains("NBase"));
+}

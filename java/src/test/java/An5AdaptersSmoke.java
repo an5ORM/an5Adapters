@@ -415,10 +415,21 @@ public final class An5AdaptersSmoke {
     // 3. Sidecar SQLite + external VectorStoreProvider: indexVectors, rank-preserving hydration, and fallback
     final boolean[] failSearch = {false};
     final List<String> urlsSeen = new ArrayList<String>();
+    final List<String> bodiesSeen = new ArrayList<String>();
     VectorStoreProvider sidecarStore = VectorStoreProvider.fromConnectionString(
         "nbase://mock:1307?collection=default_col",
         (method, url, headers, body, timeout) -> {
           urlsSeen.add(method + " " + url);
+          bodiesSeen.add(body == null ? "" : body);
+          if (url.endsWith("/search/text")) {
+            return "{\"results\":[{\"id\":\"2\",\"distance\":0.08,\"metadata\":{\"an5Id\":\"d3\",\"an5Model\":\"Document\"}}]}";
+          }
+          if (url.endsWith("/search/hybrid")) {
+            return "{\"results\":["
+                + "{\"id\":\"1\",\"distance\":0.01,\"metadata\":{\"an5Id\":\"d2\",\"an5Model\":\"Document\"}},"
+                + "{\"id\":\"2\",\"distance\":0.05,\"metadata\":{\"an5Id\":\"d1\",\"an5Model\":\"Document\"}}"
+                + "]}";
+          }
           if (url.endsWith("/search")) {
             if (failSearch[0]) {
               throw new java.io.IOException("simulated HTTP 503 outage");
@@ -435,12 +446,14 @@ public final class An5AdaptersSmoke {
       equals("unconfigured vectorHealth ok false", Boolean.FALSE, sidecar.vectorHealth().get("ok"));
       sidecar.setVectorStore(sidecarStore);
       An5TableClient docs = sidecar.table("Document");
-      int indexed = docs.indexVectors("embedding", null, null, Integer.valueOf(2), "docs_v2", null);
+      int indexed = docs.indexVectors("embedding", "title", null, null, Integer.valueOf(2), "docs_v2", null);
       equals("sidecar indexVectors count", 4, indexed);
       equals("sidecar indexVectors routed 2 batches to docs_v2", true,
           urlsSeen.size() == 2
               && urlsSeen.get(0).contains("/api/collections/docs_v2/vectors")
               && urlsSeen.get(1).contains("/api/collections/docs_v2/vectors"));
+      equals("sidecar indexVectors includes textField payload", true,
+          bodiesSeen.get(0).contains("\"text\":\"d1\""));
 
       List<Map<String, Object>> sidecarHits =
           docs.vectorSearch(new double[] {1, 0, 0}, Integer.valueOf(2), null, "embedding", "cosine", "docs_v2", null);
@@ -448,6 +461,18 @@ public final class An5AdaptersSmoke {
       equals("sidecar vectorSearch decodes BLOB vectors", true, sidecarHits.get(0).get("embedding") instanceof double[]);
       equals("sidecar vectorSearch collection override", true,
           urlsSeen.get(urlsSeen.size() - 1).contains("/api/collections/docs_v2/search"));
+
+      List<Map<String, Object>> textHits = docs.vectorSearch(
+          null, "d3", Integer.valueOf(2), null, "embedding", "cosine", "docs_v2", null, null, null, Boolean.TRUE, Boolean.TRUE);
+      equals("sidecar text vectorSearch hydrates d3", "d3", titles(textHits));
+      equals("sidecar text vectorSearch hits /search/text", true,
+          urlsSeen.get(urlsSeen.size() - 1).contains("/api/collections/docs_v2/search/text"));
+
+      List<Map<String, Object>> hybridHits = docs.vectorSearch(
+          new double[] {1, 0, 0}, "d2", Integer.valueOf(2), null, "embedding", "cosine", "docs_v2", null, Double.valueOf(0.7), Integer.valueOf(60), Boolean.TRUE, Boolean.TRUE);
+      equals("sidecar hybrid vectorSearch rank order", "d2,d1", titles(hybridHits));
+      equals("sidecar hybrid vectorSearch sends alpha", true,
+          bodiesSeen.get(bodiesSeen.size() - 1).contains("\"alpha\":0.7"));
 
       failSearch[0] = true;
       List<Map<String, Object>> fallbackHits =

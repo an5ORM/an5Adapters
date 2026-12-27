@@ -84,6 +84,24 @@ public class An5ViewClient {
     return client.vectorSearch(vector, take, where, vectorField, metric, collection, namespace);
   }
 
+  public List<Map<String, Object>> vectorSearch(
+      double[] vector,
+      String text,
+      Integer take,
+      Map<String, Object> where,
+      String vectorField,
+      String metric,
+      String collection,
+      String namespace,
+      Double alpha,
+      Integer rrfK,
+      Boolean rerank,
+      Boolean includeText)
+      throws SQLException {
+    return client.vectorSearch(
+        vector, text, take, where, vectorField, metric, collection, namespace, alpha, rrfK, rerank, includeText);
+  }
+
   public Map<String, Object> create(Map<String, Object> data) throws SQLException {
     throw readOnly("create");
   }

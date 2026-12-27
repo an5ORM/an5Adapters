@@ -390,17 +390,23 @@ namespace An5Orm
     public class VectorSearchArgs
     {
         public List<double> Vector { get; set; }
+        public string Text { get; set; }
         public int Take { get; set; } = 10;
         public object Where { get; set; }
         public string VectorField { get; set; } = "Embedding";
         public string DistanceMetric { get; set; } = "cosine";
         public string Collection { get; set; }
         public string Namespace { get; set; }
+        public double? Alpha { get; set; }
+        public int? RrfK { get; set; }
+        public bool? Rerank { get; set; }
+        public bool? IncludeText { get; set; }
     }
 
     public class IndexVectorsArgs
     {
         public string VectorField { get; set; } = "Embedding";
+        public string TextField { get; set; }
         public object Where { get; set; }
         public int? Take { get; set; }
         public int BatchSize { get; set; } = 200;
@@ -1337,7 +1343,12 @@ namespace An5Orm
                 args.VectorField,
                 args.DistanceMetric,
                 args.Collection,
-                args.Namespace);
+                args.Namespace,
+                args.Text,
+                args.Alpha,
+                args.RrfK,
+                args.Rerank,
+                args.IncludeText);
         }
 
         public async Task<int> IndexVectorsAsync(IndexVectorsArgs args = null, CancellationToken ct = default)
@@ -1354,6 +1365,7 @@ namespace An5Orm
             var pk = string.IsNullOrEmpty(idFieldName) ? "Id" : idFieldName;
             var col = !string.IsNullOrWhiteSpace(args.Collection) ? args.Collection : (!string.IsNullOrWhiteSpace(args.Namespace) ? args.Namespace : null);
 
+            var textField = string.IsNullOrWhiteSpace(args.TextField) ? null : args.TextField.Trim();
             var rows = FindMany(new FindManyArgs { Where = args.Where, Take = args.Take });
             int indexed = 0;
             for (int i = 0; i < rows.Count; i += batchSize)
@@ -1371,6 +1383,8 @@ namespace An5Orm
                     if (rawId == null) continue;
                     var rid = Convert.ToString(rawId, System.Globalization.CultureInfo.InvariantCulture);
                     if (string.IsNullOrEmpty(rid)) continue;
+                    var rawText = textField != null ? GetPropValue(row, textField) : null;
+                    var textVal = rawText != null ? Convert.ToString(rawText, System.Globalization.CultureInfo.InvariantCulture) : null;
                     batch.Add(new VectorRecord
                     {
                         Id = $"{_modelName}:{rid}",
@@ -1380,6 +1394,7 @@ namespace An5Orm
                             [store.IdField] = rid,
                             [store.ModelField] = _modelName,
                         },
+                        Text = string.IsNullOrEmpty(textVal) ? null : textVal,
                     });
                 }
                 if (batch.Count > 0)
@@ -1966,6 +1981,37 @@ namespace An5Orm
             string vectorField = "Embedding", string distanceMetric = "cosine")
             => VectorSearchCore(vector, take, null, whereClause, parameters, vectorField, distanceMetric, null, null);
 
+        private static List<VectorSearchHit> RunExternalVectorSearch(
+            IVectorStoreProvider store,
+            List<double> vector,
+            int take,
+            string distanceMetric,
+            string col,
+            string text,
+            double? alpha,
+            int? rrfK,
+            bool? rerank,
+            bool? includeText)
+        {
+            var hasVec = vector != null && vector.Count > 0;
+            var hasText = !string.IsNullOrWhiteSpace(text);
+            if (!hasVec && !hasText)
+            {
+                throw new ArgumentException("VectorSearch requires a query vector or non-empty text.");
+            }
+            if (hasText)
+            {
+                if (store is not HttpVectorStoreClient client || client.Provider != VectorProviderKind.NBase)
+                {
+                    throw new NotSupportedException("Text or hybrid VectorSearch requires an NBase vector store.");
+                }
+                return hasVec
+                    ? client.SearchNBaseHybridAsync(vector, text, take, distanceMetric, alpha, rrfK, rerank, includeText, col).GetAwaiter().GetResult()
+                    : client.SearchNBaseTextAsync(text, take, includeText, rerank, col).GetAwaiter().GetResult();
+            }
+            return store.SearchAsync(vector, take, distanceMetric, col).GetAwaiter().GetResult();
+        }
+
         private List<(T Item, double Distance)> VectorSearchCore(
             List<double> vector,
             int take,
@@ -1975,12 +2021,23 @@ namespace An5Orm
             string vectorField,
             string distanceMetric,
             string collection,
-            string ns)
+            string ns,
+            string text = null,
+            double? alpha = null,
+            int? rrfK = null,
+            bool? rerank = null,
+            bool? includeText = null)
         {
             take = take > 0 ? take : 10;
             vectorField = string.IsNullOrWhiteSpace(vectorField) ? "Embedding" : vectorField;
             distanceMetric = string.IsNullOrWhiteSpace(distanceMetric) ? "cosine" : distanceMetric;
             var col = !string.IsNullOrWhiteSpace(collection) ? collection : (!string.IsNullOrWhiteSpace(ns) ? ns : null);
+            var hasVec = vector != null && vector.Count > 0;
+            var hasText = !string.IsNullOrWhiteSpace(text);
+            if (!hasVec && !hasText)
+            {
+                throw new ArgumentException("VectorSearch requires a query vector or non-empty text.");
+            }
 
             // 0. External VectorStoreProvider (NBase, Qdrant, Chroma, Pinecone, Weaviate, Milvus).
             var store = _adapter.VectorStore;
@@ -1988,23 +2045,31 @@ namespace An5Orm
             {
                 if (_adapter.VectorStoreOnly || !_adapter.HasRelationalEngine)
                 {
-                    var hits = store.SearchAsync(vector, take, distanceMetric, col).GetAwaiter().GetResult();
+                    var hits = RunExternalVectorSearch(store, vector, take, distanceMetric, col, text, alpha, rrfK, rerank, includeText);
                     return MaterializeVectorHits(hits, take, vectorField);
                 }
                 try
                 {
-                    var hits = store.SearchAsync(vector, take, distanceMetric, col).GetAwaiter().GetResult();
+                    var hits = RunExternalVectorSearch(store, vector, take, distanceMetric, col, text, alpha, rrfK, rerank, includeText);
                     return HydrateVectorHitsFromRelationalDb(store, hits, take, vectorField);
                 }
-                catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException || ex is IOException || ex is InvalidOperationException)
+                catch (Exception ex) when (hasVec && (ex is HttpRequestException || ex is TaskCanceledException || ex is IOException || ex is InvalidOperationException))
                 {
                     // Fall through to relational SQL / in-memory vector search when external vector store is unreachable.
                 }
+            }
+            else if (hasText)
+            {
+                throw new InvalidOperationException("Text or hybrid VectorSearch requires an NBase vector store.");
             }
 
             if (_adapter.VectorStoreOnly || !_adapter.HasRelationalEngine)
             {
                 throw new InvalidOperationException("Adapter is configured in vector-only mode and has no relational database connection.");
+            }
+            if (!hasVec)
+            {
+                throw new ArgumentException("VectorSearch requires a query vector when NBase is unavailable.");
             }
 
             if (whereObj != null && string.IsNullOrEmpty(whereClause))

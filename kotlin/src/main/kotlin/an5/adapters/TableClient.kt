@@ -133,7 +133,8 @@ class TableClient internal constructor(
     // ─── Vector search ────────────────────────────────────────────────────────────
 
     /**
-     * Upserts non-null vectors from matching relational rows into the attached external vector store.
+     * Upserts non-null vectors (and optional BM25 [textField]) from matching relational rows into
+     * the attached external vector store.
      */
     @JvmOverloads
     fun indexVectors(
@@ -143,29 +144,41 @@ class TableClient internal constructor(
         batchSize: Int = 200,
         collection: String? = null,
         namespace: String? = null,
-    ): Int = delegate.indexVectors(vectorField, where?.toJavaWhere(), take, batchSize, collection, namespace)
+        textField: String? = null,
+    ): Int = delegate.indexVectors(vectorField, textField, where?.toJavaWhere(), take, batchSize, collection, namespace)
 
     /**
-     * The rows nearest [vector], routing through an attached external vector store when present,
-     * native vector SQL where supported, and in-memory fallback otherwise.
+     * The rows nearest [vector] or matching [text] (BM25 / hybrid via NBase), routing through an
+     * attached external vector store when present, native vector SQL where supported, and in-memory
+     * fallback otherwise.
      */
     @JvmOverloads
     fun vectorSearch(
-        vector: DoubleArray,
+        vector: DoubleArray? = null,
         take: Int = 10,
         where: Where? = null,
         vectorField: String = "embedding",
         metric: DistanceMetric = DistanceMetric.COSINE,
         collection: String? = null,
         namespace: String? = null,
+        text: String? = null,
+        alpha: Double? = null,
+        rrfK: Int? = null,
+        rerank: Boolean? = null,
+        includeText: Boolean? = null,
     ): List<Row> = delegate.vectorSearch(
         vector,
+        text,
         take,
         where?.toJavaWhere(),
         vectorField,
         metric.sql,
         collection,
         namespace,
+        alpha,
+        rrfK,
+        rerank,
+        includeText,
     )
 
     override fun toString(): String = "TableClient($model)"
@@ -218,21 +231,31 @@ class ViewClient internal constructor(
 
     @JvmOverloads
     fun vectorSearch(
-        vector: DoubleArray,
+        vector: DoubleArray? = null,
         take: Int = 10,
         where: Where? = null,
         vectorField: String = "embedding",
         metric: DistanceMetric = DistanceMetric.COSINE,
         collection: String? = null,
         namespace: String? = null,
+        text: String? = null,
+        alpha: Double? = null,
+        rrfK: Int? = null,
+        rerank: Boolean? = null,
+        includeText: Boolean? = null,
     ): List<Row> = delegate.vectorSearch(
         vector,
+        text,
         take,
         where?.toJavaWhere(),
         vectorField,
         metric.sql,
         collection,
         namespace,
+        alpha,
+        rrfK,
+        rerank,
+        includeText,
     )
 
     fun create(data: Data): Row = delegate.create(data.toJavaData())

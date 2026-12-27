@@ -25,6 +25,7 @@ namespace An5Adapters.Vector
         public string Id { get; set; } = string.Empty;
         public List<double> Vector { get; set; } = new();
         public Dictionary<string, object?>? Metadata { get; set; }
+        public string? Text { get; set; }
     }
 
     public sealed class VectorSearchHit

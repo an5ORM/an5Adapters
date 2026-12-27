@@ -73,6 +73,10 @@ class An5Adapter:
         """Returns the configured external vector store provider, if any."""
         return self._vector_store
 
+    def set_vector_store(self, store: Optional[VectorStoreProvider]) -> None:
+        """Attaches an external vector store provider to this adapter."""
+        self._vector_store = store
+
     @property
     def vector_store_only(self) -> bool:
         """True when configured with a vector-only connection string."""

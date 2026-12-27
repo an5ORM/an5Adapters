@@ -167,23 +167,56 @@ func (a *An5Adapter) requireRelationalDB() error {
 }
 
 func (a *An5Adapter) searchVectorStoreOnly(ctx context.Context, targetVector []float64, take int, distanceMetric, collection, namespace string) ([]map[string]interface{}, error) {
+	return a.searchVectorStoreHitsOnly(ctx, targetVector, &vector.SearchOptions{
+		K:              take,
+		DistanceMetric: distanceMetric,
+		Collection:     collection,
+		Namespace:      namespace,
+	})
+}
+
+func runVectorStoreSearch(
+	ctx context.Context,
+	store vector.VectorStoreProvider,
+	targetVector []float64,
+	opts *vector.SearchOptions,
+) ([]vector.VectorSearchHit, error) {
+	if opts == nil {
+		opts = &vector.SearchOptions{}
+	}
+	if strings.TrimSpace(opts.Text) != "" {
+		hybrid, ok := store.(vector.HybridSearchProvider)
+		if !ok {
+			return nil, fmt.Errorf("text or hybrid vectorSearch requires an NBase vector store")
+		}
+		if len(targetVector) > 0 {
+			return hybrid.SearchHybrid(ctx, targetVector, opts.Text, opts)
+		}
+		return hybrid.SearchText(ctx, opts.Text, opts)
+	}
+	if len(targetVector) == 0 {
+		return nil, fmt.Errorf("vectorSearch requires a query vector or non-empty text")
+	}
+	return store.Search(ctx, targetVector, opts)
+}
+
+func (a *An5Adapter) searchVectorStoreHitsOnly(ctx context.Context, targetVector []float64, opts *vector.SearchOptions) ([]map[string]interface{}, error) {
 	if a.VectorStore == nil {
 		return nil, fmt.Errorf("no vector store configured on this adapter")
 	}
-	if take <= 0 {
-		take = 10
+	copied := vector.SearchOptions{}
+	if opts != nil {
+		copied = *opts
 	}
-	if distanceMetric == "" {
-		distanceMetric = "cosine"
+	if copied.K <= 0 {
+		copied.K = 10
+	}
+	if copied.DistanceMetric == "" {
+		copied.DistanceMetric = "cosine"
 	}
 	includeMeta := true
-	hits, err := a.VectorStore.Search(ctx, targetVector, &vector.SearchOptions{
-		K:               take,
-		DistanceMetric:  distanceMetric,
-		IncludeMetadata: &includeMeta,
-		Collection:      collection,
-		Namespace:       namespace,
-	})
+	copied.IncludeMetadata = &includeMeta
+	hits, err := runVectorStoreSearch(ctx, a.VectorStore, targetVector, &copied)
 	if err != nil {
 		return nil, err
 	}

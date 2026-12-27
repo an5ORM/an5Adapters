@@ -117,10 +117,21 @@ namespace An5Adapters.Vector
             // nbase wants a `vectors` array of uint64 ids, even for one vector,
             // and reports the batch size as `added`.
             var count = list.Count;
+            var payload = list.Select(v =>
+            {
+                var entry = new Dictionary<string, object?>
+                {
+                    ["id"] = NBaseIds.ToId(v.Id),
+                    ["vector"] = v.Vector,
+                };
+                if (v.Metadata != null) entry["metadata"] = v.Metadata;
+                if (!string.IsNullOrEmpty(v.Text)) entry["text"] = v.Text;
+                return entry;
+            }).ToList();
             using var doc = await SendJsonAsync(
                 HttpMethod.Post,
                 NBasePath("/api/vectors", col),
-                new { vectors = list.Select(v => new { id = NBaseIds.ToId(v.Id), vector = v.Vector, metadata = v.Metadata }) },
+                new { vectors = payload },
                 ct);
             if (doc.RootElement.TryGetProperty("added", out var added) && added.TryGetInt32(out var n)) count = n;
             else if (doc.RootElement.TryGetProperty("count", out var reported) && reported.TryGetInt32(out var c)) count = c;

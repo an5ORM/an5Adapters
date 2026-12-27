@@ -1147,6 +1147,7 @@ class AdapterTableClient(Generic[T]):
         batch_size: int = 200,
         collection: Optional[str] = None,
         namespace: Optional[str] = None,
+        text_field: Optional[str] = None,
     ) -> Dict[str, int]:
         store = self._adapter.vector_store() if hasattr(self._adapter, "vector_store") else None
         if store is None:
@@ -1154,6 +1155,11 @@ class AdapterTableClient(Generic[T]):
         if getattr(self._adapter, "vector_store_only", False):
             raise RuntimeError("index_vectors requires a relational database, but this adapter is vector-only.")
         vector_field = resolve_field_name(self._model, vector_field, strict=True)
+        resolved_text_field = (
+            resolve_field_name(self._model, text_field, strict=True)
+            if isinstance(text_field, str) and text_field.strip()
+            else None
+        )
         pk = self._primary_key()
         rows = self.find_many(where=where, take=take)
         indexed = 0
@@ -1168,13 +1174,16 @@ class AdapterTableClient(Generic[T]):
                 if not vec:
                     continue
                 rid = str(row.get(pk, ""))
-                vectors.append(
-                    {
-                        "id": f"{self._model}:{rid}",
-                        "vector": vec,
-                        "metadata": {store.id_field: rid, store.model_field: self._model},
-                    }
-                )
+                item: Dict[str, Any] = {
+                    "id": f"{self._model}:{rid}",
+                    "vector": vec,
+                    "metadata": {store.id_field: rid, store.model_field: self._model},
+                }
+                if resolved_text_field is not None:
+                    raw_text = row.get(resolved_text_field)
+                    if raw_text is not None:
+                        item["text"] = str(raw_text)
+                vectors.append(item)
             if vectors:
                 res = store.upsert(vectors, collection=collection, namespace=namespace)
                 indexed += int(res.get("count", len(vectors)))
@@ -1182,33 +1191,75 @@ class AdapterTableClient(Generic[T]):
 
     def vector_search(
         self,
-        vector: List[float],
+        vector: Optional[List[float]] = None,
         take: int = 10,
         where=None,
         vector_field: str = "embedding",
         distance_metric: str = "cosine",
         collection: Optional[str] = None,
         namespace: Optional[str] = None,
+        text: Optional[str] = None,
+        alpha: Optional[float] = None,
+        rrf_k: Optional[int] = None,
+        rerank: Optional[bool] = None,
+        include_text: Optional[bool] = None,
     ) -> List[Dict]:
+        has_vec = bool(vector)
+        has_text = isinstance(text, str) and bool(text.strip())
+        if not has_vec and not has_text:
+            raise ValueError("vector_search requires a query vector or non-empty text.")
         vector_field = resolve_field_name(
             self._model,
             vector_field,
-            strict=not getattr(self._adapter, "vector_store_only", False),
+            strict=not getattr(self._adapter, "vector_store_only", False) and not has_text,
         )
         store = self._adapter.vector_store() if hasattr(self._adapter, "vector_store") else None
         if store is not None:
             try:
-                hits = store.search(
-                    vector,
-                    k=take,
-                    distance_metric=distance_metric,
-                    include_metadata=True,
-                    collection=collection,
-                    namespace=namespace,
-                )
+                if has_text:
+                    if not (hasattr(store, "search_hybrid") and hasattr(store, "search_text")):
+                        raise ValueError("text or hybrid vector_search requires an NBase vector store.")
+                    if has_vec:
+                        hits = store.search_hybrid(
+                            query=vector,
+                            text=text,
+                            k=take,
+                            distance_metric=distance_metric,
+                            include_metadata=True,
+                            include_text=include_text,
+                            alpha=alpha,
+                            rrf_k=rrf_k,
+                            rerank=rerank,
+                            collection=collection,
+                            namespace=namespace,
+                        )
+                    else:
+                        hits = store.search_text(
+                            query=text,
+                            k=take,
+                            include_metadata=True,
+                            include_text=include_text,
+                            rerank=rerank,
+                            collection=collection,
+                            namespace=namespace,
+                        )
+                else:
+                    hits = store.search(
+                        vector,
+                        k=take,
+                        distance_metric=distance_metric,
+                        include_metadata=True,
+                        collection=collection,
+                        namespace=namespace,
+                    )
                 if getattr(self._adapter, "vector_store_only", False):
                     return [
-                        {"id": h["id"], **(h.get("metadata") or {}), "distance": h["distance"]}
+                        {
+                            "id": h["id"],
+                            **(h.get("metadata") or {}),
+                            "distance": h["distance"],
+                            **({"text": h["text"]} if "text" in h and h["text"] is not None else {}),
+                        }
                         for h in hits
                     ]
                 ids: List[str] = []
@@ -1240,7 +1291,11 @@ class AdapterTableClient(Generic[T]):
                             break
                 return self._decode_vector_fields(hydrated)
             except VectorProviderError:
-                pass
+                if not has_vec:
+                    raise
+
+        if not has_vec:
+            raise ValueError("vector_search requires a query vector when NBase is unavailable.")
 
         dim = len(vector)
         vec_json = json.dumps(vector)

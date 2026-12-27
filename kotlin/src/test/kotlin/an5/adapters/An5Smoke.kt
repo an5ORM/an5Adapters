@@ -247,13 +247,20 @@ object An5Smoke {
 
         var failSearch = false
         val urls = mutableListOf<String>()
-        val sidecarProvider = VectorProviders.connect("nbase://mock:1307?collection=default_col") { method, url, _, _, _ ->
+        val bodies = mutableListOf<String>()
+        val sidecarProvider = VectorProviders.connect("nbase://mock:1307?collection=default_col") { method, url, _, body, _ ->
             urls.add("$method $url")
-            if (url.indexOf("/search") >= 0) {
-                if (failSearch) throw java.io.IOException("simulated outage")
-                "{\"results\":[{\"id\":\"1\",\"distance\":0.01,\"metadata\":{\"an5Id\":\"d2\",\"an5Model\":\"Document\"}},{\"id\":\"2\",\"distance\":0.04,\"metadata\":{\"an5Id\":\"d3\",\"an5Model\":\"Document\"}}]}"
-            } else {
-                "{\"added\":2}"
+            bodies.add(body ?: "")
+            when {
+                url.indexOf("/search/text") >= 0 ->
+                    "{\"results\":[{\"id\":\"2\",\"distance\":0.08,\"metadata\":{\"an5Id\":\"d3\",\"an5Model\":\"Document\"}}]}"
+                url.indexOf("/search/hybrid") >= 0 ->
+                    "{\"results\":[{\"id\":\"1\",\"distance\":0.01,\"metadata\":{\"an5Id\":\"d2\",\"an5Model\":\"Document\"}},{\"id\":\"2\",\"distance\":0.05,\"metadata\":{\"an5Id\":\"d1\",\"an5Model\":\"Document\"}}]}"
+                url.indexOf("/search") >= 0 -> {
+                    if (failSearch) throw java.io.IOException("simulated outage")
+                    "{\"results\":[{\"id\":\"1\",\"distance\":0.01,\"metadata\":{\"an5Id\":\"d2\",\"an5Model\":\"Document\"}},{\"id\":\"2\",\"distance\":0.04,\"metadata\":{\"an5Id\":\"d3\",\"an5Model\":\"Document\"}}]}"
+                }
+                else -> "{\"added\":2}"
             }
         }
         an5.adapters.base.Metadata.setAdapterMetadata(blobMetadata())
@@ -277,16 +284,35 @@ object An5Smoke {
 
             it.setVectorStore(sidecarProvider)
             val docs = it.table("Document")
-            val indexed = docs.indexVectors(batchSize = 2, collection = "docs_v2")
+            val indexed = docs.indexVectors(batchSize = 2, collection = "docs_v2", textField = "title")
             check("kotlin sidecar indexVectors count") { indexed == 4 }
             check("kotlin sidecar indexVectors batched to docs_v2") {
-                urls.count { u -> u.indexOf("/api/collections/docs_v2/vectors") >= 0 } == 2
+                urls.count { u -> u.indexOf("/api/collections/docs_v2/vectors") >= 0 } == 2 &&
+                    bodies.firstOrNull()?.indexOf("\"text\":\"d1\"") ?: -1 >= 0
             }
             val sidecarHits = docs.vectorSearch(doubleArrayOf(1.0, 0.0, 0.0), take = 2, collection = "docs_v2")
             check("kotlin sidecar vectorSearch preserves rank order") {
                 sidecarHits.joinToString(",") { r -> r.string("title").orEmpty() } == "d2,d3"
             }
             check("kotlin sidecar vectorSearch decodes BLOBs") { sidecarHits.first()["embedding"] is DoubleArray }
+
+            val txtHits = docs.vectorSearch(text = "d3", take = 2, collection = "docs_v2", rerank = true, includeText = true)
+            check("kotlin sidecar text vectorSearch") { txtHits.joinToString(",") { r -> r.string("title").orEmpty() } == "d3" }
+
+            val hybHits = docs.vectorSearch(
+                doubleArrayOf(1.0, 0.0, 0.0),
+                take = 2,
+                collection = "docs_v2",
+                text = "d2",
+                alpha = 0.7,
+                rrfK = 60,
+                rerank = true,
+                includeText = true,
+            )
+            check("kotlin sidecar hybrid vectorSearch") {
+                hybHits.joinToString(",") { r -> r.string("title").orEmpty() } == "d2,d1" &&
+                    bodies.lastOrNull()?.indexOf("\"alpha\":0.7") ?: -1 >= 0
+            }
 
             failSearch = true
             val fallbackHits = docs.vectorSearch(doubleArrayOf(1.0, 0.0, 0.0), take = 3)

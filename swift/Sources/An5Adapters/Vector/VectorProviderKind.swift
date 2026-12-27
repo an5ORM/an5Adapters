@@ -10,16 +10,18 @@ public enum VectorProviderKind: String, Sendable {
     case milvus
 }
 
-/// A vector to store: the AN5 id, the embedding and its metadata.
+/// A vector to store: the AN5 id, the embedding, its metadata, and optional BM25 text.
 public struct VectorRecord: Sendable {
     public let id: String
     public let vector: [Double]
     public let metadata: [String: String]?
+    public let text: String?
 
-    public init(id: String, vector: [Double], metadata: [String: String]? = nil) {
+    public init(id: String, vector: [Double], metadata: [String: String]? = nil, text: String? = nil) {
         self.id = id
         self.vector = vector
         self.metadata = metadata
+        self.text = text
     }
 }
 

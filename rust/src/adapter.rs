@@ -333,6 +333,24 @@ pub struct VectorSearchArgs {
     pub distance_metric: String,
 }
 
+/// Configures `vector_search_hybrid` for NBase BM25 text and hybrid search.
+#[derive(Debug, Default, Clone)]
+pub struct HybridVectorSearchArgs {
+    pub vector: Option<Vec<f64>>,
+    pub text: Option<String>,
+    pub take: i64,
+    pub r#where: Option<Value>,
+    pub vector_field: String,
+    /// `cosine` (default), `euclidean` or `dot`.
+    pub distance_metric: String,
+    pub collection: Option<String>,
+    pub namespace: Option<String>,
+    pub alpha: Option<f64>,
+    pub rrf_k: Option<usize>,
+    pub rerank: Option<bool>,
+    pub include_text: Option<bool>,
+}
+
 /// Configures `index_vectors`.
 #[derive(Debug, Default, Clone)]
 pub struct IndexVectorsArgs {
@@ -1609,6 +1627,15 @@ impl TableClient {
 
     /// Upserts vectors from matching relational rows into the attached external vector store.
     pub async fn index_vectors(&self, args: &IndexVectorsArgs) -> Result<usize> {
+        self.index_vectors_with_text(args, None).await
+    }
+
+    /// Upserts vectors (and optional BM25 text field) from matching relational rows into the attached external vector store.
+    pub async fn index_vectors_with_text(
+        &self,
+        args: &IndexVectorsArgs,
+        text_field: Option<&str>,
+    ) -> Result<usize> {
         let store = self
             .adapter
             .vector_store
@@ -1622,6 +1649,7 @@ impl TableClient {
         } else {
             args.vector_field.trim()
         };
+        let resolved_text_field = text_field.map(str::trim).filter(|s| !s.is_empty());
         let batch_size = if args.batch_size > 0 { args.batch_size } else { 200 };
         let pk = resolve_id_field_meta(&self.table_name)
             .map(|(n, _)| n)
@@ -1645,6 +1673,7 @@ impl TableClient {
         let mut indexed = 0usize;
         for chunk in rows.chunks(batch_size) {
             let mut records = Vec::with_capacity(chunk.len());
+            let mut texts: Vec<Option<String>> = Vec::with_capacity(chunk.len());
             for row in chunk {
                 let Some(vec) = row.get(vector_field).and_then(decode_vector) else {
                     continue;
@@ -1661,14 +1690,27 @@ impl TableClient {
                     store.model_field().to_string(),
                     Value::String(self.table_name.clone()),
                 );
+                let row_text = resolved_text_field.and_then(|tf| {
+                    row.get(tf).and_then(|v| match v {
+                        Value::String(s) if !s.is_empty() => Some(s.clone()),
+                        Value::Number(n) => Some(n.to_string()),
+                        Value::Bool(b) => Some(b.to_string()),
+                        _ => None,
+                    })
+                });
                 records.push(VectorRecord {
                     id: format!("{}:{raw_id}", self.table_name),
                     vector: vec,
                     metadata: Some(meta),
                 });
+                texts.push(row_text);
             }
             if !records.is_empty() {
-                indexed += store.upsert(&records, col)?;
+                if resolved_text_field.is_some() {
+                    indexed += store.upsert_with_texts(&records, &texts, col)?;
+                } else {
+                    indexed += store.upsert(&records, col)?;
+                }
             }
         }
         Ok(indexed)
@@ -1677,11 +1719,19 @@ impl TableClient {
     async fn search_via_vector_store(
         &self,
         store: &dyn VectorStoreProvider,
-        vector: &[f64],
+        vector: Option<&[f64]>,
+        text: Option<&str>,
         opts: &VectorSearchOptions,
         take: i64,
     ) -> Result<Vec<RowMap>> {
-        let hits = store.search(vector, opts)?;
+        let has_vec = vector.map(|v| !v.is_empty()).unwrap_or(false);
+        let trimmed_text = text.map(str::trim).filter(|s| !s.is_empty());
+        let hits = match (has_vec, trimmed_text) {
+            (true, Some(t)) => store.search_hybrid(vector, Some(t), opts)?,
+            (false, Some(t)) => store.search_text(t, opts)?,
+            (true, None) => store.search(vector.unwrap_or(&[]), opts)?,
+            (false, None) => return Err("vector_search requires a query vector or non-empty text".into()),
+        };
         let mut ids = Vec::with_capacity(hits.len());
         let mut distances: HashMap<String, f64> = HashMap::with_capacity(hits.len());
         for hit in hits {
@@ -1775,6 +1825,26 @@ impl TableClient {
         collection: Option<&str>,
         namespace: Option<&str>,
     ) -> Result<Vec<RowMap>> {
+        let hybrid = HybridVectorSearchArgs {
+            vector: if args.vector.is_empty() {
+                None
+            } else {
+                Some(args.vector.clone())
+            },
+            text: None,
+            take: args.take,
+            r#where: args.r#where.clone(),
+            vector_field: args.vector_field.clone(),
+            distance_metric: args.distance_metric.clone(),
+            collection: collection.map(str::to_string),
+            namespace: namespace.map(str::to_string),
+            ..Default::default()
+        };
+        self.vector_search_hybrid(&hybrid).await
+    }
+
+    /// Vector, BM25 text, or hybrid search with optional external NBase parameters (`text`, `alpha`, `rrf_k`, `rerank`, `include_text`).
+    pub async fn vector_search_hybrid(&self, args: &HybridVectorSearchArgs) -> Result<Vec<RowMap>> {
         let take = if args.take > 0 { args.take } else { 10 };
         let field = if args.vector_field.is_empty() {
             "embedding"
@@ -1786,6 +1856,12 @@ impl TableClient {
         } else {
             &args.distance_metric
         };
+        let vec_slice: &[f64] = args.vector.as_deref().unwrap_or(&[]);
+        let has_vec = !vec_slice.is_empty();
+        let trimmed_text = args.text.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if !has_vec && trimmed_text.is_none() {
+            return Err("vector_search requires a query vector or non-empty text".into());
+        }
 
         if let Some(ref store) = self.adapter.vector_store {
             let opts = VectorSearchOptions {
@@ -1794,12 +1870,21 @@ impl TableClient {
                 filter: None,
                 include_metadata: Some(true),
                 include_vectors: Some(false),
-                collection: collection.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
-                namespace: namespace.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
-                ..Default::default()
+                include_text: args.include_text,
+                collection: args.collection.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                namespace: args.namespace.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                alpha: args.alpha,
+                rrf_k: args.rrf_k,
+                rerank: args.rerank,
+                reranking_method: None,
             };
             if !self.adapter.has_relational_engine() {
-                let hits = store.search(&args.vector, &opts)?;
+                let hits = match (has_vec, trimmed_text) {
+                    (true, Some(t)) => store.search_hybrid(Some(vec_slice), Some(t), &opts)?,
+                    (false, Some(t)) => store.search_text(t, &opts)?,
+                    (true, None) => store.search(vec_slice, &opts)?,
+                    (false, None) => return Err("vector_search requires a query vector or non-empty text".into()),
+                };
                 let out = hits
                     .into_iter()
                     .map(|h| {
@@ -1812,21 +1897,33 @@ impl TableClient {
                 return Ok(out);
             }
             match self
-                .search_via_vector_store(store.as_ref(), &args.vector, &opts, take)
+                .search_via_vector_store(store.as_ref(), Some(vec_slice), trimmed_text, &opts, take)
                 .await
             {
                 Ok(rows) => return Ok(rows),
                 Err(err) => {
-                    if !err.is::<VectorProviderError>() {
+                    if !err.is::<VectorProviderError>() || !has_vec || trimmed_text.is_some() {
                         return Err(err);
                     }
                 }
             }
+        } else if trimmed_text.is_some() {
+            return Err("text or hybrid vector_search requires an NBase vector store".into());
+        }
+        if !has_vec {
+            return Err("vector_search requires a query vector when NBase is unavailable".into());
         }
         self.adapter.require_pool()?;
 
+        let fallback_args = VectorSearchArgs {
+            vector: vec_slice.to_vec(),
+            take,
+            r#where: args.r#where.clone(),
+            vector_field: field.to_string(),
+            distance_metric: metric.to_string(),
+        };
         let quoted_field = self.adapter.dialect.quote_identifier(field);
-        let w = self.build_where(&args.r#where)?;
+        let w = self.build_where(&fallback_args.r#where)?;
 
         // Native path: MSSQL VECTOR_DISTANCE / Postgres pgvector operators.
         let native_sql = match self.adapter.dialect {
@@ -1843,7 +1940,7 @@ impl TableClient {
                 ))
             }
             Dialect::Mssql => {
-                let dim = args.vector.len();
+                let dim = fallback_args.vector.len();
                 Some(format!(
                     "SELECT TOP ({take}) *, VECTOR_DISTANCE('{metric}', CAST({quoted_field} AS VECTOR({dim}, float32)), CAST(? AS VECTOR({dim}, float32))) AS distance FROM {}{} WHERE {quoted_field} IS NOT NULL",
                     self.quoted_table(),
@@ -1859,12 +1956,12 @@ impl TableClient {
         // through an `AnyPool`, so json_each is normally the one that runs.
         if self.adapter.dialect == Dialect::Sqlite {
             if let Some(rows) = self
-                .sqlite_vector_search(args, field, metric, take, &w)
+                .sqlite_vector_search(&fallback_args, field, metric, take, &w)
                 .await?
             {
                 return Ok(rows);
             }
-            return self.score_vectors_in_memory(args, field, metric, take).await;
+            return self.score_vectors_in_memory(&fallback_args, field, metric, take).await;
         }
 
         if let Some(sql) = native_sql {
@@ -1874,7 +1971,7 @@ impl TableClient {
             }
             match self.adapter.query_raw(&sql, &bind).await {
                 Ok(mut rows) if !rows.is_empty() => {
-                    let mut ordered = score_rows(&mut rows, &args.vector, metric);
+                    let mut ordered = score_rows(&mut rows, &fallback_args.vector, metric);
                     ordered.truncate(take as usize);
                     return Ok(ordered);
                 }
@@ -1889,7 +1986,7 @@ impl TableClient {
         // Fallback: in-memory similarity over the filtered rows.
         let rows = self
             .find_many(&FindManyArgs {
-                r#where: args.r#where.clone(),
+                r#where: fallback_args.r#where.clone(),
                 ..Default::default()
             })
             .await?;
@@ -1899,8 +1996,8 @@ impl TableClient {
             let Some(rv) = row.get(field).and_then(decode_vector) else {
                 continue;
             };
-            if rv.len() == args.vector.len() {
-                let d = vector_distance(&args.vector, &rv, metric);
+            if rv.len() == fallback_args.vector.len() {
+                let d = vector_distance(&fallback_args.vector, &rv, metric);
                 row.insert("distance".to_string(), Value::from(d));
                 scored.push((row, d));
             }

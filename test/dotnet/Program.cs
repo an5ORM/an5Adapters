@@ -1646,13 +1646,25 @@ INSERT INTO grp_orders VALUES
             docs.Create(new VecDoc { Id = "v2", Embedding = new[] { 0f, 1f, 0f } });
 
             bool failStore = false;
+            string lastUpsertBody = null;
+            string lastHybridBody = null;
             var sidecarHandler = new MockVectorHttpHandler(req =>
             {
                 if (failStore) return (HttpStatusCode.ServiceUnavailable, "{\"error\":\"unavailable\"}");
                 if (req.PathAndQuery == "/api/collections/docs_col/vectors" && req.Method == "POST")
+                {
+                    if (lastUpsertBody == null) lastUpsertBody = req.Body;
                     return (HttpStatusCode.OK, "{\"added\":1}");
+                }
                 if (req.PathAndQuery == "/api/collections/docs_col/search")
                     return (HttpStatusCode.OK, "{\"results\":[{\"id\":2,\"distance\":0.05,\"metadata\":{\"an5Id\":\"v2\",\"an5Model\":\"VecDoc\"}},{\"id\":1,\"distance\":0.25,\"metadata\":{\"an5Id\":\"v1\",\"an5Model\":\"VecDoc\"}}]}");
+                if (req.PathAndQuery == "/api/collections/docs_col/search/text")
+                    return (HttpStatusCode.OK, "{\"results\":[{\"id\":1,\"distance\":0.11,\"metadata\":{\"an5Id\":\"v1\",\"an5Model\":\"VecDoc\"}}]}");
+                if (req.PathAndQuery == "/api/collections/docs_col/search/hybrid")
+                {
+                    lastHybridBody = req.Body;
+                    return (HttpStatusCode.OK, "{\"results\":[{\"id\":2,\"distance\":0.02,\"metadata\":{\"an5Id\":\"v2\",\"an5Model\":\"VecDoc\"}},{\"id\":1,\"distance\":0.09,\"metadata\":{\"an5Id\":\"v1\",\"an5Model\":\"VecDoc\"}}]}");
+                }
                 return (HttpStatusCode.NotFound, "{\"error\":\"unexpected\"}");
             });
             sidecarDb.SetVectorStore(HttpVectorStoreClient.FromConnectionString("nbase://localhost:1307", new HttpClient(sidecarHandler)));
@@ -1660,10 +1672,12 @@ INSERT INTO grp_orders VALUES
             int indexed = docs.IndexVectors(new IndexVectorsArgs
             {
                 VectorField = "Embedding",
+                TextField = "Id",
                 BatchSize = 1,
                 Collection = "docs_col",
             });
             Check("sidecar IndexVectors count", indexed, 2);
+            Check("sidecar IndexVectors sends text", lastUpsertBody != null && lastUpsertBody.Contains("\"text\":\"v1\"", StringComparison.Ordinal), true);
 
             var sidecarHits = docs.VectorSearch(new VectorSearchArgs
             {
@@ -1676,6 +1690,38 @@ INSERT INTO grp_orders VALUES
             Check("sidecar rank order [1]", sidecarHits[1].Item.Id, "v1");
             Check("sidecar hydrated Embedding[1]", sidecarHits[0].Item.Embedding != null && Math.Abs(sidecarHits[0].Item.Embedding[1] - 1f) < 1e-6, true);
             Check("sidecar hit distance", Math.Abs(sidecarHits[0].Distance - 0.05) < 1e-9, true);
+
+            var txtHits = docs.VectorSearch(new VectorSearchArgs
+            {
+                Text = "v1",
+                Take = 2,
+                Rerank = true,
+                IncludeText = true,
+                Collection = "docs_col",
+            });
+            Check("sidecar text VectorSearch", txtHits.Count == 1 && txtHits[0].Item.Id == "v1", true);
+
+            var hybHits = docs.VectorSearch(new VectorSearchArgs
+            {
+                Vector = new List<double> { 0.0, 1.0, 0.0 },
+                Text = "v2",
+                Take = 2,
+                Alpha = 0.7,
+                RrfK = 60,
+                Rerank = true,
+                IncludeText = true,
+                Collection = "docs_col",
+            });
+            Check("sidecar hybrid VectorSearch", hybHits.Count == 2 && hybHits[0].Item.Id == "v2", true);
+            Check("sidecar hybrid sends alpha/rrfK", lastHybridBody != null && lastHybridBody.Contains("\"alpha\":0.7", StringComparison.Ordinal) && lastHybridBody.Contains("\"rrfK\":60", StringComparison.Ordinal), true);
+
+            var qdrantDb = sidecarDb;
+            qdrantDb.SetVectorStore(HttpVectorStoreClient.FromConnectionString("qdrant://localhost:6333/docs", new HttpClient(sidecarHandler)));
+            bool rejectedNonNBaseText = false;
+            try { docs.VectorSearch(new VectorSearchArgs { Vector = new List<double> { 1.0, 0.0, 0.0 }, Text = "v1" }); }
+            catch (NotSupportedException) { rejectedNonNBaseText = true; }
+            Check("non-NBase hybrid rejected", rejectedNonNBaseText, true);
+            sidecarDb.SetVectorStore(HttpVectorStoreClient.FromConnectionString("nbase://localhost:1307", new HttpClient(sidecarHandler)));
 
             // External store outage falls back cleanly to SQLite vector ranking
             failStore = true;

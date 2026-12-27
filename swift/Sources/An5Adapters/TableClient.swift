@@ -521,7 +521,7 @@ public struct TableClient {
 
     // ─── Vector search & indexing ───────────────────────────────────────────────
 
-    /// Indexes non-null relational vector rows into the attached external vector store in batches.
+    /// Indexes non-null relational vector rows (plus optional `textField`) into the attached external vector store in batches.
     @discardableResult
     public func indexVectors(
         vectorField: String = "embedding",
@@ -529,7 +529,8 @@ public struct TableClient {
         take: Int? = nil,
         batchSize: Int = 200,
         collection: String? = nil,
-        namespace: String? = nil
+        namespace: String? = nil,
+        textField: String? = nil
     ) throws -> Int {
         guard let store = adapter.vectorStore else {
             throw An5Error.configuration("No vector store configured on this adapter.")
@@ -541,6 +542,8 @@ public struct TableClient {
         }
         let trimmedField = vectorField.trimmingCharacters(in: .whitespacesAndNewlines)
         let field = trimmedField.isEmpty ? "embedding" : trimmedField
+        let trimmedTextField = textField?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTextField = (trimmedTextField?.isEmpty == false) ? trimmedTextField : nil
         let chunk = batchSize > 0 ? batchSize : 200
         let pk = resolveIdField()?.name ?? "id"
         let colOverride: String? = {
@@ -571,7 +574,8 @@ public struct TableClient {
                     store.idField: rid,
                     store.modelField: model,
                 ]
-                batch.append(VectorRecord(id: "\(model):\(rid)", vector: decoded, metadata: meta))
+                let rowText = resolvedTextField.flatMap { scalarString(cell(row, $0)) }
+                batch.append(VectorRecord(id: "\(model):\(rid)", vector: decoded, metadata: meta, text: rowText))
             }
             if !batch.isEmpty {
                 indexed += try store.upsert(batch, collection: colOverride)
@@ -603,20 +607,65 @@ public struct TableClient {
 
     private func searchViaVectorStore(
         _ store: HttpVectorStoreClient,
-        vector: [Double],
+        vector: [Double]?,
+        text: String?,
         take: Int,
         metric: DistanceMetric,
         collection: String?,
-        namespace: String?
+        namespace: String?,
+        alpha: Double?,
+        rrfK: Int?,
+        rerank: Bool?,
+        includeText: Bool?
     ) throws -> [Row] {
         let limit = take > 0 ? take : 10
-        let hits = try store.search(
-            vector,
-            k: limit,
-            distanceMetric: metric.rawValue,
-            collection: collection,
-            namespace: namespace
-        )
+        let trimmedText = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasText = !(trimmedText?.isEmpty ?? true)
+        let hasVec = !(vector?.isEmpty ?? true)
+        let colOverride: String? = {
+            if let col = collection?.trimmingCharacters(in: .whitespacesAndNewlines), !col.isEmpty {
+                return col
+            }
+            if let ns = namespace?.trimmingCharacters(in: .whitespacesAndNewlines), !ns.isEmpty {
+                return ns
+            }
+            return nil
+        }()
+        let hits: [VectorSearchHit]
+        if hasText {
+            guard store.provider == .nbase else {
+                throw An5Error.configuration("Text or hybrid vectorSearch requires an NBase vector store.")
+            }
+            if hasVec {
+                hits = try store.searchHybrid(
+                    vector,
+                    text: text,
+                    k: limit,
+                    distanceMetric: metric.rawValue,
+                    alpha: alpha,
+                    rrfK: rrfK,
+                    rerank: rerank,
+                    includeText: includeText,
+                    collection: colOverride
+                )
+            } else {
+                hits = try store.searchText(
+                    text ?? "",
+                    k: limit,
+                    includeText: includeText,
+                    rerank: rerank,
+                    collection: colOverride
+                )
+            }
+        } else {
+            hits = try store.search(
+                vector ?? [],
+                k: limit,
+                distanceMetric: metric.rawValue,
+                collection: collection,
+                namespace: namespace
+            )
+        }
         if !adapter.hasRelationalEngine {
             return hits.map { hit in
                 var row: Row = [:]
@@ -692,30 +741,50 @@ public struct TableClient {
     /// SQLite has no vector operators at all, so it goes straight to the fallback rather than
     /// building SQL that will only throw.
     public func vectorSearch(
-        _ vector: [Double],
+        _ vector: [Double]? = nil,
         take: Int = 10,
         filter: Where? = nil,
         vectorField: String = "embedding",
         metric: DistanceMetric = .cosine,
         collection: String? = nil,
-        namespace: String? = nil
+        namespace: String? = nil,
+        text: String? = nil,
+        alpha: Double? = nil,
+        rrfK: Int? = nil,
+        rerank: Bool? = nil,
+        includeText: Bool? = nil
     ) throws -> [Row] {
         let limit = take > 0 ? take : 10
+        let hasVec = !(vector?.isEmpty ?? true)
+        let hasText = !(text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        guard hasVec || hasText else {
+            throw An5Error.invalidQuery("vectorSearch requires a query vector or non-empty text.")
+        }
         if let store = adapter.vectorStore {
             do {
                 return try searchViaVectorStore(
                     store,
                     vector: vector,
+                    text: text,
                     take: limit,
                     metric: metric,
                     collection: collection,
-                    namespace: namespace
+                    namespace: namespace,
+                    alpha: alpha,
+                    rrfK: rrfK,
+                    rerank: rerank,
+                    includeText: includeText
                 )
             } catch {
-                if !adapter.hasRelationalEngine {
+                if !adapter.hasRelationalEngine || !hasVec || hasText {
                     throw error
                 }
             }
+        } else if hasText {
+            throw An5Error.configuration("Text or hybrid vectorSearch requires an NBase vector store.")
+        }
+        guard let vec = vector, !vec.isEmpty else {
+            throw An5Error.invalidQuery("vectorSearch requires a query vector when NBase is unavailable.")
         }
 
         let field = vectorField.isEmpty ? "embedding" : vectorField
@@ -726,19 +795,19 @@ public struct TableClient {
             // SQLite has no vector operator, so the ranking runs through sqlite-vec, a
             // registered distance function or json_each, whichever this driver supports.
             if let ranked = try sqliteVectorSearch(
-                vector, take: limit, field: field, metric: metric, clause: clause
+                vec, take: limit, field: field, metric: metric, clause: clause
             ) {
                 return ranked
             }
             // No in-database strategy: score the column in Swift instead.
             return try vectorSearchInMemory(
-                vector, take: limit, filter: filter, field: field, metric: metric
+                vec, take: limit, filter: filter, field: field, metric: metric
             )
         }
 
         do {
             let sql: String
-            let values: [SQLValue] = [.text(Vectors.format(vector))]
+            let values: [SQLValue] = [.text(Vectors.format(vec))]
             if dialect == .postgres {
                 let op = metric == .euclidean ? "<->" : (metric == .dot ? "<#>" : "<=>")
                 sql = "SELECT *, (\(quotedField) \(op) \(dialect.placeholder)::vector) AS distance"
@@ -746,7 +815,7 @@ public struct TableClient {
                     + (clause.isEmpty ? "" : " AND (\(clause.sql))")
                     + " ORDER BY distance ASC LIMIT \(limit)"
             } else {
-                let dimension = vector.count
+                let dimension = vec.count
                 sql = "SELECT TOP (\(limit)) *, VECTOR_DISTANCE('\(metric.rawValue)',"
                     + " CAST(\(quotedField) AS VECTOR(\(dimension), float32)),"
                     + " CAST(\(dialect.placeholder) AS VECTOR(\(dimension), float32))) AS distance"
@@ -759,7 +828,7 @@ public struct TableClient {
         } catch {
             // The engine may have no vector extension installed at all. Falling through to the
             // in-memory path is the documented behaviour, not a silent success.
-            return try vectorSearchInMemory(vector, take: limit, filter: filter, field: field, metric: metric)
+            return try vectorSearchInMemory(vec, take: limit, filter: filter, field: field, metric: metric)
         }
     }
 

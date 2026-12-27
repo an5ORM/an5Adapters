@@ -57,11 +57,17 @@ public final class VectorStoreProvider {
         public final String id;
         public final List<Double> vector;
         public final Map<String, Object> metadata;
+        public final String text;
 
         public VectorRecord(String id, List<Double> vector, Map<String, Object> metadata) {
+            this(id, vector, metadata, null);
+        }
+
+        public VectorRecord(String id, List<Double> vector, Map<String, Object> metadata, String text) {
             this.id = id;
             this.vector = vector;
             this.metadata = metadata;
+            this.text = text;
         }
     }
 

@@ -103,6 +103,9 @@ func (c *NBaseClient) Upsert(ctx context.Context, vectors []VectorRecord, opts *
 		if v.Metadata != nil {
 			entry["metadata"] = v.Metadata
 		}
+		if v.Text != "" {
+			entry["text"] = v.Text
+		}
 		payload = append(payload, entry)
 	}
 	var res struct {

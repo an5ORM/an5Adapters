@@ -33,8 +33,9 @@ pub mod vector;
 
 pub use adapter::{
     blob_bytes, blob_value, AggregateArgs, An5Adapter, CountArgs, CreateArgs, CreateManyArgs,
-    DeleteArgs, DeleteManyArgs, FindManyArgs, GroupByArgs, IndexVectorsArgs, Result, RowMap,
-    TableClient, UpdateArgs, UpdateManyArgs, UpsertArgs, VectorSearchArgs, ViewClient,
+    DeleteArgs, DeleteManyArgs, FindManyArgs, GroupByArgs, HybridVectorSearchArgs, IndexVectorsArgs,
+    Result, RowMap, TableClient, UpdateArgs, UpdateManyArgs, UpsertArgs, VectorSearchArgs,
+    ViewClient,
 };
 pub use base::{
     add_table_override, build_order_by, build_where, build_where_with_model, cosine_similarity,

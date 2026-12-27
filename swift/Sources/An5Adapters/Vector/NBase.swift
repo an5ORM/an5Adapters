@@ -188,6 +188,9 @@ extension HttpVectorStoreClient {
             if let meta = v.metadata, !meta.isEmpty {
                 row["metadata"] = meta
             }
+            if let text = v.text, !text.isEmpty {
+                row["text"] = text
+            }
             return row
         }
         let path = try nbaseScopedPath("/api/vectors")

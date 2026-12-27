@@ -111,6 +111,9 @@ public final class NBaseVectorProvider implements WireProvider {
               .append(",\"vector\":").append(VectorStoreProvider.vecJson(r.vector));
             String meta = VectorStoreProvider.metadataJson(r.metadata);
             if (meta != null) sb.append(",\"metadata\":").append(meta);
+            if (r.text != null && !r.text.isEmpty()) {
+                sb.append(",\"text\":").append(VectorStoreProvider.quote(r.text));
+            }
             sb.append('}');
         }
         sb.append("]}");

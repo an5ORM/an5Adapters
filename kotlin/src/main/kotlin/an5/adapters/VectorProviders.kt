@@ -50,7 +50,8 @@ object VectorProviders {
         id: String,
         vector: List<Double>,
         metadata: Map<String, Any?>? = null,
-    ): VectorStoreProvider.VectorRecord = VectorStoreProvider.VectorRecord(id, vector, metadata)
+        text: String? = null,
+    ): VectorStoreProvider.VectorRecord = VectorStoreProvider.VectorRecord(id, vector, metadata, text)
 
     @JvmStatic
     fun listCollections(store: VectorStoreProvider): Map<String, Any?> = store.listCollections()

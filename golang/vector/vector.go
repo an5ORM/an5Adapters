@@ -31,6 +31,7 @@ type VectorRecord struct {
 	ID       string                 `json:"id"`
 	Vector   []float64              `json:"vector"`
 	Metadata map[string]interface{} `json:"metadata,omitempty"`
+	Text     string                 `json:"text,omitempty"`
 }
 
 // SearchOptions configures a vector similarity search.
@@ -80,6 +81,13 @@ type VectorStoreProvider interface {
 	Upsert(ctx context.Context, vectors []VectorRecord, opts *UpsertOptions) (int, error)
 	Search(ctx context.Context, vector []float64, opts *SearchOptions) ([]VectorSearchHit, error)
 	Delete(ctx context.Context, ids []string, opts *DeleteOptions) (int, error)
+}
+
+// HybridSearchProvider is optionally implemented by stores supporting BM25 text
+// and dense+BM25 hybrid search (NBase).
+type HybridSearchProvider interface {
+	SearchText(ctx context.Context, query string, opts *SearchOptions) ([]VectorSearchHit, error)
+	SearchHybrid(ctx context.Context, vector []float64, text string, opts *SearchOptions) ([]VectorSearchHit, error)
 }
 
 // HTTPDoer abstracts *http.Client for offline testing.

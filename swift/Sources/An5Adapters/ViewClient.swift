@@ -33,13 +33,18 @@ public struct ViewClient {
     public func groupBy(_ aggregate: Aggregate) throws -> [Row] { try client.groupBy(aggregate) }
 
     public func vectorSearch(
-        _ vector: [Double],
+        _ vector: [Double]? = nil,
         take: Int = 10,
         filter: Where? = nil,
         vectorField: String = "embedding",
         metric: DistanceMetric = .cosine,
         collection: String? = nil,
-        namespace: String? = nil
+        namespace: String? = nil,
+        text: String? = nil,
+        alpha: Double? = nil,
+        rrfK: Int? = nil,
+        rerank: Bool? = nil,
+        includeText: Bool? = nil
     ) throws -> [Row] {
         try client.vectorSearch(
             vector,
@@ -48,7 +53,12 @@ public struct ViewClient {
             vectorField: vectorField,
             metric: metric,
             collection: collection,
-            namespace: namespace
+            namespace: namespace,
+            text: text,
+            alpha: alpha,
+            rrfK: rrfK,
+            rerank: rerank,
+            includeText: includeText
         )
     }
 

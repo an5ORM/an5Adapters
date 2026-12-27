@@ -175,15 +175,30 @@ pub(super) fn upsert(
     vectors: &[VectorRecord],
     col: &str,
 ) -> VectorResult<usize> {
+    upsert_with_texts(client, vectors, &[], col)
+}
+
+pub(super) fn upsert_with_texts(
+    client: &HttpVectorClient,
+    vectors: &[VectorRecord],
+    texts: &[Option<String>],
+    col: &str,
+) -> VectorResult<usize> {
     // nbase wants a `vectors` array of uint64 ids, never a bare array or a
     // `Model:id` string.
     let path = scoped_path(col, "/api/vectors")?;
     let payload: Vec<Value> = vectors
         .iter()
-        .map(|v| {
+        .enumerate()
+        .map(|(idx, v)| {
             let mut entry = json!({ "id": to_nbase_id(&v.id), "vector": v.vector });
             if let Some(ref meta) = v.metadata {
                 entry["metadata"] = json!(meta);
+            }
+            if let Some(text) = texts.get(idx).and_then(|t| t.as_deref()) {
+                if !text.is_empty() {
+                    entry["text"] = json!(text);
+                }
             }
             entry
         })

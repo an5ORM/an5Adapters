@@ -1605,12 +1605,20 @@ final class RuntimeSmokeTests: XCTestCase {
         final class SidecarState: @unchecked Sendable {
             var failSearch = false
             var urls: [String] = []
+            var bodies: [String] = []
         }
         let state = SidecarState()
         let sidecarClient = try HttpVectorStoreClient.fromConnectionString(
             "nbase://mock:1307?collection=default_col",
-            transport: { method, url, _, _, _ in
+            transport: { method, url, _, body, _ in
                 state.urls.append("\(method) \(url)")
+                state.bodies.append(body.flatMap { String(data: $0, encoding: .utf8) } ?? "")
+                if url.hasSuffix("/search/text") {
+                    return (200, Data("{\"results\":[{\"id\":\"2\",\"distance\":0.08,\"metadata\":{\"an5Id\":\"d3\",\"an5Model\":\"Document\"}}]}".utf8))
+                }
+                if url.hasSuffix("/search/hybrid") {
+                    return (200, Data("{\"results\":[{\"id\":\"1\",\"distance\":0.01,\"metadata\":{\"an5Id\":\"d2\",\"an5Model\":\"Document\"}},{\"id\":\"2\",\"distance\":0.05,\"metadata\":{\"an5Id\":\"d1\",\"an5Model\":\"Document\"}}]}".utf8))
+                }
                 if url.hasSuffix("/search") {
                     if state.failSearch {
                         return (503, Data("{\"error\":\"service unavailable\"}".utf8))
@@ -1651,15 +1659,33 @@ final class RuntimeSmokeTests: XCTestCase {
         )
         sidecar.setVectorStore(sidecarClient)
         let docs = sidecar.table("Document")
-        let indexed = try docs.indexVectors(batchSize: 2, collection: "docs_v2")
+        let indexed = try docs.indexVectors(batchSize: 2, collection: "docs_v2", textField: "title")
         XCTAssertEqual(indexed, 4)
         XCTAssertEqual(state.urls.filter { $0.contains("/api/collections/docs_v2/vectors") }.count, 2)
+        XCTAssertTrue(state.bodies.first?.contains("\"d1\"") == true)
 
         let sidecarHits = try docs.vectorSearch([1.0, 0.0, 0.0], take: 2, collection: "docs_v2")
         XCTAssertEqual(sidecarHits.compactMap { $0["title"] as? String }, ["d2", "d3"])
         XCTAssertTrue(sidecarHits.first?["embedding"] is [Double])
         XCTAssertEqual(sidecarHits.first?["distance"] as? Double ?? -1, 0.01, accuracy: 1e-6)
         XCTAssertTrue(state.urls.last?.contains("/api/collections/docs_v2/search") == true)
+
+        let txtHits = try docs.vectorSearch(take: 2, collection: "docs_v2", text: "d3", rerank: true, includeText: true)
+        XCTAssertEqual(txtHits.compactMap { $0["title"] as? String }, ["d3"])
+        XCTAssertTrue(state.urls.last?.contains("/api/collections/docs_v2/search/text") == true)
+
+        let hybHits = try docs.vectorSearch(
+            [1.0, 0.0, 0.0],
+            take: 2,
+            collection: "docs_v2",
+            text: "d2",
+            alpha: 0.7,
+            rrfK: 60,
+            rerank: true,
+            includeText: true
+        )
+        XCTAssertEqual(hybHits.compactMap { $0["title"] as? String }, ["d2", "d1"])
+        XCTAssertTrue(state.bodies.last?.contains("0.7") == true)
 
         state.failSearch = true
         let fallbackHits = try docs.vectorSearch([1.0, 0.0, 0.0], take: 3)
