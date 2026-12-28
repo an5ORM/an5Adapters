@@ -872,8 +872,7 @@ class AdapterTableClient(Generic[T]):
         set_parts: List[str] = []
         set_values: List = []
         for col, val in data.items():
-            if val is not None:
-                _append_update_set(set_parts, set_values, col, val, self._dialect)
+            _append_update_set(set_parts, set_values, col, val, self._dialect)
 
         if set_parts:
             all_values = set_values + list(params.values())
@@ -921,8 +920,7 @@ class AdapterTableClient(Generic[T]):
         set_parts: List[str] = []
         set_values: List = []
         for col, val in data.items():
-            if val is not None:
-                _append_update_set(set_parts, set_values, col, val, self._dialect)
+            _append_update_set(set_parts, set_values, col, val, self._dialect)
 
         if not set_parts:
             return {"count": 0}
