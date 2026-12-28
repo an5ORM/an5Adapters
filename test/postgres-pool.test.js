@@ -302,3 +302,75 @@ test('Postgres createMany skipDuplicates batches with ON CONFLICT DO NOTHING and
     setAdapterMetadata({});
   }
 });
+
+test('Postgres update and upsert reject empty filters and recover from concurrent duplicate create via SAVEPOINT', async () => {
+  const { An5Adapter, setAdapterMetadata } = require('../dist/index.js');
+  const dupErr = Object.assign(new Error('duplicate key value violates unique constraint'), { code: '23505' });
+  const events = [];
+  let rowNote = null;
+
+  const txHandle = {
+    exec: async (sql, params) => {
+      events.push({ kind: 'exec', sql, params });
+      if (sql.startsWith('SELECT') && rowNote !== null) {
+        return [{ id: 'u1', note: rowNote }];
+      }
+      if (sql.startsWith('INSERT INTO')) {
+        // First INSERT simulates a concurrent insert race before our SELECT saw it.
+        if (rowNote === null) {
+          rowNote = 'raced-in';
+          throw dupErr;
+        }
+        return [{ id: 'u1', note: params?.c_note }];
+      }
+      return [];
+    },
+    executeRaw: async (sql, params) => {
+      events.push({ kind: 'executeRaw', sql, params });
+      if (sql.startsWith('UPDATE')) {
+        rowNote = params?.s_note ?? rowNote;
+        return 1;
+      }
+      return 0;
+    },
+    commit: async () => {},
+    rollback: async () => {},
+  };
+
+  setAdapterMetadata({
+    modelToTable: { PgUpsert: 'pg_upserts' },
+    modelFields: {
+      PgUpsert: {
+        id: { ts: 'string', sql: 'VARCHAR(64)', isId: true },
+        note: { ts: 'string', sql: 'TEXT' },
+      },
+    },
+  });
+
+  try {
+    const adapter = Object.create(An5Adapter.prototype);
+    adapter.dialect = 'postgres';
+    adapter._engine = { dialect: 'postgres', vectorSupport: null, beginTransaction: async () => txHandle };
+    adapter._engineConfig = {};
+
+    const table = adapter.table('PgUpsert');
+    await assert.rejects(() => table.update({ where: {}, data: { note: 'x' } }), /update requires a non-empty where filter/);
+    await assert.rejects(() => table.upsert({ where: { id: undefined }, create: { id: 'u1', note: 'a' }, update: { note: 'b' } }), /upsert requires a non-empty where filter/);
+
+    const result = await adapter.$transaction(async (tx) => tx.table('PgUpsert').upsert({
+      where: { id: 'u1' },
+      create: { id: 'u1', note: 'created' },
+      update: { note: 'updated-after-race' },
+    }));
+    assert.deepStrictEqual(result, { id: 'u1', note: 'updated-after-race' });
+    const rawSql = events.filter((e) => e.kind === 'executeRaw').map((e) => e.sql);
+    assert.deepStrictEqual(rawSql.slice(0, 3), [
+      'SAVEPOINT an5_upsert',
+      'ROLLBACK TO SAVEPOINT an5_upsert',
+      'RELEASE SAVEPOINT an5_upsert',
+    ]);
+    assert.match(rawSql[3], /^UPDATE "pg_upserts" SET "note" = @s_note WHERE "id" = @w_id$/);
+  } finally {
+    setAdapterMetadata({});
+  }
+});

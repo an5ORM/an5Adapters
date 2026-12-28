@@ -967,6 +967,8 @@ class AdapterTableClient(Generic[T]):
     def update(self, where: Any, data: Any, include=None, select=None) -> Optional[T]:
         params: Dict = {}
         where_sql = _parse_where(self._model, where, params, self._dialect, "w_")
+        if not where_sql:
+            raise ValueError("update requires a non-empty where filter")
         data = _normalize_write_data(self._model, data)
         select = _resolve_select(self._model, select)
         include = _resolve_include(self._model, include)
@@ -1055,10 +1057,41 @@ class AdapterTableClient(Generic[T]):
         return {"count": count}
 
     def upsert(self, where: Dict, create: Dict, update: Dict, include=None, select=None) -> T:
+        check_params: Dict = {}
+        if not _parse_where(self._model, where, check_params, self._dialect):
+            raise ValueError("upsert requires a non-empty where filter")
         existing = self.find_first(where=where)
         if existing:
-            return self.update(where=where, data=update, include=include, select=select) or existing
-        return self.create(data=create, include=include, select=select)
+            updated = self.update(where=where, data=update, include=include, select=select)
+            if updated is not None:
+                return updated
+
+        get_txn = getattr(self._adapter, "_get_txn_conn", None)
+        in_txn = (get_txn() if callable(get_txn) else getattr(self._adapter, "_txn_conn", None)) is not None
+        use_pg_savepoint = self._dialect == DIALECT_POSTGRES and in_txn
+        if use_pg_savepoint:
+            self._adapter.execute("SAVEPOINT an5_upsert")
+        try:
+            created = self.create(data=create, include=include, select=select)
+            if use_pg_savepoint:
+                self._adapter.execute("RELEASE SAVEPOINT an5_upsert")
+            return created
+        except Exception as err:
+            if use_pg_savepoint:
+                try:
+                    self._adapter.execute("ROLLBACK TO SAVEPOINT an5_upsert")
+                except Exception:
+                    pass
+                if _is_duplicate_key_error(err, self._dialect):
+                    try:
+                        self._adapter.execute("RELEASE SAVEPOINT an5_upsert")
+                    except Exception:
+                        pass
+            if _is_duplicate_key_error(err, self._dialect):
+                raced = self.update(where=where, data=update, include=include, select=select)
+                if raced is not None:
+                    return raced
+            raise
 
     def aggregate(self, where=None, _count=None, _sum=None, _avg=None, _min=None, _max=None) -> Dict:
         _count = self._resolve_agg_fields(_count, allow_all=True) if isinstance(_count, (str, list, dict)) else _count

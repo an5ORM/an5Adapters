@@ -1446,6 +1446,12 @@ export class AdapterTableClient<T = any> {
   }
 
   async update(args: { where: any; data: Partial<T> | any; include?: any; select?: any }): Promise<T> {
+    const params: Record<string, any> = {};
+    const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, 'w_', this.whereContext());
+    if (!whereSql) {
+      throw new Error('update requires a non-empty where filter');
+    }
+
     const modelRelations = getRelationsForModel(this.modelName);
     const rawData = { ...args.data };
     const relationWrites: Record<string, any> = {};
@@ -1460,14 +1466,12 @@ export class AdapterTableClient<T = any> {
     const data = this.encodeVectorFields(rawData);
     const setCols = Object.keys(rawData).filter(k => rawData[k] !== undefined);
     if (setCols.length > 0) {
-      const params: Record<string, any> = {};
-      const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, 'w_', this.whereContext());
       const sets: string[] = [];
       for (const col of setCols) {
         appendUpdateSet(sets, params, col, data[col], this.dialect);
       }
       if (sets.length > 0) {
-        const query = `UPDATE ${this.tableName} SET ${sets.join(', ')}${whereSql ? ` WHERE ${whereSql}` : ''}`;
+        const query = `UPDATE ${this.tableName} SET ${sets.join(', ')} WHERE ${whereSql}`;
         await this.doExecuteRaw(query, params);
       }
     }
@@ -1564,19 +1568,43 @@ export class AdapterTableClient<T = any> {
   }
 
   async upsert(args: { where: any; create: Partial<T> | any; update: Partial<T> | any; include?: any; select?: any }): Promise<T> {
+    const checkParams: Record<string, any> = {};
+    if (!parseWhere(this.modelName, args.where, checkParams, this.dialect, '', this.whereContext())) {
+      throw new Error('upsert requires a non-empty where filter');
+    }
+    const projections = {
+      ...(args.include ? { include: args.include } : {}),
+      ...(args.select ? { select: args.select } : {}),
+    };
     const existing = await this.findFirst({ where: args.where });
-    return existing
-      ? this.update({
-          where: args.where,
-          data: args.update,
-          ...(args.include ? { include: args.include } : {}),
-          ...(args.select ? { select: args.select } : {}),
-        })
-      : this.create({
-          data: args.create,
-          ...(args.include ? { include: args.include } : {}),
-          ...(args.select ? { select: args.select } : {}),
-        });
+    if (existing) {
+      const updated = await this.update({ where: args.where, data: args.update, ...projections });
+      if (updated) return updated;
+    }
+
+    const usePostgresSavepoint = this.dialect === 'postgres' && this.adapter instanceof An5AdapterTx;
+    if (usePostgresSavepoint) {
+      await this.doExecuteRaw('SAVEPOINT an5_upsert');
+    }
+    try {
+      const created = await this.create({ data: args.create, ...projections });
+      if (usePostgresSavepoint) {
+        await this.doExecuteRaw('RELEASE SAVEPOINT an5_upsert');
+      }
+      return created;
+    } catch (err) {
+      if (usePostgresSavepoint) {
+        await this.doExecuteRaw('ROLLBACK TO SAVEPOINT an5_upsert').catch(() => undefined);
+        if (isDuplicateKeyError(err, this.dialect)) {
+          await this.doExecuteRaw('RELEASE SAVEPOINT an5_upsert').catch(() => undefined);
+        }
+      }
+      if (isDuplicateKeyError(err, this.dialect)) {
+        const raced = await this.update({ where: args.where, data: args.update, ...projections });
+        if (raced) return raced;
+      }
+      throw err;
+    }
   }
 
   async aggregate(args: any): Promise<any> {

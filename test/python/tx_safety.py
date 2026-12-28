@@ -506,6 +506,72 @@ class PythonTransactionSafetyTest(unittest.TestCase):
             )
             self.assertEqual(rows, [{"id": "r1"}])
 
+    def test_update_and_upsert_require_non_empty_where_and_recover_from_pg_race(self):
+        set_adapter_metadata(
+            {
+                "model_to_table": {"PgUpsert": "pg_upserts"},
+                "model_fields": {
+                    "PgUpsert": [
+                        {"name": "id", "sql": "VARCHAR(64)", "isId": True},
+                        {"name": "note", "sql": "TEXT"},
+                    ]
+                },
+            }
+        )
+        try:
+            class _FakeDupError(Exception):
+                pgcode = "23505"
+
+            state = {"note": None, "savepoints": []}
+            adapter = object.__new__(An5Adapter)
+            adapter._dialect = DIALECT_POSTGRES
+            adapter._conn = None
+            adapter._txn_conn = object()
+
+            def _exec(sql, params=None):
+                if sql.startswith("SELECT") and state["note"] is not None:
+                    return [{"id": "u1", "note": state["note"]}]
+                if sql.startswith("INSERT INTO"):
+                    if state["note"] is None:
+                        state["note"] = "raced-in"
+                        raise _FakeDupError("duplicate key value violates unique constraint")
+                    return [{"id": "u1", "note": params[1] if params else None}]
+                return []
+
+            def _execute(sql, params=None):
+                if "SAVEPOINT an5_upsert" in sql:
+                    state["savepoints"].append(sql)
+                    return 0
+                if sql.startswith("INSERT INTO") and state["note"] is None:
+                    state["note"] = "raced-in"
+                    raise _FakeDupError("duplicate key value violates unique constraint")
+                if sql.startswith("UPDATE"):
+                    state["note"] = params[0] if params else state["note"]
+                    return 1
+                return 0
+
+            adapter.exec = _exec
+            adapter.execute = _execute
+            table = adapter.table("PgUpsert")
+
+            with self.assertRaisesRegex(ValueError, "update requires a non-empty where filter"):
+                table.update(where={}, data={"note": "x"})
+            with self.assertRaisesRegex(ValueError, "upsert requires a non-empty where filter"):
+                table.upsert(where={}, create={"id": "u1", "note": "a"}, update={"note": "b"})
+
+            res = table.upsert(
+                where={"id": "u1"},
+                create={"id": "u1", "note": "created"},
+                update={"note": "updated-after-race"},
+            )
+            self.assertEqual(res, {"id": "u1", "note": "updated-after-race"})
+            self.assertEqual(
+                state["savepoints"],
+                ["SAVEPOINT an5_upsert", "ROLLBACK TO SAVEPOINT an5_upsert", "RELEASE SAVEPOINT an5_upsert"],
+            )
+        finally:
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()
