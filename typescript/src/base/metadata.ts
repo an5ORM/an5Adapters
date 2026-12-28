@@ -21,7 +21,31 @@ export function resolveIdField(fields: Record<string, any>): string | undefined 
   return Object.keys(fields).find(name => name.endsWith('_id') || name.endsWith('Id') || name.toLowerCase() === 'id');
 }
 
+export const SUPPORTED_CONTRACT_MAJOR = 1;
+
+export function assertCompatibleContractVersion(version: unknown): void {
+  if (version === undefined || version === null || version === '') return;
+  if (typeof version !== 'string') {
+    throw new Error(
+      `Invalid AN5 contractVersion (${String(version)}). Expected semver "${SUPPORTED_CONTRACT_MAJOR}.x.x". Regenerate your client with @an5/orm.`
+    );
+  }
+  const match = /^(\d+)\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.exec(version.trim());
+  if (!match) {
+    throw new Error(
+      `Invalid AN5 contractVersion "${version}". Expected semver "${SUPPORTED_CONTRACT_MAJOR}.x.x". Regenerate your client with @an5/orm.`
+    );
+  }
+  const major = Number.parseInt(match[1]!, 10);
+  if (major !== SUPPORTED_CONTRACT_MAJOR) {
+    throw new Error(
+      `Incompatible AN5 contractVersion "${version}": this @an5/adapters runtime supports major version ${SUPPORTED_CONTRACT_MAJOR}.x.x. Upgrade @an5/adapters or regenerate your client with matching @an5/orm.`
+    );
+  }
+}
+
 export interface AdapterMetadata {
+  contractVersion?: string;
   modelToTable?: Record<string, string>;
   modelFields?: Record<string, any>;
   relationMap?: Record<string, Record<string, RelationDef>>;
@@ -80,6 +104,7 @@ function tryAutoLoadMetadata(): void {
 
   const configMeta = loadMetadataFromConfig();
   if (configMeta && (configMeta.modelToTable || configMeta.relationMap || configMeta.modelFields)) {
+    assertCompatibleContractVersion(configMeta.contractVersion);
     modelToTable = { ...(configMeta.modelToTable || {}) };
     modelFields = { ...(configMeta.modelFields || {}) };
     relationMap = { ...(configMeta.relationMap || {}) };
@@ -87,6 +112,7 @@ function tryAutoLoadMetadata(): void {
 }
 
 export function setAdapterMetadata(metadata: AdapterMetadata): void {
+  assertCompatibleContractVersion(metadata.contractVersion);
   modelToTable = { ...(metadata.modelToTable || {}) };
   modelFields = { ...(metadata.modelFields || {}) };
   relationMap = { ...(metadata.relationMap || {}) };

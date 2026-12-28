@@ -117,7 +117,13 @@ import {
   type RelationDef,
 } from './base/metadata';
 export type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle } from './base/types';
-export { setAdapterMetadata, createAdapterProxy, type AdapterMetadata } from './base/metadata';
+export {
+  setAdapterMetadata,
+  createAdapterProxy,
+  assertCompatibleContractVersion,
+  SUPPORTED_CONTRACT_MAJOR,
+  type AdapterMetadata,
+} from './base/metadata';
 export type { TypedAn5Adapter, AdapterAPI } from './typed';
 
 export type AnyAdapter = An5Adapter | An5SheetsAdapter;

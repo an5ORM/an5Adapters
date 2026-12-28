@@ -1,9 +1,34 @@
 import re
 from typing import Any, Dict, List, Optional
 
+SUPPORTED_CONTRACT_MAJOR = 1
+contract_version: Optional[str] = None
 model_to_table: Dict[str, str] = {}
 model_fields: Dict[str, Any] = {}
 relation_map: Dict[str, Dict[str, Dict[str, str]]] = {}
+
+
+def assert_compatible_contract_version(version: Any) -> None:
+    """Validate generated metadata contract_version against this adapter runtime."""
+    if version is None or version == "":
+        return
+    if not isinstance(version, str):
+        raise ValueError(
+            f"Invalid AN5 contract_version ({version!r}). "
+            f"Expected semver '{SUPPORTED_CONTRACT_MAJOR}.x.x'. Regenerate your client with @an5/orm."
+        )
+    match = re.match(r"^(\d+)\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$", version.strip())
+    if not match:
+        raise ValueError(
+            f"Invalid AN5 contract_version {version!r}. "
+            f"Expected semver '{SUPPORTED_CONTRACT_MAJOR}.x.x'. Regenerate your client with @an5/orm."
+        )
+    major = int(match.group(1))
+    if major != SUPPORTED_CONTRACT_MAJOR:
+        raise ValueError(
+            f"Incompatible AN5 contract_version {version!r}: this an5-adapters runtime supports "
+            f"major version {SUPPORTED_CONTRACT_MAJOR}.x.x. Upgrade an5-adapters or regenerate your client with matching @an5/orm."
+        )
 
 
 def to_snake_case(name: str) -> str:
@@ -31,7 +56,13 @@ def _model_key_candidates(model_name: str) -> List[str]:
 
 
 def set_adapter_metadata(metadata: Optional[Dict[str, Any]]) -> None:
+    global contract_version
     metadata = metadata or {}
+    version = metadata.get("contract_version")
+    if version is None:
+        version = metadata.get("contractVersion")
+    assert_compatible_contract_version(version)
+    contract_version = version if isinstance(version, str) and version.strip() else None
     model_to_table.clear()
     model_to_table.update(metadata.get("model_to_table") or metadata.get("modelToTable") or {})
     model_fields.clear()

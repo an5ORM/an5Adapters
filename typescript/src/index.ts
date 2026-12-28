@@ -5,6 +5,8 @@ export {
   createAdapterProxy,
   executorFromAdapter,
   setAdapterMetadata,
+  assertCompatibleContractVersion,
+  SUPPORTED_CONTRACT_MAJOR,
 } from './an5Adapter';
 export { parseWhere, buildHaving, buildOrderBy, quote } from './base/sql';
 export { resolveRelationKeys } from './base/metadata';

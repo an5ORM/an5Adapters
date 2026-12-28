@@ -8,6 +8,7 @@ const suites = liveOnly
   ? [['test/python/live_db.py']]
   : [
       ['-m', 'compileall', '-q', 'python'],
+      ['test/python/metadata_contract.py'],
       ['test/python/query_semantics.py'],
       ['test/python/sqlite_smoke.py'],
       ['test/python/sqlite_vector.py'],
