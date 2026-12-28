@@ -30,7 +30,7 @@ export function assertCompatibleContractVersion(version: unknown): void {
       `Invalid AN5 contractVersion (${String(version)}). Expected semver "${SUPPORTED_CONTRACT_MAJOR}.x.x". Regenerate your client with @an5/orm.`
     );
   }
-  const match = /^(\d+)\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.exec(version.trim());
+  const match = /^(\d+)\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.exec(version);
   if (!match) {
     throw new Error(
       `Invalid AN5 contractVersion "${version}". Expected semver "${SUPPORTED_CONTRACT_MAJOR}.x.x". Regenerate your client with @an5/orm.`

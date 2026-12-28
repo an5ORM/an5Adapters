@@ -28,6 +28,8 @@ class MetadataContractVersionTest(unittest.TestCase):
             set_adapter_metadata({"contract_version": "2.0.0", "model_to_table": {}})
         with self.assertRaisesRegex(ValueError, "Invalid AN5 contract_version 'bad'"):
             set_adapter_metadata({"contract_version": "bad", "model_to_table": {}})
+        with self.assertRaisesRegex(ValueError, "Invalid AN5 contract_version ' 1.0.0 '"):
+            assert_compatible_contract_version(" 1.0.0 ")
         with self.assertRaisesRegex(ValueError, "Invalid AN5 contract_version"):
             assert_compatible_contract_version(123)
 

@@ -25,6 +25,10 @@ test('TypeScript adapter rejects incompatible or malformed metadata contractVers
     /Invalid AN5 contractVersion "invalid"/
   );
   assert.throws(
+    () => assertCompatibleContractVersion(' 1.0.0 '),
+    /Invalid AN5 contractVersion " 1\.0\.0 "/
+  );
+  assert.throws(
     () => assertCompatibleContractVersion(123),
     /Invalid AN5 contractVersion/
   );

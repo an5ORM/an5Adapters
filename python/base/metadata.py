@@ -17,7 +17,7 @@ def assert_compatible_contract_version(version: Any) -> None:
             f"Invalid AN5 contract_version ({version!r}). "
             f"Expected semver '{SUPPORTED_CONTRACT_MAJOR}.x.x'. Regenerate your client with @an5/orm."
         )
-    match = re.match(r"^(\d+)\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$", version.strip())
+    match = re.match(r"^(\d+)\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$", version)
     if not match:
         raise ValueError(
             f"Invalid AN5 contract_version {version!r}. "

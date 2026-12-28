@@ -624,7 +624,7 @@ export class An5Adapter {
 
   /** `vectorStrategy` from the config, so a project can pin one strategy. */
   get vectorStrategy(): VectorStrategyPreference | undefined {
-    return this._engineConfig?.vectorStrategy ?? (this.engine as any)?.vectorSupport?.options?.vectorStrategy;
+    return this._engineConfig?.vectorStrategy ?? (this._engine as any)?.vectorSupport?.options?.vectorStrategy;
   }
 
   /** INTERNAL: used by AdapterTableClient for DML statements needing row count */
@@ -1018,6 +1018,10 @@ export class An5AdapterTx {
 
   table<T = any>(modelName: string): AdapterTableClient<T> {
     return new AdapterTableClient<T>(this, modelName);
+  }
+
+  view<T = any>(viewName: string): ViewClient<T> {
+    return new ViewClient<T>(this, viewName);
   }
 
   private ensureOpen(): void {

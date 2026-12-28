@@ -144,3 +144,36 @@ test('Postgres vectorSearch filters IS NOT NULL with parenthesized where and han
   assert.strictEqual(rows.length, 1);
   assert.match(queries[0].sql, /WHERE "embedding" IS NOT NULL AND \(\("id" = @or_0_id OR "id" = @or_1_id\)\)/);
 });
+
+test('An5AdapterTx exposes view() inside $transaction and vectorStrategy reads _engine', async () => {
+  const { An5Adapter, setAdapterMetadata } = require('../dist/index.js');
+  const seenSql = [];
+  const txHandle = {
+    exec: async (sql) => {
+      seenSql.push(sql);
+      return [{ id: '1' }];
+    },
+    executeRaw: async () => 0,
+    commit: async () => {},
+    rollback: async () => {},
+  };
+  const fakeEngine = {
+    dialect: 'sqlite',
+    vectorSupport: { options: { vectorStrategy: 'udf' } },
+    beginTransaction: async () => txHandle,
+  };
+  setAdapterMetadata({
+    modelToTable: { activeUserView: 'active_users_v' },
+    modelFields: { activeUserView: { id: { ts: 'string' } } },
+  });
+  const adapter = Object.create(An5Adapter.prototype);
+  adapter.dialect = 'sqlite';
+  adapter._engine = fakeEngine;
+  adapter._engineConfig = {};
+
+  assert.strictEqual(adapter.vectorStrategy, 'udf');
+
+  const viewRows = await adapter.$transaction(async (tx) => tx.view('activeUserView').findMany());
+  assert.deepStrictEqual(viewRows, [{ id: '1' }]);
+  assert.match(seenSql[0], /FROM \[active_users_v\]/);
+});
