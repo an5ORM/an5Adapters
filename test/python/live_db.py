@@ -383,7 +383,7 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
 
                 # skip_duplicates inside an active PostgreSQL transaction must not abort with 25P02
                 def _tx_skip_dup(tx_adapter):
-                    tx_table = tx_adapter.table("pgParent")
+                    tx_table = tx_adapter.table("PgParent")
                     tx_dedup = tx_table.create_many(
                         [
                             {"id": "p1", "amount": Decimal("1.0000"), "occurred_at": expected_utc, "note": "dup-in-tx"},
