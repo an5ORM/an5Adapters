@@ -171,9 +171,110 @@ async function runDialect(target) {
 
     const deleted = await table.deleteMany({ where: { score: { lt: 20 } } });
     assert.deepStrictEqual(deleted, { count: 1 }, `${dialect}: deleteMany count`);
+
+    if (dialect === 'postgres') {
+      await runPostgresTier1EdgeCases(adapter, `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+    }
   } finally {
     try { await adapter._executeRaw(`DROP TABLE IF EXISTS ${quotedTable}`); } catch { }
     await adapter.$disconnect().catch(() => {});
+  }
+}
+
+async function runPostgresTier1EdgeCases(adapter, suffix) {
+  const parentTable = `an5_pg_t1_parent_${suffix}`.toLowerCase();
+  const childTable = `an5_pg_t1_child_${suffix}`.toLowerCase();
+  const qParent = quoteIdent(parentTable, 'postgres');
+  const qChild = quoteIdent(childTable, 'postgres');
+
+  setAdapterMetadata({
+    modelToTable: {
+      pgParent: parentTable,
+      pgChild: childTable,
+    },
+    modelFields: {
+      pgParent: {
+        id: { ts: 'string', sql: 'TEXT' },
+        amount: { ts: 'string', sql: 'NUMERIC(18, 4)' },
+        occurred_at: { ts: 'Date', sql: 'TIMESTAMPTZ' },
+        note: { ts: 'string', sql: 'TEXT' },
+      },
+      pgChild: {
+        id: { ts: 'string', sql: 'TEXT' },
+        parent_id: { ts: 'string', sql: 'TEXT' },
+      },
+    },
+  });
+
+  const parents = adapter.table('pgParent');
+  const children = adapter.table('pgChild');
+
+  try {
+    await adapter._executeRaw(`CREATE TABLE ${qParent} ("id" TEXT PRIMARY KEY, "amount" NUMERIC(18, 4) NOT NULL, "occurred_at" TIMESTAMPTZ NOT NULL, "note" TEXT NULL)`);
+    await adapter._executeRaw(`CREATE TABLE ${qChild} ("id" TEXT PRIMARY KEY, "parent_id" TEXT NOT NULL REFERENCES ${qParent}("id"))`);
+
+    const expectedAmount = '1234567890.1234';
+    const expectedInstant = Date.parse('2026-06-15T07:30:00.000Z');
+
+    await parents.create({
+      data: {
+        id: 'p1',
+        amount: expectedAmount,
+        occurred_at: '2026-06-15T14:30:00+07:00',
+        note: 'initial',
+      },
+    });
+    await parents.create({
+      data: {
+        id: 'p2',
+        amount: '0.0001',
+        occurred_at: '2026-06-15T07:30:00.000Z',
+        note: null,
+      },
+    });
+
+    const p1 = await parents.findUnique({ where: { id: 'p1' } });
+    assert.strictEqual(String(p1.amount), expectedAmount, 'postgres: NUMERIC(18,4) precision round-trip');
+    assert.strictEqual(new Date(p1.occurred_at).getTime(), expectedInstant, 'postgres: TIMESTAMPTZ UTC instant preserved from +07:00');
+    assert.strictEqual(p1.note, 'initial', 'postgres: non-null TEXT round-trip');
+
+    const nullFiltered = await parents.findMany({ where: { note: null } });
+    assert.deepStrictEqual(nullFiltered.map((r) => r.id), ['p2'], 'postgres: where note equals null');
+
+    const nonNullFiltered = await parents.findMany({ where: { note: { not: null } } });
+    assert.deepStrictEqual(nonNullFiltered.map((r) => r.id), ['p1'], 'postgres: where note not null');
+
+    await parents.update({ where: { id: 'p1' }, data: { note: null } });
+    const p1Cleared = await parents.findUnique({ where: { id: 'p1' } });
+    assert.strictEqual(p1Cleared.note, null, 'postgres: update-to-null');
+
+    await children.create({ data: { id: 'c1', parent_id: 'p1' } });
+
+    await assert.rejects(
+      () => adapter.$transaction(async (tx) => {
+        await tx.table('pgParent').create({
+          data: {
+            id: 'p_rollback',
+            amount: '99.9900',
+            occurred_at: '2026-06-15T07:30:00.000Z',
+            note: 'should rollback',
+          },
+        });
+        await tx.table('pgChild').create({
+          data: { id: 'c_bad_fk', parent_id: 'does_not_exist' },
+        });
+      }),
+      /foreign key|23503/i,
+      'postgres: FK violation rejected inside transaction'
+    );
+
+    const rolledBackParent = await parents.findUnique({ where: { id: 'p_rollback' } });
+    assert.strictEqual(rolledBackParent, null, 'postgres: FK failure rolled back earlier insert');
+    const existingChildren = await children.findMany({});
+    assert.deepStrictEqual(existingChildren.map((r) => r.id), ['c1'], 'postgres: FK failure kept existing child rows intact');
+  } finally {
+    try { await adapter._executeRaw(`DROP TABLE IF EXISTS ${qChild}`); } catch { }
+    try { await adapter._executeRaw(`DROP TABLE IF EXISTS ${qParent}`); } catch { }
   }
 }
 

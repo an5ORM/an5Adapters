@@ -230,6 +230,129 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                 except Exception:
                     pass
 
+        # 7. PostgreSQL Tier 1 edge cases: NUMERIC(18,4), TIMESTAMPTZ UTC preservation, NULL filters, FK rollback.
+        if expected_dialect == DIALECT_POSTGRES:
+            from datetime import datetime, timezone
+            from decimal import Decimal
+
+            t1_suffix = uuid.uuid4().hex[:12]
+            t1_parent_tbl = f"an5_py_pg_t1_parent_{t1_suffix}"
+            t1_child_tbl = f"an5_py_pg_t1_child_{t1_suffix}"
+            q_t1_parent, q_t1_child = q(t1_parent_tbl), q(t1_child_tbl)
+            try:
+                adapter.execute_raw(
+                    f"CREATE TABLE {q_t1_parent} ("
+                    f"{q('id')} TEXT PRIMARY KEY, "
+                    f"{q('amount')} NUMERIC(18, 4) NOT NULL, "
+                    f"{q('occurred_at')} TIMESTAMPTZ NOT NULL, "
+                    f"{q('note')} TEXT NULL)"
+                )
+                adapter.execute_raw(
+                    f"CREATE TABLE {q_t1_child} ("
+                    f"{q('id')} TEXT PRIMARY KEY, "
+                    f"{q('parent_id')} TEXT NOT NULL REFERENCES {q_t1_parent}({q('id')}))"
+                )
+                set_adapter_metadata(
+                    {
+                        "model_to_table": {"PgParent": t1_parent_tbl, "PgChild": t1_child_tbl},
+                        "model_fields": {
+                            "PgParent": [
+                                {"name": "id", "isId": True},
+                                {"name": "amount"},
+                                {"name": "occurred_at"},
+                                {"name": "note"},
+                            ],
+                            "PgChild": [
+                                {"name": "id", "isId": True},
+                                {"name": "parent_id"},
+                            ],
+                        },
+                    }
+                )
+                pg_parents = adapter.table("PgParent")
+                pg_children = adapter.table("PgChild")
+
+                expected_amount = Decimal("1234567890.1234")
+                expected_utc = datetime(2026, 6, 15, 7, 30, 0, tzinfo=timezone.utc)
+
+                pg_parents.create(
+                    {
+                        "id": "p1",
+                        "amount": expected_amount,
+                        "occurred_at": "2026-06-15T14:30:00+07:00",
+                        "note": "initial",
+                    }
+                )
+                pg_parents.create(
+                    {
+                        "id": "p2",
+                        "amount": Decimal("0.0001"),
+                        "occurred_at": expected_utc,
+                        "note": None,
+                    }
+                )
+
+                p1 = pg_parents.find_unique(where={"id": "p1"})
+                got_amount = Decimal(str(p1["amount"]))
+                if got_amount != expected_amount:
+                    raise AssertionError(f"{label}: NUMERIC(18,4) round-trip got {got_amount!r}, want {expected_amount!r}")
+
+                got_ts = p1["occurred_at"]
+                if isinstance(got_ts, str):
+                    got_ts = datetime.fromisoformat(got_ts.replace("Z", "+00:00"))
+                if got_ts.astimezone(timezone.utc) != expected_utc:
+                    raise AssertionError(f"{label}: TIMESTAMPTZ UTC mismatch got {got_ts!r}, want {expected_utc!r}")
+
+                null_rows = pg_parents.find_many(where={"note": None})
+                if [r["id"] for r in null_rows] != ["p2"]:
+                    raise AssertionError(f"{label}: where note is None got {null_rows!r}")
+
+                non_null_rows = pg_parents.find_many(where={"note": {"not": None}})
+                if [r["id"] for r in non_null_rows] != ["p1"]:
+                    raise AssertionError(f"{label}: where note not None got {non_null_rows!r}")
+
+                pg_parents.update(where={"id": "p1"}, data={"note": None})
+                p1_cleared = pg_parents.find_unique(where={"id": "p1"})
+                if p1_cleared["note"] is not None:
+                    raise AssertionError(f"{label}: update-to-None got {p1_cleared!r}")
+
+                pg_children.create({"id": "c1", "parent_id": "p1"})
+
+                def _fk_fail_tx(tx):
+                    tx.table("PgParent").create(
+                        {
+                            "id": "p_rollback",
+                            "amount": Decimal("99.9900"),
+                            "occurred_at": expected_utc,
+                            "note": "should rollback",
+                        }
+                    )
+                    tx.table("PgChild").create({"id": "c_bad_fk", "parent_id": "does_not_exist"})
+
+                fk_failed = False
+                try:
+                    adapter.transaction(_fk_fail_tx)
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if "foreign key" in msg or "23503" in msg:
+                        fk_failed = True
+                    else:
+                        raise
+                if not fk_failed:
+                    raise AssertionError(f"{label}: expected FK violation inside transaction")
+
+                if pg_parents.find_unique(where={"id": "p_rollback"}) is not None:
+                    raise AssertionError(f"{label}: FK failure did not roll back earlier insert")
+                child_ids = [r["id"] for r in pg_children.find_many()]
+                if child_ids != ["c1"]:
+                    raise AssertionError(f"{label}: FK failure altered existing children: {child_ids!r}")
+            finally:
+                for drop_t1 in (f"DROP TABLE IF EXISTS {q_t1_child}", f"DROP TABLE IF EXISTS {q_t1_parent}"):
+                    try:
+                        adapter.execute_raw(drop_t1)
+                    except Exception:
+                        pass
+
         print(f"  ok   live {label} adapter checks passed")
     finally:
         for drop_sql in (
