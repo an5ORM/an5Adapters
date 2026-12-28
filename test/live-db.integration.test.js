@@ -272,6 +272,46 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
     assert.strictEqual(rolledBackParent, null, 'postgres: FK failure rolled back earlier insert');
     const existingChildren = await children.findMany({});
     assert.deepStrictEqual(existingChildren.map((r) => r.id), ['c1'], 'postgres: FK failure kept existing child rows intact');
+
+    // updateMany to NULL
+    await parents.update({ where: { id: 'p1' }, data: { note: 'restore' } });
+    const clearedMany = await parents.updateMany({ where: { id: 'p1' }, data: { note: null } });
+    assert.deepStrictEqual(clearedMany, { count: 1 }, 'postgres: updateMany to null count');
+    assert.strictEqual((await parents.findUnique({ where: { id: 'p1' } })).note, null, 'postgres: updateMany set note to null');
+
+    // skipDuplicates: ignores unique violation (23505), propagates NOT NULL (23502)
+    const dedup = await parents.createMany({
+      data: [
+        { id: 'p1', amount: '1.0000', occurred_at: '2026-06-15T07:30:00.000Z', note: 'dup' },
+        { id: 'p3', amount: '3.5000', occurred_at: '2026-06-15T07:30:00.000Z', note: 'new' },
+      ],
+      skipDuplicates: true,
+    });
+    assert.deepStrictEqual(dedup, { count: 1 }, 'postgres: skipDuplicates skipped duplicate PK only');
+
+    await assert.rejects(
+      () => parents.createMany({
+        data: [{ id: 'p_bad_null', amount: null, occurred_at: '2026-06-15T07:30:00.000Z', note: 'bad' }],
+        skipDuplicates: true,
+      }),
+      /not-null|null value|23502/i,
+      'postgres: skipDuplicates must not swallow NOT NULL violations'
+    );
+
+    // Concurrent transactions over pg.Pool (isolation + clean release)
+    const concurrentIds = ['pc1', 'pc2', 'pc3', 'pc4'];
+    await Promise.all(concurrentIds.map((id, idx) => adapter.$transaction(async (tx) => {
+      await tx.table('pgParent').create({
+        data: {
+          id,
+          amount: `${idx + 1}.0000`,
+          occurred_at: '2026-06-15T07:30:00.000Z',
+          note: `tx-${idx}`,
+        },
+      });
+    })));
+    const concurrentRows = await parents.findMany({ where: { id: { in: concurrentIds } }, orderBy: { id: 'asc' } });
+    assert.deepStrictEqual(concurrentRows.map((r) => r.id), concurrentIds, 'postgres: concurrent pooled transactions committed cleanly');
   } finally {
     try { await adapter._executeRaw(`DROP TABLE IF EXISTS ${qChild}`); } catch { }
     try { await adapter._executeRaw(`DROP TABLE IF EXISTS ${qParent}`); } catch { }

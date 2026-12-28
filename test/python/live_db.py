@@ -346,6 +346,40 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                 child_ids = [r["id"] for r in pg_children.find_many()]
                 if child_ids != ["c1"]:
                     raise AssertionError(f"{label}: FK failure altered existing children: {child_ids!r}")
+
+                # update_many to None
+                pg_parents.update(where={"id": "p1"}, data={"note": "restore"})
+                cleared_many = pg_parents.update_many(where={"id": "p1"}, data={"note": None})
+                if cleared_many.get("count") != 1:
+                    raise AssertionError(f"{label}: update_many to None count got {cleared_many!r}")
+                if pg_parents.find_unique(where={"id": "p1"})["note"] is not None:
+                    raise AssertionError(f"{label}: update_many did not clear note to None")
+
+                # skip_duplicates: skips unique violation (23505), propagates NOT NULL (23502)
+                dedup = pg_parents.create_many(
+                    [
+                        {"id": "p1", "amount": Decimal("1.0000"), "occurred_at": expected_utc, "note": "dup"},
+                        {"id": "p3", "amount": Decimal("3.5000"), "occurred_at": expected_utc, "note": "new"},
+                    ],
+                    skip_duplicates=True,
+                )
+                if dedup.get("count") != 1:
+                    raise AssertionError(f"{label}: skip_duplicates got {dedup!r}, want count=1")
+
+                not_null_raised = False
+                try:
+                    pg_parents.create_many(
+                        [{"id": "p_bad_null", "amount": None, "occurred_at": expected_utc, "note": "bad"}],
+                        skip_duplicates=True,
+                    )
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if "not-null" in msg or "null value" in msg or "23502" in msg:
+                        not_null_raised = True
+                    else:
+                        raise
+                if not not_null_raised:
+                    raise AssertionError(f"{label}: skip_duplicates swallowed NOT NULL violation")
             finally:
                 for drop_t1 in (f"DROP TABLE IF EXISTS {q_t1_child}", f"DROP TABLE IF EXISTS {q_t1_parent}"):
                     try:

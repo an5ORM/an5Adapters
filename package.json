@@ -83,7 +83,7 @@
     "pretest": "npm run build",
     "prepack": "npm run build",
     "build:python": "(python -m build --outdir dist-py || python3 -m build --outdir dist-py)",
-    "test": "node test/unit.test.js && node test/package.test.js && node --test test/contract-version.test.js && node test/nbase.test.js && node test/vector-providers.test.js && node test/sqlite-vector.test.js && node --test test/version-sync.test.js && node --test test/query-semantics.test.js && node test/query-relations.integration.test.js && node --test test/sheets-oauth.test.js",
+    "test": "node test/unit.test.js && node test/package.test.js && node --test test/contract-version.test.js && node --test test/postgres-pool.test.js && node test/nbase.test.js && node test/vector-providers.test.js && node test/sqlite-vector.test.js && node --test test/version-sync.test.js && node --test test/query-semantics.test.js && node test/query-relations.integration.test.js && node --test test/sheets-oauth.test.js",
     "test:package:smoke": "node scripts/package-smoke.js",
     "test:integration:live": "node test/live-db.integration.test.js && node test/query-relations.integration.test.js",
     "test:integration:live:dotnet": "node scripts/dotnet-sqlite-smoke.js --live-only",

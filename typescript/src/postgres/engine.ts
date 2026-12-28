@@ -68,7 +68,11 @@ export function buildPostgresPoolConfig(adapterConfig: An5AdapterConfig): Postgr
   const raw = (adapterConfig.connectionString ?? '').trim();
   const max = adapterConfig.poolMax ?? 10;
   if (!raw || /^postgres(?:ql)?:\/\//i.test(raw) || !raw.includes(';')) {
-    return { connectionString: raw, max };
+    const uriOpts: PostgresPoolOptions = { connectionString: raw, max };
+    if (adapterConfig.connectionTimeout !== undefined) {
+      uriOpts.connectionTimeoutMillis = adapterConfig.connectionTimeout;
+    }
+    return uriOpts;
   }
 
   const opts: PostgresPoolOptions = { max };
@@ -147,7 +151,19 @@ export class PostgresEngine implements QueryEngine {
 
   async beginTransaction(): Promise<TransactionHandle> {
     const client = await this.pool.connect();
-    await client.query('BEGIN');
+    let released = false;
+    const release = (err?: unknown) => {
+      if (released) return;
+      released = true;
+      client.release(err);
+    };
+
+    try {
+      await client.query('BEGIN');
+    } catch (err) {
+      release(err);
+      throw err;
+    }
 
     return {
       exec: async <T>(q: string, p?: Record<string, any>) => {
@@ -160,8 +176,24 @@ export class PostgresEngine implements QueryEngine {
         const r = await client.query(text, values);
         return r.rowCount ?? 0;
       },
-      commit: async () => { await client.query('COMMIT'); client.release(); },
-      rollback: async () => { await client.query('ROLLBACK'); client.release(); },
+      commit: async () => {
+        try {
+          await client.query('COMMIT');
+        } finally {
+          release();
+        }
+      },
+      rollback: async () => {
+        let rollbackErr: unknown;
+        try {
+          await client.query('ROLLBACK');
+        } catch (err) {
+          rollbackErr = err;
+          throw err;
+        } finally {
+          release(rollbackErr);
+        }
+      },
     };
   }
 }
