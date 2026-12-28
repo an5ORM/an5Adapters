@@ -1,7 +1,10 @@
 """Regression tests for An5Adapter.transaction() error preservation and cleanup."""
 import os
 import sys
+import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "python"))
 
@@ -256,6 +259,186 @@ class PythonTransactionSafetyTest(unittest.TestCase):
             )
         finally:
             set_adapter_metadata({})
+
+    def test_postgres_pool_lifecycle_eviction_and_concurrent_transactions(self):
+        import an5_adapter as adapter_mod
+        from postgres import provider as pg_provider
+
+        class _FakeCursor:
+            def __init__(self, conn):
+                self.conn = conn
+                self.description = [("pid",)]
+                self.rowcount = 1
+                self.lastrowid = None
+
+            def execute(self, sql, _params):
+                if "DROP_SOCKET" in sql:
+                    self.conn.closed = 1
+                    raise ConnectionError("server closed the connection unexpectedly")
+                if "SQL_CONSTRAINT" in sql:
+                    raise ValueError("unique violation")
+
+            def fetchall(self):
+                return [(self.conn.pid,)]
+
+            def close(self):
+                pass
+
+        class _FakePooledConn:
+            def __init__(self, pid, closed=0):
+                self.pid = pid
+                self.closed = closed
+                self.autocommit = False
+                self.commits = 0
+                self.rollbacks = 0
+                self.raw_closed = False
+
+            def cursor(self):
+                return _FakeCursor(self)
+
+            def commit(self):
+                self.commits += 1
+
+            def rollback(self):
+                self.rollbacks += 1
+
+            def close(self):
+                self.closed = 1
+                self.raw_closed = True
+
+        class _FakePool:
+            def __init__(self, conns):
+                self.lock = threading.Lock()
+                self.available = list(conns)
+                self.put_calls = []
+                self.closeall_calls = 0
+
+            def getconn(self):
+                with self.lock:
+                    if not self.available:
+                        raise RuntimeError("pool exhausted")
+                    return self.available.pop(0)
+
+            def putconn(self, conn, close=False):
+                with self.lock:
+                    self.put_calls.append((conn.pid, bool(close)))
+                    if close:
+                        conn.close()
+                    else:
+                        self.available.append(conn)
+
+            def closeall(self):
+                with self.lock:
+                    self.closeall_calls += 1
+                    for c in self.available:
+                        c.close()
+                    self.available.clear()
+
+        stale = _FakePooledConn(101, closed=1)
+        healthy_a = _FakePooledConn(201, closed=0)
+        healthy_b = _FakePooledConn(202, closed=0)
+        fake_pool = _FakePool([stale, healthy_a, healthy_b])
+
+        original_factory = adapter_mod.create_postgres_pool
+        created_args = []
+
+        def _fake_factory(conn_str, minconn=1, maxconn=10, connect_timeout=None):
+            created_args.append((conn_str, minconn, maxconn, connect_timeout))
+            return fake_pool
+
+        adapter_mod.create_postgres_pool = _fake_factory
+        try:
+            with self.assertRaises(ValueError):
+                create_an5_adapter("postgres://localhost/app", pool_min=-1)
+            with self.assertRaises(ValueError):
+                create_an5_adapter("postgres://localhost/app", pool_min=5, pool_max=2)
+
+            with create_an5_adapter(
+                "postgres://localhost/app",
+                pool_min=1,
+                pool_max=3,
+                connection_timeout=7,
+            ) as adapter:
+                # Pool creation stays lazy until the first query executes.
+                self.assertEqual(created_args, [])
+                rows = adapter.exec("SELECT 1")
+                self.assertEqual(rows, [{"pid": 201}])
+                self.assertEqual(created_args, [("postgres://localhost/app", 1, 3, 7)])
+                # Stale closed connection 101 was discarded with close=True; 201 returned healthy.
+                self.assertEqual(fake_pool.put_calls, [(101, True), (201, False)])
+
+                # Non-connection SQL errors return healthy connections with close=False.
+                with self.assertRaises(ValueError):
+                    adapter.exec("SELECT SQL_CONSTRAINT")
+                self.assertEqual(fake_pool.put_calls[-1][1], False)
+
+                # Dead/connection errors evict the broken socket with close=True.
+                with self.assertRaises(ConnectionError):
+                    adapter.exec("SELECT DROP_SOCKET")
+                evicted_pid, evicted_close = fake_pool.put_calls[-1]
+                self.assertTrue(evicted_close)
+
+                # Restore two healthy connections and run two concurrent isolated transactions.
+                c1 = _FakePooledConn(301)
+                c2 = _FakePooledConn(302)
+                fake_pool.available[:] = [c1, c2]
+                fake_pool.put_calls.clear()
+                barrier = threading.Barrier(2)
+
+                def _tx_worker(tag):
+                    def _run(tx):
+                        pid = tx.exec("SELECT pg_backend_pid()")[0]["pid"]
+                        barrier.wait(timeout=2)
+                        with self.assertRaisesRegex(RuntimeError, "Nested transaction\\(\\)"):
+                            tx.transaction(lambda _inner: None)
+                        return tag, pid
+                    return adapter.transaction(_run)
+
+                with ThreadPoolExecutor(max_workers=2) as pool_exec:
+                    results = list(pool_exec.map(_tx_worker, ["t1", "t2"]))
+
+                pids = {pid for _tag, pid in results}
+                self.assertEqual(pids, {301, 302})
+                self.assertEqual(c1.commits, 1)
+                self.assertEqual(c2.commits, 1)
+                self.assertTrue(c1.autocommit)
+                self.assertTrue(c2.autocommit)
+                self.assertEqual(sorted(fake_pool.put_calls), [(301, False), (302, False)])
+
+            self.assertEqual(fake_pool.closeall_calls, 1)
+            self.assertIsNone(adapter._pg_pool)
+
+            # pool_max=0 opts out of pooling and uses direct connect/close.
+            direct = create_an5_adapter("postgres://localhost/app", pool_max=0)
+            self.assertIsNone(direct._get_or_create_pg_pool())
+
+            with self.assertRaises(ValueError):
+                pg_provider.create_pool("postgres://localhost/app", minconn=-1, maxconn=2)
+            with self.assertRaises(ValueError):
+                pg_provider.create_pool("postgres://localhost/app", minconn=3, maxconn=2)
+
+            orig_pg = pg_provider.psycopg2
+            orig_avail = pg_provider.PSYCOPG2_AVAILABLE
+            pool_calls = []
+
+            class _StubPoolModule:
+                class ThreadedConnectionPool:
+                    def __init__(self, minconn, maxconn, dsn, **kwargs):
+                        pool_calls.append((minconn, maxconn, dsn, kwargs))
+
+            class _StubPsycopg2:
+                pool = _StubPoolModule()
+
+            pg_provider.psycopg2 = _StubPsycopg2()
+            pg_provider.PSYCOPG2_AVAILABLE = True
+            try:
+                pg_provider.create_pool("Host=localhost;Database=app;", minconn=2, maxconn=8, connect_timeout=5)
+                self.assertEqual(pool_calls, [(2, 8, "postgres://localhost/app", {"connect_timeout": 5})])
+            finally:
+                pg_provider.psycopg2 = orig_pg
+                pg_provider.PSYCOPG2_AVAILABLE = orig_avail
+        finally:
+            adapter_mod.create_postgres_pool = original_factory
 
 
 if __name__ == "__main__":

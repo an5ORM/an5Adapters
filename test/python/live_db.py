@@ -2,6 +2,7 @@
 import os
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "python"))
 
@@ -398,6 +399,30 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                         raise AssertionError(f"{label}: post-skip_duplicates query failed inside tx: {inserted_in_tx!r}")
 
                 adapter.transaction(_tx_skip_dup)
+
+                # Concurrent pooled reads & isolated transactions across threads on PostgreSQL.
+                def _pooled_tx(idx: int):
+                    def _inner(tx_adapter):
+                        pid_rows = tx_adapter.query_raw("SELECT pg_backend_pid() AS pid")
+                        tx_adapter.table("PgParent").create(
+                            {
+                                "id": f"pool_{idx}",
+                                "amount": Decimal("2.5000"),
+                                "occurred_at": expected_utc,
+                                "note": f"pooled-{idx}",
+                            }
+                        )
+                        return pid_rows[0]["pid"] if pid_rows else None
+
+                    return adapter.transaction(_inner)
+
+                with ThreadPoolExecutor(max_workers=4) as executor:
+                    pids = list(executor.map(_pooled_tx, range(4)))
+                if any(p is None for p in pids):
+                    raise AssertionError(f"{label}: missing pg_backend_pid in pooled transactions: {pids!r}")
+                pooled_rows = pg_parents.find_many(where={"id": {"in": [f"pool_{i}" for i in range(4)]}})
+                if len(pooled_rows) != 4:
+                    raise AssertionError(f"{label}: expected 4 concurrent pooled tx rows, got {len(pooled_rows)}")
             finally:
                 for drop_t1 in (f"DROP TABLE IF EXISTS {q_t1_child}", f"DROP TABLE IF EXISTS {q_t1_parent}"):
                     try:

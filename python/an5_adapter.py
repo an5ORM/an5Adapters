@@ -1,5 +1,6 @@
 """Standalone Python runtime adapter for AN5 ORM."""
 
+import threading
 from typing import Dict, List, Optional, Any
 
 try:
@@ -13,7 +14,11 @@ try:
     )
     from .mssql import connect as connect_mssql
     from .mysql import connect as connect_mysql, normalize_connection_string as _normalize_mysql_connection_string
-    from .postgres import connect as connect_postgres, normalize_connection_string as _normalize_postgres_connection_string
+    from .postgres import (
+        connect as connect_postgres,
+        create_pool as create_postgres_pool,
+        normalize_connection_string as _normalize_postgres_connection_string,
+    )
     from .sqlite import connect as connect_sqlite, is_memory as is_sqlite_memory, register_vector_functions as register_sqlite_vector_functions
     from .table_client import AdapterTableClient, ViewClient
 except ImportError:
@@ -27,7 +32,11 @@ except ImportError:
     )
     from mssql import connect as connect_mssql
     from mysql import connect as connect_mysql, normalize_connection_string as _normalize_mysql_connection_string
-    from postgres import connect as connect_postgres, normalize_connection_string as _normalize_postgres_connection_string
+    from postgres import (
+        connect as connect_postgres,
+        create_pool as create_postgres_pool,
+        normalize_connection_string as _normalize_postgres_connection_string,
+    )
     from sqlite import connect as connect_sqlite, is_memory as is_sqlite_memory, register_vector_functions as register_sqlite_vector_functions
     from table_client import AdapterTableClient, ViewClient
 
@@ -44,7 +53,14 @@ class An5Adapter:
         connection_string: str,
         sqlite_vec: Optional[str] = None,
         vector_strategy: Optional[str] = None,
+        pool_min: int = 1,
+        pool_max: int = 10,
+        connection_timeout: Optional[int] = None,
     ):
+        if pool_min < 0:
+            raise ValueError("pool_min must be non-negative")
+        if pool_max > 0 and pool_min > pool_max:
+            raise ValueError("pool_max must be >= pool_min when pooling is enabled")
         self._conn_str = connection_string
         self._vector_store: Optional[VectorStoreProvider] = None
         self._vector_store_only: bool = False
@@ -60,10 +76,15 @@ class An5Adapter:
         self._sqlite_vec = sqlite_vec
         self.vector_strategy = vector_strategy
         self._vector_supports: Dict[int, Any] = {}
-        # The open connection of `transaction()`, when there is one. Every
-        # statement in the callback has to use this very connection, otherwise a
-        # rollback returns to a different, already committed connection — that
-        # is "the error was raised but the data is still there".
+        self._pool_min = pool_min
+        self._pool_max = pool_max
+        self._connection_timeout = connection_timeout
+        self._pg_pool = None
+        self._pool_lock = threading.Lock()
+        # Thread-local active transaction connection so concurrent worker threads
+        # on a shared pooled adapter run isolated transactions without colliding.
+        self._txn_local = threading.local()
+        # Legacy single-thread fallback field checked when `_txn_local` is absent.
         self._txn_conn = None
         # Long-lived connection for in-memory databases, because `:memory:` is
         # gone as soon as every connection is closed.
@@ -103,10 +124,10 @@ class An5Adapter:
         return [candidate.strip()] if isinstance(candidate, str) and candidate.strip() else []
 
     def _connect(self):
-        if self._vector_store_only:
+        if getattr(self, "_vector_store_only", False):
             raise RuntimeError("Adapter is configured in vector-only mode and has no relational database connection.")
         if self._dialect == DIALECT_POSTGRES:
-            return connect_postgres(self._conn_str)
+            return connect_postgres(self._conn_str, connect_timeout=getattr(self, "_connection_timeout", None))
         if self._dialect == DIALECT_MYSQL:
             return connect_mysql(self._conn_str)
         if self._dialect == DIALECT_SQLITE:
@@ -133,23 +154,113 @@ class An5Adapter:
             if owned:
                 conn.close()
 
-    def _acquire(self):
-        """Returns (connection, whether we opened it and must close it)."""
-        if self._txn_conn is not None:
-            return self._txn_conn, False
+    def _get_txn_conn(self):
+        local = getattr(self, "_txn_local", None)
+        if local is not None:
+            conn = getattr(local, "conn", None)
+            if conn is not None:
+                return conn
+        return getattr(self, "_txn_conn", None)
+
+    def _set_txn_conn(self, conn) -> None:
+        local = getattr(self, "_txn_local", None)
+        if local is not None:
+            local.conn = conn
+        else:
+            self._txn_conn = conn
+
+    def _get_or_create_pg_pool(self):
+        if getattr(self, "_vector_store_only", False) or self._dialect != DIALECT_POSTGRES or "_connect" in self.__dict__:
+            return None
+        pool = getattr(self, "_pg_pool", None)
+        if pool is not None:
+            return pool
+        pool_max = getattr(self, "_pool_max", 0)
+        if pool_max <= 0:
+            return None
+        lock = getattr(self, "_pool_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._pool_lock = lock
+        with lock:
+            pool = getattr(self, "_pg_pool", None)
+            if pool is None:
+                pool = create_postgres_pool(
+                    self._conn_str,
+                    minconn=getattr(self, "_pool_min", 1),
+                    maxconn=pool_max,
+                    connect_timeout=getattr(self, "_connection_timeout", None),
+                )
+                self._pg_pool = pool
+            return pool
+
+    def _acquire_connection(self):
+        """Returns (connection, owned, pg_pool) for the current thread/operation."""
+        txn_conn = self._get_txn_conn()
+        if txn_conn is not None:
+            return txn_conn, False, None
         if self._dialect == DIALECT_SQLITE and is_sqlite_memory(self._conn_str):
             if self._conn is None:
                 self._conn = self._connect()
-            return self._conn, False
-        return self._connect(), True
+            return self._conn, False, None
+        pool = self._get_or_create_pg_pool()
+        if pool is not None:
+            max_attempts = max(1, int(getattr(self, "_pool_max", 1))) + 1
+            for attempt in range(max_attempts):
+                conn = pool.getconn()
+                if getattr(conn, "closed", 0):
+                    try:
+                        pool.putconn(conn, close=True)
+                    except Exception:
+                        pass
+                    if attempt + 1 < max_attempts:
+                        continue
+                    return self._connect(), True, None
+                try:
+                    _set_autocommit(conn, True)
+                    return conn, True, pool
+                except Exception:
+                    try:
+                        pool.putconn(conn, close=True)
+                    except Exception:
+                        pass
+                    if attempt + 1 >= max_attempts:
+                        raise
+        return self._connect(), True, None
+
+    def _release_connection(self, conn, owned: bool, pool=None, broken: bool = False) -> None:
+        if not owned or conn is None:
+            return
+        is_closed = bool(getattr(conn, "closed", 0))
+        if pool is not None:
+            try:
+                pool.putconn(conn, close=(broken or is_closed))
+                return
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _acquire(self):
+        """Returns (connection, whether we opened it and must close it)."""
+        conn, owned, _pool = self._acquire_connection()
+        return conn, owned
 
     def close(self):
-        """Closes the long-lived connection (in-memory databases only)."""
-        if self._conn is not None:
+        """Closes long-lived connections and any active PostgreSQL connection pool."""
+        if getattr(self, "_conn", None) is not None:
             try:
                 self._conn.close()
             finally:
                 self._conn = None
+        pool = getattr(self, "_pg_pool", None)
+        if pool is not None:
+            try:
+                pool.closeall()
+            finally:
+                self._pg_pool = None
 
     def __enter__(self) -> "An5Adapter":
         return self
@@ -164,53 +275,33 @@ class An5Adapter:
             return [dict(zip(cols, row)) for row in rows]
         return []
 
-    def exec(self, query: str, params: Optional[List] = None) -> List[Dict]:
-        conn, owned = self._acquire()
+    def _run_cursor(self, query: str, params: Optional[List], reader):
+        conn, owned, pool = self._acquire_connection()
         cursor = None
+        broken = False
         try:
             cursor = conn.cursor()
             cursor.execute(query, params or [])
-            return self._to_dicts(cursor, query)
+            return reader(cursor)
+        except Exception as exc:
+            broken = bool(getattr(conn, "closed", 0)) or _is_connection_error(exc)
+            raise
         finally:
             if cursor is not None:
                 try:
                     cursor.close()
                 except Exception:
                     pass
-            if owned:
-                conn.close()
+            self._release_connection(conn, owned, pool, broken=broken)
+
+    def exec(self, query: str, params: Optional[List] = None) -> List[Dict]:
+        return self._run_cursor(query, params, lambda cur: self._to_dicts(cur, query))
 
     def execute(self, query: str, params: Optional[List] = None) -> int:
-        conn, owned = self._acquire()
-        cursor = None
-        try:
-            cursor = conn.cursor()
-            cursor.execute(query, params or [])
-            return cursor.rowcount
-        finally:
-            if cursor is not None:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
-            if owned:
-                conn.close()
+        return self._run_cursor(query, params, lambda cur: cur.rowcount)
 
     def _execute_insert(self, query: str, params: Optional[List] = None) -> Any:
-        conn, owned = self._acquire()
-        cursor = None
-        try:
-            cursor = conn.cursor()
-            cursor.execute(query, params or [])
-            return getattr(cursor, "lastrowid", None)
-        finally:
-            if cursor is not None:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
-            if owned:
-                conn.close()
+        return self._run_cursor(query, params, lambda cur: getattr(cur, "lastrowid", None))
 
     def query_raw(self, query: str, *values) -> List[Dict]:
         return self.exec(query, list(values))
@@ -260,24 +351,32 @@ class An5Adapter:
         return self.table(model_name)
 
     def transaction(self, fn):
-        if self._txn_conn is not None:
+        if self._get_txn_conn() is not None:
             raise RuntimeError("Nested transaction() is not supported")
         # In-memory database: the connection holding the data has to be reused.
         # Opening a new one here points at a different, empty database — the
         # table just created disappears and every statement in the transaction
         # fails.
-        conn = self._conn if self._conn is not None else self._connect()
-        owned = self._conn is None
-        if self._dialect == DIALECT_SQLITE:
-            # `sqlite3.Connection` has no `autocommit` attribute; transactions
-            # are driven by `isolation_level`. The provider opens at `None`
-            # (autocommit), so to get a transaction it has to be set back to `""`
-            # and sqlite3 opens an implicit BEGIN before each DML statement —
-            # only then do `commit()`/`rollback()` do anything.
-            conn.isolation_level = ""
+        mem_conn = getattr(self, "_conn", None)
+        if mem_conn is not None:
+            conn, owned, pool = mem_conn, False, None
         else:
-            _set_autocommit(conn, False)
-        self._txn_conn = conn
+            conn, owned, pool = self._acquire_connection()
+        broken = False
+        try:
+            if self._dialect == DIALECT_SQLITE:
+                # `sqlite3.Connection` has no `autocommit` attribute; transactions
+                # are driven by `isolation_level`. The provider opens at `None`
+                # (autocommit), so to get a transaction it has to be set back to `""`
+                # and sqlite3 opens an implicit BEGIN before each DML statement —
+                # only then do `commit()`/`rollback()` do anything.
+                conn.isolation_level = ""
+            else:
+                _set_autocommit(conn, False)
+        except Exception:
+            self._release_connection(conn, owned, pool, broken=True)
+            raise
+        self._set_txn_conn(conn)
         try:
             result = fn(self)
             conn.commit()
@@ -286,20 +385,34 @@ class An5Adapter:
             try:
                 conn.rollback()
             except Exception:
-                # Preserve the original exception if the connection broke before rollback.
-                pass
+                # Preserve the original exception if rollback fails and evict broken pooled connections.
+                broken = True
             raise
         finally:
-            self._txn_conn = None
+            self._set_txn_conn(None)
             try:
                 if self._dialect == DIALECT_SQLITE:
                     conn.isolation_level = None
                 else:
                     _set_autocommit(conn, True)
             except Exception:
-                pass
-            if owned:
-                conn.close()
+                broken = True
+            self._release_connection(conn, owned, pool, broken=broken)
+
+def _is_connection_error(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, TimeoutError, EOFError)):
+        return True
+    module = type(exc).__module__ or ""
+    name = type(exc).__name__
+    if module.startswith("psycopg2") and name in ("OperationalError", "InterfaceError"):
+        return True
+    msg = str(exc).lower()
+    return (
+        "connection already closed" in msg
+        or "closed the connection" in msg
+        or "terminating connection" in msg
+        or "server closed" in msg
+    )
 
 def _set_autocommit(conn, enabled: bool) -> None:
     attr = getattr(conn, "autocommit", None)
@@ -308,8 +421,22 @@ def _set_autocommit(conn, enabled: bool) -> None:
     else:
         conn.autocommit = enabled
 
-def create_an5_adapter(connection_string: str, sqlite_vec: Optional[str] = None, vector_strategy: Optional[str] = None) -> An5Adapter:
-    return An5Adapter(connection_string, sqlite_vec=sqlite_vec, vector_strategy=vector_strategy)
+def create_an5_adapter(
+    connection_string: str,
+    sqlite_vec: Optional[str] = None,
+    vector_strategy: Optional[str] = None,
+    pool_min: int = 1,
+    pool_max: int = 10,
+    connection_timeout: Optional[int] = None,
+) -> An5Adapter:
+    return An5Adapter(
+        connection_string,
+        sqlite_vec=sqlite_vec,
+        vector_strategy=vector_strategy,
+        pool_min=pool_min,
+        pool_max=pool_max,
+        connection_timeout=connection_timeout,
+    )
 
 __all__ = [
     "An5Adapter",

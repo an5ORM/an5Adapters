@@ -1,10 +1,11 @@
 import re
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 from urllib.parse import quote, urlparse, urlunparse
 
 try:
     import psycopg2
     import psycopg2.extras
+    import psycopg2.pool
     PSYCOPG2_AVAILABLE = True
 except ImportError:
     psycopg2 = None
@@ -97,14 +98,41 @@ def normalize_connection_string(url: str) -> str:
     return f"postgres://{auth}{host_port}{path}" + (f"?{query}" if query else "")
 
 
-def connect(connection_string: str):
+def connect(connection_string: str, connect_timeout: Optional[int] = None):
     if not PSYCOPG2_AVAILABLE:
         raise ImportError("psycopg2 is required: pip install psycopg2-binary")
-    conn = psycopg2.connect(normalize_connection_string(connection_string))
+    kwargs: Dict[str, object] = {}
+    if connect_timeout is not None and connect_timeout > 0:
+        kwargs["connect_timeout"] = int(connect_timeout)
+    conn = psycopg2.connect(normalize_connection_string(connection_string), **kwargs)
     # Default to autocommit=True so standalone writes outside adapter.transaction()
     # persist cleanly, matching sqlite and mssql providers.
     conn.autocommit = True
     return conn
+
+
+def create_pool(
+    connection_string: str,
+    minconn: int = 1,
+    maxconn: int = 10,
+    connect_timeout: Optional[int] = None,
+):
+    """Create a thread-safe psycopg2 connection pool with normalized DSN and optional timeout."""
+    if minconn < 0:
+        raise ValueError("pool_min must be non-negative")
+    if maxconn <= 0 or maxconn < minconn:
+        raise ValueError("pool_max must be positive and >= pool_min")
+    if not PSYCOPG2_AVAILABLE:
+        raise ImportError("psycopg2 is required: pip install psycopg2-binary")
+    kwargs: Dict[str, object] = {}
+    if connect_timeout is not None and connect_timeout > 0:
+        kwargs["connect_timeout"] = int(connect_timeout)
+    return psycopg2.pool.ThreadedConnectionPool(
+        minconn,
+        maxconn,
+        normalize_connection_string(connection_string),
+        **kwargs,
+    )
 
 
 def placeholder() -> str:
