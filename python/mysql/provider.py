@@ -1,6 +1,7 @@
 """MySQL / MariaDB connection parser and driver connector for the AN5 Python adapter."""
 
-from typing import Any, Dict
+import re
+from typing import Any, Dict, Tuple
 from urllib.parse import parse_qs, quote, unquote, urlparse, urlunparse
 
 try:
@@ -18,6 +19,29 @@ try:
 except ImportError:
     mysql = None  # type: ignore
     MYSQL_CONNECTOR_AVAILABLE = False
+
+
+def _split_host_and_port(raw_value: str) -> Tuple[str, str]:
+    trimmed = raw_value.strip()
+    if not trimmed:
+        return "", ""
+    if trimmed.startswith("["):
+        match = re.match(r"^\[([^\]]+)\](?:[:,]\s*(\d+))?$", trimmed)
+        if match:
+            return match.group(1).strip(), match.group(2) or ""
+        return trimmed.strip("[]").strip(), ""
+    comma = trimmed.rfind(",")
+    if comma > 0:
+        maybe_port = trimmed[comma + 1 :].strip()
+        if maybe_port.isdigit():
+            return trimmed[:comma].strip(), maybe_port
+    first_colon = trimmed.find(":")
+    last_colon = trimmed.rfind(":")
+    if last_colon > 0 and first_colon == last_colon:
+        maybe_port = trimmed[last_colon + 1 :].strip()
+        if maybe_port.isdigit():
+            return trimmed[:last_colon].strip(), maybe_port
+    return trimmed, ""
 
 
 def parse_connection_string(url: str) -> Dict[str, Any]:
@@ -63,15 +87,11 @@ def parse_connection_string(url: str) -> Dict[str, Any]:
             key = raw_key.strip().lower()
             val = raw_val.strip()
             if key in ("host", "server", "data source", "address"):
-                if "," in val or ":" in val:
-                    sep = max(val.rfind(","), val.rfind(":"))
-                    maybe_port = val[sep + 1 :].strip()
-                    if maybe_port.isdigit():
-                        host = val[:sep].strip() or host
-                        port = int(maybe_port)
-                        continue
-                if val:
-                    host = val
+                parsed_host, parsed_port = _split_host_and_port(val)
+                if parsed_host:
+                    host = parsed_host
+                if parsed_port:
+                    port = int(parsed_port)
             elif key == "port" and val.isdigit():
                 port = int(val)
             elif key in ("database", "initial catalog"):
@@ -115,7 +135,9 @@ def normalize_connection_string(url: str) -> str:
     if params.get("user"):
         auth = f"{quote(str(params['user']), safe='')}:{quote(str(params.get('password', '')), safe='')}@"
     db_part = f"/{quote(str(params['database']), safe='')}" if params.get("database") else ""
-    return f"mysql://{auth}{params['host']}:{params['port']}{db_part}"
+    host = str(params["host"])
+    formatted_host = f"[{host}]" if ":" in host and not (host.startswith("[") and host.endswith("]")) else host
+    return f"mysql://{auth}{formatted_host}:{params['port']}{db_part}"
 
 
 def connect(connection_string: str):

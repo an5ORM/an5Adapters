@@ -11,6 +11,7 @@ const suites = liveOnly
       ['test/python/metadata_contract.py'],
       ['test/python/tx_safety.py'],
       ['test/python/postgres_dsn.py'],
+      ['test/python/mysql_mssql_dsn.py'],
       ['test/python/query_semantics.py'],
       ['test/python/sqlite_smoke.py'],
       ['test/python/sqlite_vector.py'],

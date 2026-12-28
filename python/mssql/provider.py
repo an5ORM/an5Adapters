@@ -1,3 +1,4 @@
+import re
 from typing import Dict, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -38,10 +39,26 @@ def _is_leading_uri_authority(part: str) -> bool:
 
 
 def _split_host_port(raw: str, default_port: str = "1433"):
-    sep = max(raw.rfind(":"), raw.rfind(","))
-    if sep > 0 and raw[sep + 1 :].strip().isdigit():
-        return raw[:sep].strip(), raw[sep + 1 :].strip()
-    return raw.strip(), default_port
+    trimmed = raw.strip()
+    if not trimmed:
+        return "", default_port
+    if trimmed.startswith("["):
+        match = re.match(r"^\[([^\]]+)\](?:[:,]\s*(\d+))?$", trimmed)
+        if match:
+            return match.group(1).strip(), match.group(2) or default_port
+        return trimmed.strip("[]").strip(), default_port
+    comma = trimmed.rfind(",")
+    if comma > 0:
+        maybe_port = trimmed[comma + 1 :].strip()
+        if maybe_port.isdigit():
+            return trimmed[:comma].strip(), maybe_port
+    first_colon = trimmed.find(":")
+    last_colon = trimmed.rfind(":")
+    if last_colon > 0 and first_colon == last_colon:
+        maybe_port = trimmed[last_colon + 1 :].strip()
+        if maybe_port.isdigit():
+            return trimmed[:last_colon].strip(), maybe_port
+    return trimmed, default_port
 
 
 def parse_connection_string(url: str, driver: Optional[str] = None) -> str:
