@@ -12,7 +12,16 @@ from .metadata import (
     resolve_field_name,
     resolve_relation_key,
 )
-from .sql import _quote, _parse_where, _build_having, _build_order_by, _resolve_table, _quote_table, resolve_relation_keys
+from .sql import (
+    _quote,
+    _parse_where,
+    _build_having,
+    _build_order_by,
+    _resolve_table,
+    _quote_table,
+    prepare_raw_query,
+    resolve_relation_keys,
+)
 from .vectors import (
     AN5_VECTOR_FUNCTIONS,
     SQLITE_VEC_FUNCTIONS,

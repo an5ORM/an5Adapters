@@ -153,6 +153,25 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
         if [r["name"] for r in view_rows] != ["Alice", "Bob"]:
             raise AssertionError(f"{label}: unexpected view rows {view_rows!r}")
 
+        # 4b. Portable raw SQL placeholders across live SQLite, PostgreSQL, MySQL, and MSSQL.
+        raw_q = adapter.query_raw(
+            f"SELECT {q('id')}, {q('name')} FROM {q_users} WHERE {q('score')} >= ? AND {q('name')} LIKE '%i%' ORDER BY {q('name')} ASC",
+            50,
+        )
+        if [r["id"] for r in raw_q] != ["u1"]:
+            raise AssertionError(f"{label}: portable '?' raw query failed: {raw_q!r}")
+        if expected_dialect == DIALECT_POSTGRES:
+            pg_dollar = adapter.query_raw(
+                f"SELECT {q('id')} FROM {q_users} WHERE ({q('score')} >= $2 AND {q('name')} = $1) OR ({q('score')} > $2 AND $1 = 'Alice') ORDER BY {q('id')} ASC",
+                "Alice",
+                90,
+            )
+            if [r["id"] for r in pg_dollar] != ["u1"]:
+                raise AssertionError(f"{label}: PostgreSQL '$N' reused raw query failed: {pg_dollar!r}")
+            pg_native = adapter.query_raw(f"SELECT {q('id')} FROM {q_users} WHERE {q('score')} = %s", 100)
+            if [r["id"] for r in pg_native] != ["u1"]:
+                raise AssertionError(f"{label}: PostgreSQL native '%s' raw query failed: {pg_native!r}")
+
         # 5. Transaction commit & rollback.
         adapter.transaction(lambda tx: tx.table("User").create({"id": "u_tx_ok", "name": "Committed", "score": 5}))
         if users.count() != 4:

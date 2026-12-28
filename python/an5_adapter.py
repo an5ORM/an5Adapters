@@ -4,7 +4,15 @@ import threading
 from typing import Dict, List, Optional, Any
 
 try:
-    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, detect_dialect, set_adapter_metadata
+    from .base import (
+        DIALECT_MSSQL,
+        DIALECT_MYSQL,
+        DIALECT_POSTGRES,
+        DIALECT_SQLITE,
+        detect_dialect,
+        prepare_raw_query,
+        set_adapter_metadata,
+    )
     from .base.vectors import decode_vector, encode_vector, vector_distance
     from .base.vector_providers import (
         VectorProviderError,
@@ -22,7 +30,15 @@ try:
     from .sqlite import connect as connect_sqlite, is_memory as is_sqlite_memory, register_vector_functions as register_sqlite_vector_functions
     from .table_client import AdapterTableClient, ViewClient
 except ImportError:
-    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, detect_dialect, set_adapter_metadata
+    from base import (
+        DIALECT_MSSQL,
+        DIALECT_MYSQL,
+        DIALECT_POSTGRES,
+        DIALECT_SQLITE,
+        detect_dialect,
+        prepare_raw_query,
+        set_adapter_metadata,
+    )
     from base.vectors import decode_vector, encode_vector, vector_distance
     from base.vector_providers import (
         VectorProviderError,
@@ -304,10 +320,12 @@ class An5Adapter:
         return self._run_cursor(query, params, lambda cur: getattr(cur, "lastrowid", None))
 
     def query_raw(self, query: str, *values) -> List[Dict]:
-        return self.exec(query, list(values))
+        prepared_sql, prepared_params = prepare_raw_query(query, list(values), self._dialect)
+        return self.exec(prepared_sql, prepared_params)
 
     def execute_raw(self, query: str, *values) -> int:
-        return self.execute(query, list(values))
+        prepared_sql, prepared_params = prepare_raw_query(query, list(values), self._dialect)
+        return self.execute(prepared_sql, prepared_params)
 
     def table(self, model_name: str) -> AdapterTableClient[Any]:
         return AdapterTableClient(self, model_name)

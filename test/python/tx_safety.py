@@ -440,6 +440,72 @@ class PythonTransactionSafetyTest(unittest.TestCase):
         finally:
             adapter_mod.create_postgres_pool = original_factory
 
+    def test_prepare_raw_query_translates_positional_placeholders_safely(self):
+        from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_SQLITE, prepare_raw_query
+
+        # PostgreSQL $N with reuse, reordering, literal '%', comments, identifiers, and $$ blocks.
+        pg_sql, pg_params = prepare_raw_query(
+            "/* skip $1 ? */ SELECT '100% $2' AS pct, \"$1\" AS col, $$body $1 ?$$ AS blk "
+            "FROM tbl WHERE b = $2 AND a = $1 AND b2 = $2 AND price % 10 = 0 -- $1",
+            ["alpha", 42],
+            DIALECT_POSTGRES,
+        )
+        self.assertEqual(
+            pg_sql,
+            "/* skip $1 ? */ SELECT '100%% $2' AS pct, \"$1\" AS col, $$body $1 ?$$ AS blk "
+            "FROM tbl WHERE b = %s AND a = %s AND b2 = %s AND price %% 10 = 0 -- $1",
+        )
+        self.assertEqual(pg_params, [42, "alpha", 42])
+
+        # PostgreSQL ? translation preserves LIKE '%' literals and leaves JSONB ?|/?& untouched.
+        pg_q_sql, pg_q_params = prepare_raw_query(
+            "SELECT * FROM items WHERE label LIKE '%foo%' AND tags ?| ARRAY['x'] AND status = ?",
+            ["active"],
+            DIALECT_POSTGRES,
+        )
+        self.assertEqual(
+            pg_q_sql,
+            "SELECT * FROM items WHERE label LIKE '%%foo%%' AND tags ?| ARRAY['x'] AND status = %s",
+        )
+        self.assertEqual(pg_q_params, ["active"])
+
+        # Native %s on PostgreSQL/MySQL (even paired with JSONB ? operator) stays untouched.
+        native_sql = "SELECT * FROM docs WHERE meta ? 'author' AND score >= %s"
+        self.assertEqual(prepare_raw_query(native_sql, [10], DIALECT_POSTGRES), (native_sql, [10]))
+
+        # MySQL ? translation with backslash-escaped quote inside literal.
+        my_sql, my_params = prepare_raw_query(
+            "SELECT 'it\\'s 50% ?' AS txt FROM t WHERE a = ? AND b = ?",
+            ["x", 7],
+            DIALECT_MYSQL,
+        )
+        self.assertEqual(my_sql, "SELECT 'it\\'s 50%% ?' AS txt FROM t WHERE a = %s AND b = %s")
+        self.assertEqual(my_params, ["x", 7])
+
+        # SQLite & MSSQL translate $N or %s while keeping native ? untouched.
+        sqlite_sql, sqlite_params = prepare_raw_query(
+            "SELECT * FROM users WHERE b = $2 AND a = $1 AND c = $2",
+            ["u1", 99],
+            DIALECT_SQLITE,
+        )
+        self.assertEqual(sqlite_sql, "SELECT * FROM users WHERE b = ? AND a = ? AND c = ?")
+        self.assertEqual(sqlite_params, [99, "u1", 99])
+        self.assertEqual(
+            prepare_raw_query("SELECT * FROM users WHERE id = %s", [5], DIALECT_MSSQL),
+            ("SELECT * FROM users WHERE id = ?", [5]),
+        )
+
+        # End-to-end execution against SQLite :memory: with $N placeholders.
+        with create_an5_adapter(":memory:") as db:
+            db.execute_raw("CREATE TABLE raw_items (id TEXT PRIMARY KEY, tag TEXT, rank INTEGER)")
+            db.execute_raw("INSERT INTO raw_items (id, tag, rank) VALUES ($2, $1, $3)", "ml", "r1", 10)
+            rows = db.query_raw(
+                "SELECT id FROM raw_items WHERE rank >= $2 AND (tag = $1 OR id = $1)",
+                "ml",
+                5,
+            )
+            self.assertEqual(rows, [{"id": "r1"}])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
+import re
 from dataclasses import fields as dc_fields, is_dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from .dialects import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE
 from .metadata import (
     model_to_table,
@@ -586,4 +587,231 @@ def _quote_table(t: str, dialect: str) -> str:
     if not parts:
         parts = [str(t)]
     return ".".join(_quote(p, dialect) for p in parts)
+
+
+# ─── Portable raw SQL placeholder translation ──────────────────────────────────────
+
+_DOLLAR_PARAM_RE = re.compile(r"\$([1-9]\d*)(?!\w)")
+_DOLLAR_TAG_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
+_QMARK_PARAM_RE = re.compile(r"(?<!\?)\?(?![?&|])")
+_PERCENT_S_RE = re.compile(r"(%%)|(%s)")
+
+
+def _scan_sql_chunks(query: str, allow_backslash_escape: bool = False) -> List[Tuple[str, str]]:
+    """Split SQL into ('code' | 'literal', slice) segments outside literals, comments, identifiers, and $$ blocks."""
+    chunks: List[Tuple[str, str]] = []
+    n = len(query)
+    i = 0
+    code_start = 0
+
+    def _flush_code(end: int) -> None:
+        if end > code_start:
+            chunks.append(("code", query[code_start:end]))
+
+    while i < n:
+        ch = query[i]
+
+        # Single-line comment
+        if ch == "-" and i + 1 < n and query[i + 1] == "-":
+            _flush_code(i)
+            end = query.find("\n", i + 2)
+            end = n if end == -1 else end + 1
+            chunks.append(("literal", query[i:end]))
+            i = code_start = end
+            continue
+
+        # Block comment
+        if ch == "/" and i + 1 < n and query[i + 1] == "*":
+            _flush_code(i)
+            end = query.find("*/", i + 2)
+            end = n if end == -1 else end + 2
+            chunks.append(("literal", query[i:end]))
+            i = code_start = end
+            continue
+
+        # PostgreSQL dollar-quoted block ($$...$$ or $tag$...$tag$)
+        if ch == "$":
+            tag_match = _DOLLAR_TAG_RE.match(query, i)
+            if tag_match:
+                _flush_code(i)
+                delim = tag_match.group(0)
+                close = query.find(delim, i + len(delim))
+                end = n if close == -1 else close + len(delim)
+                chunks.append(("literal", query[i:end]))
+                i = code_start = end
+                continue
+
+        # Single-quoted string literal (handle PostgreSQL E'...' and MySQL backslash escapes)
+        if ch == "'":
+            _flush_code(i)
+            escapable = allow_backslash_escape or (
+                i > 0
+                and query[i - 1] in ("e", "E")
+                and (i == 1 or not (query[i - 2].isalnum() or query[i - 2] == "_"))
+            )
+            j = i + 1
+            while j < n:
+                cur = query[j]
+                if escapable and cur == "\\":
+                    j += 2
+                    continue
+                if cur == "'":
+                    if j + 1 < n and query[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            chunks.append(("literal", query[i:j]))
+            i = code_start = j
+            continue
+
+        # Double-quoted or backtick identifier
+        if ch in ('"', "`"):
+            _flush_code(i)
+            j = i + 1
+            while j < n:
+                if query[j] == ch:
+                    if j + 1 < n and query[j + 1] == ch:
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            chunks.append(("literal", query[i:j]))
+            i = code_start = j
+            continue
+
+        # Bracketed identifier ([...])
+        if ch == "[":
+            _flush_code(i)
+            j = i + 1
+            while j < n:
+                if query[j] == "]":
+                    if j + 1 < n and query[j + 1] == "]":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            chunks.append(("literal", query[i:j]))
+            i = code_start = j
+            continue
+
+        i += 1
+
+    _flush_code(n)
+    return chunks
+
+
+def _escape_unpaired_percents(text: str) -> str:
+    return re.sub(r"(%%)|%", lambda m: m.group(1) or "%%", text)
+
+
+def _has_code_percent_s(chunks: List[Tuple[str, str]]) -> bool:
+    for kind, text in chunks:
+        if kind != "code":
+            continue
+        for match in _PERCENT_S_RE.finditer(text):
+            if match.group(2) is not None:
+                return True
+    return False
+
+
+def prepare_raw_query(query: str, values: List[Any], dialect: str) -> Tuple[str, List[Any]]:
+    """Translate positional `$1`/`?` placeholders to the target Python driver style.
+
+    Preserves string literals, comments, quoted identifiers, and PostgreSQL
+    dollar-quoted blocks (`$$...$$`). Supports `$N` reuse/reordering and escapes
+    literal `%` outside driver placeholders when rewriting into `%s` queries.
+    """
+    if not values:
+        return query, []
+
+    chunks = _scan_sql_chunks(query, allow_backslash_escape=(dialect == DIALECT_MYSQL))
+    has_dollar = any(kind == "code" and _DOLLAR_PARAM_RE.search(text) for kind, text in chunks)
+    has_qmark = any(kind == "code" and _QMARK_PARAM_RE.search(text) for kind, text in chunks)
+    has_percent_s = _has_code_percent_s(chunks)
+    use_percent_s = dialect in (DIALECT_POSTGRES, DIALECT_MYSQL)
+    target = "%s" if use_percent_s else "?"
+
+    if has_dollar and not (has_percent_s if use_percent_s else has_qmark):
+        bound: List[Any] = []
+        rewritten: List[str] = []
+        for kind, text in chunks:
+            if kind != "code":
+                rewritten.append(_escape_unpaired_percents(text) if use_percent_s else text)
+                continue
+
+            out_parts: List[str] = []
+            last = 0
+            for match in _DOLLAR_PARAM_RE.finditer(text):
+                pos = int(match.group(1)) - 1
+                if pos < 0 or pos >= len(values):
+                    continue
+                seg = text[last:match.start()]
+                out_parts.append(_escape_unpaired_percents(seg) if use_percent_s else seg)
+                out_parts.append(target)
+                bound.append(values[pos])
+                last = match.end()
+            tail = text[last:]
+            out_parts.append(_escape_unpaired_percents(tail) if use_percent_s else tail)
+            rewritten.append("".join(out_parts))
+
+        if bound:
+            return "".join(rewritten), bound
+        return query, list(values)
+
+    if use_percent_s and has_qmark and not has_percent_s:
+        bound = []
+        rewritten = []
+        idx = 0
+        for kind, text in chunks:
+            if kind != "code":
+                rewritten.append(_escape_unpaired_percents(text))
+                continue
+
+            out_parts = []
+            last = 0
+            for match in _QMARK_PARAM_RE.finditer(text):
+                if idx >= len(values):
+                    break
+                seg = text[last:match.start()]
+                out_parts.append(_escape_unpaired_percents(seg))
+                out_parts.append("%s")
+                bound.append(values[idx])
+                idx += 1
+                last = match.end()
+            tail = text[last:]
+            out_parts.append(_escape_unpaired_percents(tail))
+            rewritten.append("".join(out_parts))
+
+        if bound:
+            return "".join(rewritten), bound
+        return query, list(values)
+
+    if not use_percent_s and has_percent_s and not has_qmark:
+        idx = 0
+        rewritten = []
+        changed = False
+        for kind, text in chunks:
+            if kind != "code":
+                rewritten.append(text)
+                continue
+            out_parts = []
+            last = 0
+            for match in _PERCENT_S_RE.finditer(text):
+                if match.group(2) is None or idx >= len(values):
+                    continue
+                out_parts.append(text[last:match.start()])
+                out_parts.append("?")
+                idx += 1
+                changed = True
+                last = match.end()
+            out_parts.append(text[last:])
+            rewritten.append("".join(out_parts))
+        if changed:
+            return "".join(rewritten), list(values)
+
+    return query, list(values)
 
