@@ -69,3 +69,58 @@ test('beginTransaction destroys client when ROLLBACK fails and guards double rel
   assert.strictEqual(releases.length, 1);
   assert.match(releases[0].message, /socket closed/);
 });
+
+test('An5Adapter.$transaction preserves original error when rollback throws', async () => {
+  const { An5Adapter } = require('../dist/index.js');
+  const fakeEngine = {
+    dialect: 'postgres',
+    vectorSupport: null,
+    beginTransaction: async () => ({
+      exec: async () => [],
+      executeRaw: async () => 0,
+      commit: async () => {},
+      rollback: async () => { throw new Error('rollback socket dead'); },
+    }),
+  };
+  const adapter = Object.create(An5Adapter.prototype);
+  adapter.dialect = 'postgres';
+  adapter._engine = fakeEngine;
+
+  await assert.rejects(
+    () => adapter.$transaction(async () => { throw new Error('application constraint failure'); }),
+    /application constraint failure/
+  );
+});
+
+test('Postgres vectorSearch filters IS NOT NULL with parenthesized where and handles take <= 0', async () => {
+  const { An5Adapter, setAdapterMetadata } = require('../dist/index.js');
+  const queries = [];
+  const fakeEngine = {
+    dialect: 'postgres',
+    vectorSupport: null,
+    exec: async (sql, params) => {
+      queries.push({ sql, params });
+      return [{ id: '1', distance: 0.1 }];
+    },
+    executeRaw: async () => 0,
+  };
+  setAdapterMetadata({
+    modelToTable: { VecDoc: 'vec_docs' },
+    modelFields: { VecDoc: { id: { ts: 'string' }, embedding: { ts: 'number[]' } } },
+  });
+  const adapter = Object.create(An5Adapter.prototype);
+  adapter.dialect = 'postgres';
+  adapter._engine = fakeEngine;
+
+  const docs = adapter.table('VecDoc');
+  assert.deepStrictEqual(await docs.vectorSearch({ vector: [1, 0], take: 0 }), []);
+  assert.strictEqual(queries.length, 0);
+
+  const rows = await docs.vectorSearch({
+    vector: [1, 0],
+    where: { OR: [{ id: '1' }, { id: '2' }] },
+    take: 5,
+  });
+  assert.strictEqual(rows.length, 1);
+  assert.match(queries[0].sql, /WHERE "embedding" IS NOT NULL AND \(\("id" = @or_0_id OR "id" = @or_1_id\)\)/);
+});

@@ -101,7 +101,14 @@ export class SqliteEngine implements QueryEngine {
       executeRaw: async (q: string, p?: Record<string, any>) =>
         (db.prepare(q).run(p ?? {}).changes ?? 0),
       commit: async () => { if (!done) { db.prepare('COMMIT').run(); done = true; } },
-      rollback: async () => { if (!done) { db.prepare('ROLLBACK').run(); done = true; } },
+      rollback: async () => {
+        if (done) return;
+        try {
+          db.prepare('ROLLBACK').run();
+        } finally {
+          done = true;
+        }
+      },
     };
   }
 }

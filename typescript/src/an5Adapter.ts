@@ -756,7 +756,11 @@ export class An5Adapter {
       await handle.commit();
       return result;
     } catch (err) {
-      await handle.rollback();
+      try {
+        await handle.rollback();
+      } catch {
+        // Preserve the original application/commit error when rollback fails.
+      }
       throw err;
     }
   }
@@ -2113,7 +2117,7 @@ export class AdapterTableClient<T = any> {
     const ELEMENT_TYPES = ['float32', 'float16', 'uint8'];
     const metric = METRICS.includes(args.distanceMetric as string) ? args.distanceMetric! : 'cosine';
     const elementType = ELEMENT_TYPES.includes(args.vectorElementType as string) ? args.vectorElementType! : 'float32';
-    const take = args.take ?? 10;
+    const take = Math.trunc(args.take ?? 10);
     const dim = Array.isArray(args.vector) ? args.vector.length : 0;
     const vectorJson = JSON.stringify(args.vector);
     const col = quote(vectorField, this.dialect);
@@ -2159,10 +2163,12 @@ export class AdapterTableClient<T = any> {
     }
 
     // 1. Try native dialect execution
+    if (take <= 0) return [];
     if (this.dialect === 'postgres') {
       const op = metric === 'cosine' ? '<=>' : metric === 'dot' ? '<#>' : '<->';
       const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, '', this.whereContext());
-      const query = `SELECT *, (${col} ${op} @query_vector::vector) AS distance FROM ${this.tableName}${whereSql ? ` WHERE ${whereSql}` : ''} ORDER BY distance ASC LIMIT ${take}`;
+      const whereClause = whereSql ? `${col} IS NOT NULL AND (${whereSql})` : `${col} IS NOT NULL`;
+      const query = `SELECT *, (${col} ${op} @query_vector::vector) AS distance FROM ${this.tableName} WHERE ${whereClause} ORDER BY distance ASC LIMIT ${take}`;
       try {
         return await this.doExec<(T & { distance: number })>(query, params);
       } catch (err: any) {

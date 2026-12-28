@@ -469,6 +469,27 @@ def _append_update_set(set_parts: List[str], values: List[Any], col: str, val: A
     values.append(val)
 
 
+def _is_unsupported_native_vector_error(err: Exception, dialect: str) -> bool:
+    """Return True only when native SQL vector search failed due to missing vector type/operator support."""
+    msg = str(err).lower()
+    if dialect == DIALECT_POSTGRES:
+        return "vector" in msg or "operator does not exist" in msg
+    if dialect == DIALECT_MSSQL:
+        return any(
+            token in msg
+            for token in (
+                "vector_distance",
+                "syntax near",
+                "not a recognized built-in function",
+                "not a defined system type",
+                "vector",
+                "limit of 1998",
+                "limit of 3996",
+            )
+        )
+    return False
+
+
 T = TypeVar("T")
 
 
@@ -1294,6 +1315,8 @@ class AdapterTableClient(Generic[T]):
 
         if not has_vec:
             raise ValueError("vector_search requires a query vector when NBase is unavailable.")
+        if int(take) <= 0:
+            return []
 
         dim = len(vector)
         vec_json = json.dumps(vector)
@@ -1346,8 +1369,9 @@ class AdapterTableClient(Generic[T]):
                     query += " ORDER BY distance ASC"
 
                 return self._adapter.exec(query, query_params)
-            except Exception:
-                pass
+            except Exception as err:
+                if not _is_unsupported_native_vector_error(err, self._dialect):
+                    raise
 
         # 3. Fallback: score the column in Python.
         return self._score_vectors_in_memory(vector, take, where, vector_field, distance_metric)
