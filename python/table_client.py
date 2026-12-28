@@ -2,18 +2,19 @@ from __future__ import annotations
 
 from dataclasses import fields as dc_fields, is_dataclass
 import json
+import math
 import re
 import uuid
 from typing import Any, Dict, Generic, List, Optional, TypeVar
 try:
     from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from .base.sql import _normalize_dataclass_dict
-    from .base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, run_sqlite_vector_search, vector_distance
+    from .base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_metric, run_sqlite_vector_search, vector_distance
     from .base.vector_providers import VectorProviderError
 except ImportError:
     from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from base.sql import _normalize_dataclass_dict
-    from base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, run_sqlite_vector_search, vector_distance
+    from base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_metric, run_sqlite_vector_search, vector_distance
     from base.vector_providers import VectorProviderError
 
 # ─── Select / Include helpers ────────────────────────────────────────────────────────
@@ -588,27 +589,33 @@ class AdapterTableClient(Generic[T]):
         return [f["name"] for f in self._fields if is_vector_field(f)]
 
     def _encode_vector_fields(self, data: Dict) -> Dict:
-        """Encodes every `VECTOR(n)` value on its way into SQLite.
+        """Encodes `VECTOR(n)` values for storage across SQLite, PostgreSQL, and MSSQL.
 
-        The column holds a float32 BLOB, which is a third of the size of the JSON
-        text it replaces and is what the in-database distance functions read.
-        Values that already arrived as text or bytes are left alone, so rows
-        written by an older version stay readable.
+        SQLite stores float32 BLOBs for compact storage and native distance functions,
+        while PostgreSQL (`pgvector`) and MSSQL (`VECTOR(n)`) receive JSON vector
+        literals (`"[0.1, 0.2]"`) so `psycopg2` does not emit `ARRAY[...]` syntax.
+        Values that already arrived as text or bytes are left alone.
         """
-        if self._dialect != DIALECT_SQLITE:
+        if self._dialect not in (DIALECT_SQLITE, DIALECT_POSTGRES, DIALECT_MSSQL):
+            return data
+        vector_fields = self._vector_fields
+        if not vector_fields:
             return data
         out = dict(data)
-        for name in self._vector_fields:
+        for name in vector_fields:
             value = out.get(name)
             if needs_vector_encoding(value):
                 parsed = [float(v) for v in value]
-                if parsed:
-                    out[name] = encode_vector(parsed)
+                if not parsed:
+                    continue
+                if any(math.isnan(v) or math.isinf(v) for v in parsed):
+                    raise ValueError("Vector elements must be finite numbers")
+                out[name] = encode_vector(parsed) if self._dialect == DIALECT_SQLITE else json.dumps(parsed)
         return out
 
     def _decode_vector_fields(self, rows: List[Dict]) -> List[Dict]:
         """Decodes `VECTOR(n)` columns back into lists of numbers after a read."""
-        if self._dialect != DIALECT_SQLITE or not rows:
+        if self._dialect not in (DIALECT_SQLITE, DIALECT_POSTGRES, DIALECT_MSSQL) or not rows:
             return rows
         names = self._vector_fields
         if not names:
@@ -1318,8 +1325,12 @@ class AdapterTableClient(Generic[T]):
         if int(take) <= 0:
             return []
 
-        dim = len(vector)
-        vec_json = json.dumps(vector)
+        parsed_vec = [float(v) for v in vector]
+        if any(math.isnan(v) or math.isinf(v) for v in parsed_vec):
+            raise ValueError("Vector elements must be finite numbers")
+        dim = len(parsed_vec)
+        vec_json = json.dumps(parsed_vec)
+        metric = normalize_metric(distance_metric)
         params: Dict = {}
         where_sql = _parse_where(self._model, where, params, self._dialect)
         field_sql = _quote(vector_field, self._dialect)
@@ -1350,7 +1361,7 @@ class AdapterTableClient(Generic[T]):
         if self._dialect in (DIALECT_POSTGRES, DIALECT_MSSQL):
             try:
                 if self._dialect == DIALECT_POSTGRES:
-                    op = "<=>" if distance_metric == "cosine" else ("<->" if distance_metric == "euclidean" else "<#>")
+                    op = "<=>" if metric == "cosine" else ("<->" if metric == "euclidean" else "<#>")
                     query = f"SELECT *, ({field_sql} {op} %s::vector) AS distance FROM {self._table_sql}"
                     query_params = [vec_json] + list(params.values())
                     if where_sql:
@@ -1360,7 +1371,7 @@ class AdapterTableClient(Generic[T]):
                     query += f" ORDER BY distance ASC LIMIT {take}"
                 else:
                     placeholder = "?"
-                    query = f"SELECT TOP ({take}) *, VECTOR_DISTANCE('{distance_metric}', CAST({field_sql} AS VECTOR({dim}, float32)), CAST({placeholder} AS VECTOR({dim}, float32))) AS distance FROM {self._table_sql}{self._nolock}"
+                    query = f"SELECT TOP ({take}) *, VECTOR_DISTANCE('{metric}', CAST({field_sql} AS VECTOR({dim}, float32)), CAST({placeholder} AS VECTOR({dim}, float32))) AS distance FROM {self._table_sql}{self._nolock}"
                     query_params = [vec_json] + list(params.values())
                     if where_sql:
                         query += f" WHERE {field_sql} IS NOT NULL AND ({where_sql})"
@@ -1368,7 +1379,7 @@ class AdapterTableClient(Generic[T]):
                         query += f" WHERE {field_sql} IS NOT NULL"
                     query += " ORDER BY distance ASC"
 
-                return self._adapter.exec(query, query_params)
+                return self._decode_vector_fields(self._adapter.exec(query, query_params))
             except Exception as err:
                 if not _is_unsupported_native_vector_error(err, self._dialect):
                     raise

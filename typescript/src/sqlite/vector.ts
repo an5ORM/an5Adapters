@@ -121,8 +121,9 @@ export function isVectorField(def: unknown): boolean {
   if (typeof def === 'string') return def.includes('[]') || /^VECTOR\b/i.test(def.trim());
   const record = def as { ts?: string; sql?: string; type?: string; kind?: string };
   if (record.kind === 'vector') return true;
-  const sql = String(record.sql ?? record.type ?? '');
-  if (/^VECTOR\s*(\(|$)/i.test(sql.trim())) return true;
+  const sql = String(record.sql ?? record.type ?? '').trim();
+  if (/^VECTOR\s*(\(|$)/i.test(sql)) return true;
+  if (sql && /\[\]$/.test(sql)) return false;
   return String(record.ts ?? '').includes('[]');
 }
 

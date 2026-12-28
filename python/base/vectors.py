@@ -117,9 +117,11 @@ def is_vector_field(definition: Any) -> bool:
         return False
     if definition.get("kind") == "vector":
         return True
-    sql = str(definition.get("sql") or definition.get("type") or "")
-    if sql.strip().upper().startswith("VECTOR") and sql.strip()[6:7] in ("", "("):
+    sql = str(definition.get("sql") or definition.get("type") or "").strip()
+    if sql.upper().startswith("VECTOR") and sql[6:7] in ("", "("):
         return True
+    if sql.endswith("[]"):
+        return False
     return "[]" in str(definition.get("ts") or "")
 
 

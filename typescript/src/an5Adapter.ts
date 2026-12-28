@@ -1094,25 +1094,26 @@ export class AdapterTableClient<T = any> {
   }
 
   /**
-   * Encode every `VECTOR(n)` value on its way into SQLite.
-   *
-   * The column holds a float32 BLOB, which is a third of the size of the JSON
-   * text it replaces and is what sqlite-vec reads. Values that already arrived
-   * as text or bytes are left alone, so rows written by an older version stay
-   * readable.
+   * Encode `VECTOR(n)` arrays for storage: float32 BLOBs for SQLite, or
+   * JSON vector literals (`"[0.1,0.2]"`) for PostgreSQL `pgvector` and MSSQL
+   * `VECTOR(n)` so `pg` / `tedious` do not emit `{0.1,0.2}` SQL array syntax.
    */
   private encodeVectorFields(data: Record<string, any>): Record<string, any> {
-    if (this.dialect !== 'sqlite') return data;
+    if (this.dialect !== 'sqlite' && this.dialect !== 'postgres' && this.dialect !== 'mssql') return data;
     const fields = getFieldsForModel(this.modelName);
     const vectorFields = Object.keys(fields).filter((name) => isVectorField(fields[name]));
     if (vectorFields.length === 0) return data;
-    const { encodeVector } = require('./sqlite/vector');
+    const { encodeVector } = this.dialect === 'sqlite' ? require('./sqlite/vector') : { encodeVector: null };
     const out = { ...data };
     for (const name of vectorFields) {
       const value = out[name];
       if (needsVectorEncoding(value)) {
-        const parsed = Array.from(value as ArrayLike<number>);
-        if (parsed.length > 0) out[name] = encodeVector(parsed);
+        const parsed = Array.from(value as ArrayLike<number>, (item) => Number(item));
+        if (parsed.length === 0) continue;
+        for (const item of parsed) {
+          if (!Number.isFinite(item)) throw new TypeError('Vector elements must be finite numbers');
+        }
+        out[name] = encodeVector ? encodeVector(parsed) : JSON.stringify(parsed);
       }
     }
     return out;
@@ -1120,7 +1121,9 @@ export class AdapterTableClient<T = any> {
 
   /** Decode `VECTOR(n)` columns back into `number[]` after a read. */
   private decodeVectorFields<T>(rows: T[]): T[] {
-    if (this.dialect !== 'sqlite' || !Array.isArray(rows) || rows.length === 0) return rows;
+    if ((this.dialect !== 'sqlite' && this.dialect !== 'postgres' && this.dialect !== 'mssql') || !Array.isArray(rows) || rows.length === 0) {
+      return rows;
+    }
     const fields = getFieldsForModel(this.modelName);
     const vectorFields = Object.keys(fields).filter((name) => isVectorField(fields[name]));
     if (vectorFields.length === 0) return rows;
@@ -1284,7 +1287,7 @@ export class AdapterTableClient<T = any> {
         ? `INSERT INTO ${this.tableName} (${quotedCols}) OUTPUT INSERTED.* VALUES (${vals.join(', ')})`
         : `INSERT INTO ${this.tableName} OUTPUT INSERTED.* DEFAULT VALUES`;
       try {
-        const rows = await this.doExec<any>(mssqlInsert, params);
+        const rows = this.decodeVectorFields(await this.doExec<any>(mssqlInsert, params));
         if (Array.isArray(rows) && rows.length > 0 && rows[0]) {
           createdRecord = rows[0];
         }
@@ -2123,7 +2126,15 @@ export class AdapterTableClient<T = any> {
     const elementType = ELEMENT_TYPES.includes(args.vectorElementType as string) ? args.vectorElementType! : 'float32';
     const take = Math.trunc(args.take ?? 10);
     const dim = Array.isArray(args.vector) ? args.vector.length : 0;
-    const vectorJson = JSON.stringify(args.vector);
+    let vectorJson: string | undefined;
+    if (Array.isArray(args.vector)) {
+      for (const item of args.vector) {
+        if (!Number.isFinite(Number(item))) {
+          throw new TypeError('Vector elements must be finite numbers');
+        }
+      }
+      vectorJson = JSON.stringify(args.vector);
+    }
     const col = quote(vectorField, this.dialect);
     const params: Record<string, any> = { query_vector: vectorJson };
 
@@ -2174,7 +2185,7 @@ export class AdapterTableClient<T = any> {
       const whereClause = whereSql ? `${col} IS NOT NULL AND (${whereSql})` : `${col} IS NOT NULL`;
       const query = `SELECT *, (${col} ${op} @query_vector::vector) AS distance FROM ${this.tableName} WHERE ${whereClause} ORDER BY distance ASC LIMIT ${take}`;
       try {
-        return await this.doExec<(T & { distance: number })>(query, params);
+        return this.decodeVectorFields(await this.doExec<(T & { distance: number })>(query, params));
       } catch (err: any) {
         const msg = String(err?.message || '').toLowerCase();
         if (!msg.includes('vector') && !msg.includes('operator does not exist')) throw err;
@@ -2206,7 +2217,7 @@ export class AdapterTableClient<T = any> {
       const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, '', this.whereContext());
       const query = `SELECT TOP (${take}) *, VECTOR_DISTANCE('${distFn}', ${col}, CAST(@query_vector AS VECTOR(${dim}, ${elementType}))) AS distance FROM ${this.tableName}${this.nolock}${whereSql ? ` WHERE ${whereSql}` : ''} ORDER BY distance ASC`;
       try {
-        return await this.doExec<(T & { distance: number })>(query, params);
+        return this.decodeVectorFields(await this.doExec<(T & { distance: number })>(query, params));
       } catch (err: any) {
         const msg = String(err?.message || '').toLowerCase();
         const isUnsupported =

@@ -135,6 +135,63 @@ class PythonTransactionSafetyTest(unittest.TestCase):
             self.assertIsNotNone(mem_db._conn)
         self.assertIsNone(mem_db._conn)
 
+    def test_postgres_pgvector_crud_roundtrip_and_metric_normalization(self):
+        from base.vectors import is_vector_field
+
+        self.assertTrue(is_vector_field({"name": "embedding", "sql": "VECTOR(3)", "ts": "number[] | string"}))
+        self.assertFalse(is_vector_field({"name": "tags", "sql": "TEXT[]", "ts": "string[]"}))
+
+        recorded = []
+        set_adapter_metadata(
+            {
+                "model_to_table": {"PgVectorDoc": "pg_vector_docs"},
+                "model_fields": {
+                    "PgVectorDoc": [
+                        {"name": "id", "sql": "INTEGER", "isId": True},
+                        {"name": "tags", "sql": "TEXT[]", "ts": "string[]"},
+                        {"name": "embedding", "sql": "VECTOR(3)", "ts": "number[] | string"},
+                    ]
+                },
+            }
+        )
+        try:
+            adapter = object.__new__(An5Adapter)
+            adapter._dialect = DIALECT_POSTGRES
+            adapter._conn = None
+            adapter._txn_conn = None
+            adapter.nbase_client = lambda: None
+            adapter.vector_store = lambda: None
+
+            def _exec(sql, params=None):
+                recorded.append(("exec", sql, params))
+                return [{"id": 1, "tags": ["a", "b"], "embedding": "[0.25, -0.5, 3.0]", "distance": 0.05}]
+
+            def _execute(sql, params=None):
+                recorded.append(("execute", sql, params))
+                return 1
+
+            adapter.exec = _exec
+            adapter.execute = _execute
+            table = adapter.table("PgVectorDoc")
+
+            created = table.create({"tags": ["a", "b"], "embedding": [0.25, -0.5, 3.0]})
+            self.assertEqual(recorded[0][2], [["a", "b"], "[0.25, -0.5, 3.0]"])
+            self.assertEqual(created["embedding"], [0.25, -0.5, 3.0])
+
+            table.update(where={"id": 1}, data={"embedding": [1.0, 0.0, 0.0]})
+            self.assertEqual(recorded[1][2][0], "[1.0, 0.0, 0.0]")
+
+            hits = table.vector_search(vector=[1.0, 0.0, 0.0], take=2, distance_metric="unknown_metric")
+            self.assertIn("<=> %s::vector", recorded[3][1])
+            self.assertEqual(hits[0]["embedding"], [0.25, -0.5, 3.0])
+
+            with self.assertRaises(ValueError):
+                table.create({"embedding": [1.0, float("nan"), 0.0]})
+            with self.assertRaises(ValueError):
+                table.vector_search(vector=[1.0, float("inf"), 0.0], take=2)
+        finally:
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -177,3 +177,55 @@ test('An5AdapterTx exposes view() inside $transaction and vectorStrategy reads _
   assert.deepStrictEqual(viewRows, [{ id: '1' }]);
   assert.match(seenSql[0], /FROM \[active_users_v\]/);
 });
+
+test('Postgres adapter encodes VECTOR(n) writes as JSON literals and decodes returned vectors while keeping TEXT[] untouched', async () => {
+  const { An5Adapter, setAdapterMetadata, isVectorField } = require('../dist/index.js');
+  assert.strictEqual(isVectorField({ ts: 'number[] | string', sql: 'VECTOR(3)' }), true);
+  assert.strictEqual(isVectorField({ ts: 'string[]', sql: 'TEXT[]' }), false);
+
+  const recorded = [];
+  const fakeEngine = {
+    dialect: 'postgres',
+    vectorSupport: null,
+    exec: async (sql, params) => {
+      recorded.push({ kind: 'exec', sql, params });
+      return [{ id: 1, tags: ['a', 'b'], embedding: '[0.25,-0.5,3]', distance: 0.05 }];
+    },
+    executeRaw: async (sql, params) => {
+      recorded.push({ kind: 'raw', sql, params });
+      return 1;
+    },
+  };
+
+  setAdapterMetadata({
+    modelToTable: { PgVectorDoc: 'pg_vector_docs' },
+    modelFields: {
+      PgVectorDoc: {
+        id: { ts: 'number', sql: 'INTEGER', isId: true },
+        tags: { ts: 'string[]', sql: 'TEXT[]' },
+        embedding: { ts: 'number[] | string', sql: 'VECTOR(3)' },
+      },
+    },
+  });
+
+  const adapter = Object.create(An5Adapter.prototype);
+  adapter.dialect = 'postgres';
+  adapter._engine = fakeEngine;
+  adapter._engineConfig = {};
+  const docs = adapter.table('PgVectorDoc');
+
+  const created = await docs.create({ data: { tags: ['a', 'b'], embedding: [0.25, -0.5, 3] } });
+  assert.match(recorded[0].sql, /INSERT INTO "pg_vector_docs"/);
+  assert.deepStrictEqual(recorded[0].params.c_tags, ['a', 'b']);
+  assert.strictEqual(recorded[0].params.c_embedding, '[0.25,-0.5,3]');
+  assert.deepStrictEqual(created.embedding, [0.25, -0.5, 3]);
+
+  await docs.update({ where: { id: 1 }, data: { embedding: [1, 0, 0] } });
+  assert.strictEqual(recorded[1].params.s_embedding, '[1,0,0]');
+
+  const searched = await docs.vectorSearch({ vector: [1, 0, 0], take: 2 });
+  assert.deepStrictEqual(searched[0].embedding, [0.25, -0.5, 3]);
+
+  await assert.rejects(() => docs.create({ data: { embedding: [1, Number.NaN, 0] } }), /finite numbers/);
+  await assert.rejects(() => docs.vectorSearch({ vector: [1, Number.POSITIVE_INFINITY, 0] }), /finite numbers/);
+});
