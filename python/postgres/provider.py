@@ -1,4 +1,5 @@
-from typing import Dict
+import re
+from typing import Dict, Tuple
 from urllib.parse import quote, urlparse, urlunparse
 
 try:
@@ -8,6 +9,38 @@ try:
 except ImportError:
     psycopg2 = None
     PSYCOPG2_AVAILABLE = False
+
+
+def _split_host_and_port(raw_value: str) -> Tuple[str, str]:
+    trimmed = raw_value.strip()
+    if not trimmed:
+        return "", ""
+    if trimmed.startswith("["):
+        match = re.match(r"^\[([^\]]+)\](?::(\d+))?$", trimmed)
+        if match:
+            return match.group(1), match.group(2) or ""
+        return trimmed.strip("[]"), ""
+    comma = trimmed.rfind(",")
+    if comma != -1:
+        maybe_port = trimmed[comma + 1 :].strip()
+        if maybe_port.isdigit():
+            return trimmed[:comma].strip(), maybe_port
+    first_colon = trimmed.find(":")
+    last_colon = trimmed.rfind(":")
+    if last_colon != -1 and first_colon == last_colon:
+        maybe_port = trimmed[last_colon + 1 :].strip()
+        if maybe_port.isdigit():
+            return trimmed[:last_colon].strip(), maybe_port
+    return trimmed, ""
+
+
+def _normalize_sslmode(raw_value: str) -> str:
+    mode = re.sub(r"[\s_-]+", "-", raw_value.strip().lower())
+    if mode == "verifyfull":
+        return "verify-full"
+    if mode == "verifyca":
+        return "verify-ca"
+    return mode
 
 
 def normalize_connection_string(url: str) -> str:
@@ -35,14 +68,11 @@ def normalize_connection_string(url: str) -> str:
         key = raw_key.strip().lower()
         val = raw_val.strip()
         if key in ("host", "server", "data source"):
-            if "," in val or ":" in val:
-                sep = max(val.rfind(","), val.rfind(":"))
-                maybe_port = val[sep + 1 :].strip()
-                if maybe_port.isdigit():
-                    host = val[:sep].strip()
-                    port = maybe_port
-                    continue
-            host = val
+            parsed_host, parsed_port = _split_host_and_port(val)
+            if parsed_host:
+                host = parsed_host
+            if parsed_port:
+                port = parsed_port
         elif key == "port":
             port = val
         elif key in ("database", "initial catalog"):
@@ -52,14 +82,16 @@ def normalize_connection_string(url: str) -> str:
         elif key in ("password", "pwd"):
             password = val
         elif key in ("sslmode", "ssl mode"):
-            extra["sslmode"] = val.lower()
+            if val:
+                extra["sslmode"] = _normalize_sslmode(val)
         elif raw_key.strip() and val:
             extra[raw_key.strip()] = val
 
     auth = ""
     if user:
         auth = f"{quote(user, safe='')}:{quote(password, safe='')}@"
-    host_port = f"{host}:{port}" if port else host
+    formatted_host = f"[{host}]" if ":" in host and not (host.startswith("[") and host.endswith("]")) else host
+    host_port = f"{formatted_host}:{port}" if port else formatted_host
     path = f"/{quote(database, safe='')}" if database else ""
     query = "&".join(f"{quote(k, safe='')}={quote(v, safe='')}" for k, v in extra.items())
     return f"postgres://{auth}{host_port}{path}" + (f"?{query}" if query else "")

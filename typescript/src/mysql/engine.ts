@@ -27,6 +27,43 @@ function isTruthyMysqlFlag(value: string): boolean {
   return normalized === 'true' || normalized === '1' || normalized === 'yes';
 }
 
+function splitMysqlHostAndPort(rawValue: string): { host: string; port?: number } {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return { host: '' };
+  if (trimmed.startsWith('[')) {
+    const match = trimmed.match(/^\[([^\]]+)\](?::(\d+))?$/);
+    if (match) {
+      return {
+        host: match[1] ?? '',
+        ...(match[2] ? { port: parseInt(match[2], 10) } : {}),
+      };
+    }
+    return { host: trimmed.replace(/^\[|\]$/g, '') };
+  }
+  const comma = trimmed.lastIndexOf(',');
+  if (comma !== -1) {
+    const maybePort = trimmed.slice(comma + 1).trim();
+    if (/^\d+$/.test(maybePort)) {
+      return {
+        host: trimmed.slice(0, comma).trim(),
+        port: parseInt(maybePort, 10),
+      };
+    }
+  }
+  const firstColon = trimmed.indexOf(':');
+  const lastColon = trimmed.lastIndexOf(':');
+  if (lastColon !== -1 && firstColon === lastColon) {
+    const maybePort = trimmed.slice(lastColon + 1).trim();
+    if (/^\d+$/.test(maybePort)) {
+      return {
+        host: trimmed.slice(0, lastColon).trim(),
+        port: parseInt(maybePort, 10),
+      };
+    }
+  }
+  return { host: trimmed };
+}
+
 /**
  * Builds mysql2 pool options from URIs or ADO/ODBC semicolon strings, enabling
  * `allowPublicKeyRetrieval` on unencrypted loopback connections when no TLS or
@@ -79,13 +116,9 @@ export function buildMysqlPoolOptions(adapterConfig: An5AdapterConfig): MysqlPoo
     if (!value && key !== 'password' && key !== 'pwd') continue;
 
     if (key === 'host' || key === 'server' || key === 'datasource' || key === 'address') {
-      const sep = Math.max(value.lastIndexOf(','), value.lastIndexOf(':'));
-      if (!value.startsWith('[') && sep !== -1 && /^\d+$/.test(value.slice(sep + 1).trim())) {
-        poolOptions.host = value.slice(0, sep).trim();
-        poolOptions.port = parseInt(value.slice(sep + 1).trim(), 10);
-      } else {
-        poolOptions.host = value.replace(/^\[|\]$/g, '');
-      }
+      const parsed = splitMysqlHostAndPort(value);
+      if (parsed.host) poolOptions.host = parsed.host;
+      if (parsed.port !== undefined && parsed.port > 0) poolOptions.port = parsed.port;
     } else if (key === 'port') {
       const port = parseInt(value, 10);
       if (!Number.isNaN(port) && port > 0) poolOptions.port = port;
