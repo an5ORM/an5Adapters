@@ -101,6 +101,7 @@ export interface VectorStoreProvider {
   readonly idField: string;
   readonly modelField: string;
   health(): Promise<VectorHealthResult>;
+  listCollections?(): Promise<string[]>;
   upsert(vectors: VectorRecord[], options?: VectorUpsertOptions): Promise<{ count: number }>;
   search(vector: number[], options?: VectorSearchOptions): Promise<VectorSearchHit[]>;
   delete(ids: Array<string | number>, options?: VectorDeleteOptions): Promise<{ deleted: number }>;

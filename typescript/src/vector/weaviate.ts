@@ -92,6 +92,16 @@ export class WeaviateVectorClient implements VectorStoreProvider {
     }
   }
 
+  async listCollections(): Promise<string[]> {
+    const res = await requestJson<{ classes?: Array<{ class?: string; name?: string }> }>(
+      this.httpOpts,
+      '/v1/schema',
+    );
+    return (res.classes ?? [])
+      .map((c) => (typeof c?.class === 'string' ? c.class.trim() : typeof c?.name === 'string' ? c.name.trim() : ''))
+      .filter(Boolean);
+  }
+
   async upsert(
     vectors: VectorRecord[],
     options?: VectorUpsertOptions,

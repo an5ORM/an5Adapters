@@ -95,6 +95,16 @@ export class QdrantVectorClient implements VectorStoreProvider {
     }
   }
 
+  async listCollections(): Promise<string[]> {
+    const res = await requestJson<{ result?: { collections?: Array<{ name?: string }> } }>(
+      this.httpOpts,
+      '/collections',
+    );
+    return (res.result?.collections ?? [])
+      .map((c) => (typeof c?.name === 'string' ? c.name.trim() : ''))
+      .filter(Boolean);
+  }
+
   async createCollection(
     name: string,
     dimension: number,

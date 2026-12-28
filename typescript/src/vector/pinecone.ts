@@ -96,6 +96,17 @@ export class PineconeVectorClient implements VectorStoreProvider {
     }
   }
 
+  async listCollections(): Promise<string[]> {
+    const stats = await requestJson<{ namespaces?: Record<string, unknown> }>(
+      this.httpOpts,
+      '/describe_index_stats',
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+    return Object.keys(stats.namespaces ?? {})
+      .map((k) => k.trim())
+      .filter(Boolean);
+  }
+
   async upsert(
     vectors: VectorRecord[],
     options?: VectorUpsertOptions,

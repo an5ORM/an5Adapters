@@ -683,6 +683,36 @@ export class An5Adapter {
   }
 
   /**
+   * Lists collections (or namespaces/classes) reported by the configured
+   * vector store provider (NBase, Qdrant, Chroma, Pinecone, Weaviate, Milvus),
+   * falling back to the configured default collection/namespace when empty.
+   */
+  async $listVectorCollections(): Promise<string[]> {
+    const nbase = this.nbaseClient();
+    if (nbase) {
+      const res = await nbase.client.listCollections();
+      const rawList = Array.isArray(res) ? res : Array.isArray(res?.collections) ? res.collections : [];
+      const names = rawList
+        .map((c: any) => (typeof c === 'string' ? c.trim() : typeof c?.name === 'string' ? c.name.trim() : ''))
+        .filter(Boolean);
+      if (names.length > 0) return names;
+      const configured = typeof nbase.config.collection === 'string' ? nbase.config.collection.trim() : '';
+      return configured ? [configured] : [];
+    }
+    const store = this.vectorStore();
+    if (store) {
+      if (typeof store.listCollections === 'function') {
+        const names = await store.listCollections();
+        if (Array.isArray(names) && names.length > 0) return names;
+      }
+      const rec = store as unknown as Record<string, unknown>;
+      const fallback = rec.collection ?? rec.className ?? rec.namespace ?? '';
+      return typeof fallback === 'string' && fallback.trim() ? [fallback.trim()] : [];
+    }
+    return [];
+  }
+
+  /**
    * Health check for the configured NBase instance, or the database when the
    * adapter has none.
    */

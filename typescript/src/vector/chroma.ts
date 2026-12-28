@@ -142,6 +142,16 @@ export class ChromaVectorClient implements VectorStoreProvider {
     }
   }
 
+  async listCollections(): Promise<string[]> {
+    const res = await requestJson<
+      Array<{ name?: string } | string> | { collections?: Array<{ name?: string } | string> }
+    >(this.httpOpts, this.baseCollectionPath());
+    const raw = Array.isArray(res) ? res : Array.isArray(res?.collections) ? res.collections : [];
+    return raw
+      .map((c) => (typeof c === 'string' ? c.trim() : typeof c?.name === 'string' ? c.name.trim() : ''))
+      .filter(Boolean);
+  }
+
   async upsert(
     vectors: VectorRecord[],
     options?: VectorUpsertOptions,

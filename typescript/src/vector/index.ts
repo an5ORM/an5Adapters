@@ -62,6 +62,20 @@ export class NBaseVectorStoreAdapter implements VectorStoreProvider {
     }
   }
 
+  async listCollections(): Promise<string[]> {
+    try {
+      const res = await this.client.listCollections();
+      return (res.collections ?? [])
+        .map((c) => (typeof c?.name === 'string' ? c.name.trim() : ''))
+        .filter(Boolean);
+    } catch (err) {
+      if (err instanceof NBaseError) {
+        throw new VectorProviderError('nbase', err.message, err.status, err.body);
+      }
+      throw err;
+    }
+  }
+
   async upsert(vectors: VectorRecord[], _options?: VectorUpsertOptions): Promise<{ count: number }> {
     try {
       const res = await this.client.addVectors(vectors);

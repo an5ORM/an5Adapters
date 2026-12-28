@@ -180,6 +180,7 @@ async function main() {
   await atest('Qdrant: health, upsert, search, delete', async () => {
     const { impl, calls } = stubFetch({
       'GET /healthz': { body: { status: 'ok', version: '1.12.0' } },
+      'GET /collections': { body: { result: { collections: [{ name: 'docs' }, { name: 'articles' }] } } },
       'PUT /collections/docs/points?wait=true': { body: { status: 'ok' } },
       'POST /collections/docs/points/search': {
         body: {
@@ -199,6 +200,7 @@ async function main() {
     const h = await client.health();
     assert.strictEqual(h.ok, true);
     assert.strictEqual(h.provider, 'qdrant');
+    assert.deepStrictEqual(await client.listCollections(), ['docs', 'articles']);
 
     const up = await client.upsert([{ id: 'Article:1', vector: [0.1, 0.2], metadata: { an5Id: '1' } }]);
     assert.strictEqual(up.count, 1);
@@ -216,6 +218,9 @@ async function main() {
   await atest('Chroma: health, collection resolution, upsert, search, delete', async () => {
     const { impl } = stubFetch({
       'GET /api/v2/heartbeat': { body: { 'nanosecond heartbeat': 12345 } },
+      'GET /api/v2/tenants/default_tenant/databases/default_database/collections': {
+        body: [{ id: 'col-uuid-1', name: 'docs' }, { id: 'col-uuid-2', name: 'notes' }],
+      },
       'GET /api/v2/tenants/default_tenant/databases/default_database/collections/docs': {
         body: { id: 'col-uuid-1', name: 'docs' },
       },
@@ -239,6 +244,7 @@ async function main() {
       fetchImpl: impl,
     });
     assert.strictEqual((await client.health()).ok, true);
+    assert.deepStrictEqual(await client.listCollections(), ['docs', 'notes']);
     assert.strictEqual((await client.upsert([{ id: 'Article:1', vector: [1, 0], metadata: { an5Id: '1' } }])).count, 1);
     const hits = await client.search([1, 0], { k: 3 });
     assert.strictEqual(hits.length, 1);
@@ -248,7 +254,7 @@ async function main() {
 
   await atest('Pinecone: health, upsert, query, delete', async () => {
     const { impl, calls } = stubFetch({
-      'POST /describe_index_stats': { body: { totalVectorCount: 42 } },
+      'POST /describe_index_stats': { body: { totalVectorCount: 42, namespaces: { '': { vectorCount: 2 }, ns1: { vectorCount: 20 }, ns2: { vectorCount: 20 } } } },
       'POST /vectors/upsert': { body: { upsertedCount: 1 } },
       'POST /query': {
         body: {
@@ -267,6 +273,7 @@ async function main() {
     assert.strictEqual((await client.upsert([{ id: 'Article:2', vector: [0.5, 0.5], metadata: { an5Id: '2' } }])).count, 1);
     assert.strictEqual(calls[1].headers['api-key'], 'pc_123');
     assert.strictEqual(calls[1].body.namespace, 'ns1');
+    assert.deepStrictEqual(await client.listCollections(), ['ns1', 'ns2']);
     const hits = await client.search([0.5, 0.5], { k: 2 });
     assert.strictEqual(hits.length, 1);
     assert.ok(Math.abs(hits[0].distance - 0.15) < 1e-9);
@@ -276,6 +283,7 @@ async function main() {
   await atest('Weaviate: health, batch upsert, graphql search, delete', async () => {
     const { impl } = stubFetch({
       'GET /v1/.well-known/ready': { body: {} },
+      'GET /v1/schema': { body: { classes: [{ class: 'Article' }, { class: 'Chunk' }] } },
       'POST /v1/batch/objects': { body: [] },
       'POST /v1/graphql': {
         body: {
@@ -296,6 +304,7 @@ async function main() {
       fetchImpl: impl,
     });
     assert.strictEqual((await client.health()).ok, true);
+    assert.deepStrictEqual(await client.listCollections(), ['Article', 'Chunk']);
     assert.strictEqual((await client.upsert([{ id: 'uuid-7', vector: [0.2, 0.8], metadata: { an5Id: '7' } }])).count, 1);
     const hits = await client.search([0.2, 0.8], { k: 1 });
     assert.strictEqual(hits.length, 1);
@@ -322,6 +331,7 @@ async function main() {
       fetchImpl: impl,
     });
     assert.strictEqual((await client.health()).ok, true);
+    assert.deepStrictEqual(await client.listCollections(), ['docs']);
     assert.strictEqual((await client.upsert([{ id: 'Article:9', vector: [0.3, 0.7], metadata: { an5Id: '9' } }])).count, 1);
     const hits = await client.search([0.3, 0.7], { k: 4 });
     assert.strictEqual(hits.length, 1);
@@ -396,6 +406,39 @@ async function main() {
       const db = createAn5Adapter({ connectionString: uri });
       assert.strictEqual(db.vectorStoreOnly, true);
       assert.strictEqual(db.vectorStore().provider, expected);
+    }
+  });
+
+  await atest('An5Adapter.$listVectorCollections queries live providers and falls back to configured collection', async () => {
+    const sqliteDb = createAn5Adapter({ connectionString: 'sqlite::memory:' });
+    assert.deepStrictEqual(await sqliteDb.$listVectorCollections(), []);
+
+    const origFetch = global.fetch;
+    let emptyQdrant = false;
+    try {
+      global.fetch = async (url) => {
+        const target = String(url);
+        if (target.endsWith('/api/collections')) {
+          return { ok: true, status: 200, headers: new Map([['content-type', 'application/json']]), async text() { return JSON.stringify({ collections: [{ name: 'nbase_main' }] }); } };
+        }
+        if (target.endsWith('/collections')) {
+          const cols = emptyQdrant ? [] : [{ name: 'articles' }, { name: 'faqs' }];
+          return { ok: true, status: 200, headers: new Map([['content-type', 'application/json']]), async text() { return JSON.stringify({ result: { collections: cols } }); } };
+        }
+        return { ok: true, status: 200, headers: new Map([['content-type', 'application/json']]), async text() { return '{}'; } };
+      };
+      const qdrantLive = createAn5Adapter({ connectionString: 'qdrant://localhost:6333/fallback_col' });
+      assert.deepStrictEqual(await qdrantLive.$listVectorCollections(), ['articles', 'faqs']);
+      assert.deepStrictEqual(await qdrantLive.vectorStore().listCollections(), ['articles', 'faqs']);
+
+      emptyQdrant = true;
+      const qdrantEmpty = createAn5Adapter({ connectionString: 'qdrant://localhost:6333/configured_col' });
+      assert.deepStrictEqual(await qdrantEmpty.$listVectorCollections(), ['configured_col']);
+
+      const nbaseDb = createAn5Adapter({ connectionString: 'nbase://localhost:1307?collection=fallback_nb' });
+      assert.deepStrictEqual(await nbaseDb.$listVectorCollections(), ['nbase_main']);
+    } finally {
+      global.fetch = origFetch;
     }
   });
 

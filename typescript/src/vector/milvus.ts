@@ -114,6 +114,33 @@ export class MilvusVectorClient implements VectorStoreProvider {
     }
   }
 
+  async listCollections(): Promise<string[]> {
+    const body: Record<string, unknown> = {};
+    if (this.dbName) body.dbName = this.dbName;
+    const res = await requestJson<{ code?: number; data?: unknown; message?: string }>(
+      this.httpOpts,
+      '/v2/vectordb/collections/list',
+      { method: 'POST', body: JSON.stringify(body) },
+    );
+    this.assertOk(res, '/v2/vectordb/collections/list');
+    const raw = Array.isArray(res.data)
+      ? res.data
+      : res.data && typeof res.data === 'object' && Array.isArray((res.data as any).collections)
+        ? (res.data as any).collections
+        : [];
+    return raw
+      .map((c: unknown) => {
+        if (typeof c === 'string') return c.trim();
+        if (c && typeof c === 'object') {
+          const rec = c as Record<string, unknown>;
+          const n = rec.collectionName ?? rec.name;
+          return typeof n === 'string' ? n.trim() : '';
+        }
+        return '';
+      })
+      .filter(Boolean);
+  }
+
   async upsert(
     vectors: VectorRecord[],
     options?: VectorUpsertOptions,
