@@ -10,12 +10,13 @@ try { PgPool = require('pg').Pool; } catch { }
 export function transformPostgresParams(query: string, params?: Record<string, any>): { text: string; values: any[] } {
   if (!params || Object.keys(params).length === 0) return { text: query, values: [] };
   const values: any[] = [];
-  const seen: Record<string, number> = {};
+  const seen = new Map<string, number>();
   const text = substituteNamedParameters(query, (name) => {
     if (!Object.prototype.hasOwnProperty.call(params, name)) return `@${name}`;
-    if (seen[name] !== undefined) return `$${seen[name]}`;
+    const existingIdx = seen.get(name);
+    if (existingIdx !== undefined) return `$${existingIdx}`;
     const idx = values.length + 1;
-    seen[name] = idx;
+    seen.set(name, idx);
     values.push(params[name] ?? null);
     return `$${idx}`;
   });
@@ -47,7 +48,7 @@ function splitHostAndPort(rawValue: string): { host: string; port?: number } {
     }
   }
   const sep = Math.max(trimmed.lastIndexOf(','), trimmed.lastIndexOf(':'));
-  if (sep !== -1) {
+  if (sep !== -1 && (trimmed[sep] === ',' || trimmed.indexOf(':') === trimmed.lastIndexOf(':'))) {
     const maybePort = trimmed.slice(sep + 1).trim();
     if (/^\d+$/.test(maybePort)) {
       return {

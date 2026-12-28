@@ -35,11 +35,14 @@ function parseHostPort(rawHost: string, defaultPort = 1433): { server: string; p
     }
   }
   const colonIdx = trimmed.lastIndexOf(':');
-  if (colonIdx !== -1) {
-    return {
-      server: trimmed.slice(0, colonIdx).trim(),
-      port: parseInt(trimmed.slice(colonIdx + 1), 10) || defaultPort,
-    };
+  if (colonIdx !== -1 && trimmed.indexOf(':') === colonIdx) {
+    const maybePort = trimmed.slice(colonIdx + 1).trim();
+    if (/^\d+$/.test(maybePort)) {
+      return {
+        server: trimmed.slice(0, colonIdx).trim(),
+        port: parseInt(maybePort, 10) || defaultPort,
+      };
+    }
   }
   return { server: trimmed };
 }

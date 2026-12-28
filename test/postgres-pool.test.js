@@ -22,6 +22,26 @@ test('buildPostgresPoolConfig forwards connectionTimeout for URI strings', () =>
   assert.strictEqual(cfg.connectionTimeoutMillis, 4500);
 });
 
+test('buildPostgresPoolConfig parses unbracketed and bracketed IPv6 ADO hosts cleanly', () => {
+  const unbracketed = buildPostgresPoolConfig({
+    connectionString: 'Host=::1;Port=5432;Database=app;Username=postgres',
+  });
+  assert.strictEqual(unbracketed.host, '::1');
+  assert.strictEqual(unbracketed.port, 5432);
+
+  const v6Long = buildPostgresPoolConfig({
+    connectionString: 'Host=2001:db8::1;Database=app',
+  });
+  assert.strictEqual(v6Long.host, '2001:db8::1');
+  assert.strictEqual(v6Long.port, undefined);
+
+  const bracketed = buildPostgresPoolConfig({
+    connectionString: 'Host=[::1]:5433;Database=app',
+  });
+  assert.strictEqual(bracketed.host, '::1');
+  assert.strictEqual(bracketed.port, 5433);
+});
+
 test('beginTransaction releases client when BEGIN fails', async () => {
   const releases = [];
   const engine = createFakeEngine({

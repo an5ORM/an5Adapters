@@ -2,7 +2,7 @@ const assert = require('assert');
 const { test } = require('node:test');
 const sql = require('mssql');
 const { transformPostgresParams } = require('../dist/postgres/engine.js');
-const { MssqlEngine } = require('../dist/mssql/engine.js');
+const { MssqlEngine, parseMssqlConnectionString } = require('../dist/mssql/engine.js');
 
 // ─── transformPostgresParams ───────────────────────────────────────────────────────
 
@@ -91,6 +91,25 @@ test('transformPostgresParams maps undefined parameter values to null', () => {
   );
   assert.strictEqual(result.text, 'INSERT INTO logs (msg) VALUES ($1)');
   assert.deepStrictEqual(result.values, [null]);
+});
+
+test('transformPostgresParams safely handles Object.prototype parameter names', () => {
+  const result = transformPostgresParams(
+    'SELECT @toString, @constructor, @toString',
+    { toString: 'alpha', constructor: 'beta' },
+  );
+  assert.strictEqual(result.text, 'SELECT $1, $2, $1');
+  assert.deepStrictEqual(result.values, ['alpha', 'beta']);
+});
+
+test('parseMssqlConnectionString preserves unbracketed and bracketed IPv6 servers', () => {
+  const unbracketed = parseMssqlConnectionString('Server=::1;Database=app;User Id=sa;Password=pw');
+  assert.strictEqual(unbracketed.server, '::1');
+  assert.strictEqual(unbracketed.port, 1433);
+
+  const bracketed = parseMssqlConnectionString('Server=[::1]:1435;Database=app;User Id=sa;Password=pw');
+  assert.strictEqual(bracketed.server, '::1');
+  assert.strictEqual(bracketed.port, 1435);
 });
 
 // ─── MssqlEngine.beginTransaction ──────────────────────────────────────────────────
