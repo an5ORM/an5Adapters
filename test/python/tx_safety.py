@@ -5,7 +5,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "python"))
 
-from an5_adapter import An5Adapter  # noqa: E402
+from an5_adapter import An5Adapter, create_an5_adapter  # noqa: E402
 from base import DIALECT_POSTGRES, set_adapter_metadata  # noqa: E402
 from table_client import _is_unsupported_native_vector_error  # noqa: E402
 
@@ -85,6 +85,55 @@ class PythonTransactionSafetyTest(unittest.TestCase):
             self.assertIn("server closed the connection unexpectedly", str(ctx.exception))
         finally:
             set_adapter_metadata({})
+
+    def test_cursors_closed_across_statements_and_context_manager_closes_adapter(self):
+        class _TrackingCursor:
+            def __init__(self, tracker):
+                self.tracker = tracker
+                self.description = [("id",)]
+                self.rowcount = 1
+                self.lastrowid = 7
+
+            def execute(self, _query, _params):
+                if self.tracker.get("fail"):
+                    raise RuntimeError("query error")
+
+            def fetchall(self):
+                return [("ok",)]
+
+            def close(self):
+                self.tracker["closed"] += 1
+
+        class _TrackingConn:
+            def __init__(self, tracker):
+                self.tracker = tracker
+
+            def cursor(self):
+                self.tracker["opened"] += 1
+                return _TrackingCursor(self.tracker)
+
+            def close(self):
+                self.tracker["conn_closed"] += 1
+
+        tracker = {"opened": 0, "closed": 0, "conn_closed": 0, "fail": False}
+        adapter = object.__new__(An5Adapter)
+        adapter._dialect = DIALECT_POSTGRES
+        adapter._txn_conn = _TrackingConn(tracker)
+        adapter._conn = _TrackingConn(tracker)
+
+        self.assertEqual(adapter.exec("SELECT 1"), [{"id": "ok"}])
+        self.assertEqual(adapter.execute("UPDATE t SET x = 1"), 1)
+        self.assertEqual(adapter._execute_insert("INSERT INTO t DEFAULT VALUES"), 7)
+        tracker["fail"] = True
+        with self.assertRaises(RuntimeError):
+            adapter.exec("SELECT 1")
+        self.assertEqual(tracker["opened"], 4)
+        self.assertEqual(tracker["closed"], 4)
+
+        with create_an5_adapter(":memory:") as mem_db:
+            mem_db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+            self.assertIsNotNone(mem_db._conn)
+        self.assertIsNone(mem_db._conn)
 
 
 if __name__ == "__main__":

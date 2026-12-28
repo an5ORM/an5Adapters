@@ -146,8 +146,16 @@ class An5Adapter:
     def close(self):
         """Closes the long-lived connection (in-memory databases only)."""
         if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+            try:
+                self._conn.close()
+            finally:
+                self._conn = None
+
+    def __enter__(self) -> "An5Adapter":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def _to_dicts(self, cursor, query: str) -> List[Dict]:
         if cursor.description:
@@ -158,31 +166,49 @@ class An5Adapter:
 
     def exec(self, query: str, params: Optional[List] = None) -> List[Dict]:
         conn, owned = self._acquire()
+        cursor = None
         try:
             cursor = conn.cursor()
             cursor.execute(query, params or [])
             return self._to_dicts(cursor, query)
         finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
             if owned:
                 conn.close()
 
     def execute(self, query: str, params: Optional[List] = None) -> int:
         conn, owned = self._acquire()
+        cursor = None
         try:
             cursor = conn.cursor()
             cursor.execute(query, params or [])
             return cursor.rowcount
         finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
             if owned:
                 conn.close()
 
     def _execute_insert(self, query: str, params: Optional[List] = None) -> Any:
         conn, owned = self._acquire()
+        cursor = None
         try:
             cursor = conn.cursor()
             cursor.execute(query, params or [])
             return getattr(cursor, "lastrowid", None)
         finally:
+            if cursor is not None:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
             if owned:
                 conn.close()
 
