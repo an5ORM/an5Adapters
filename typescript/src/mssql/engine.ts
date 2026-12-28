@@ -209,8 +209,18 @@ export class MssqlEngine implements QueryEngine {
   async beginTransaction(): Promise<TransactionHandle> {
     const pool = await this.getPool();
     const tx = new sql.Transaction(pool);
-    await tx.begin();
+    try {
+      await tx.begin();
+    } catch (err) {
+      try {
+        await tx.rollback();
+      } catch {
+        // Best-effort cleanup if node-mssql left an acquired connection on failed begin().
+      }
+      throw err;
+    }
 
+    let settled = false;
     const buildReq = (params?: Record<string, any>) => {
       const req = new sql.Request(tx);
       if (params) for (const [k, v] of Object.entries(params)) req.input(k, v ?? null);
@@ -226,8 +236,16 @@ export class MssqlEngine implements QueryEngine {
         const r = await buildReq(p).query(q);
         return r.rowsAffected[0] ?? 0;
       },
-      commit: () => tx.commit(),
-      rollback: () => tx.rollback(),
+      commit: async () => {
+        if (settled) return;
+        settled = true;
+        await tx.commit();
+      },
+      rollback: async () => {
+        if (settled) return;
+        settled = true;
+        await tx.rollback();
+      },
     };
   }
 }
