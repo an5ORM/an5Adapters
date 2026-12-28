@@ -295,6 +295,20 @@ namespace An5Adapters.Vector
                 _ => throw new ArgumentOutOfRangeException(),
             };
         }
+
+        public Task<List<string>> ListVectorCollectionsAsync(CancellationToken ct = default) => Provider switch
+        {
+            VectorProviderKind.NBase => NBaseListVectorCollectionsAsync(ct),
+            VectorProviderKind.Qdrant => QdrantListCollectionsAsync(ct),
+            VectorProviderKind.Chroma => ChromaListCollectionsAsync(ct),
+            VectorProviderKind.Pinecone => PineconeListCollectionsAsync(ct),
+            VectorProviderKind.Weaviate => WeaviateListCollectionsAsync(ct),
+            VectorProviderKind.Milvus => MilvusListCollectionsAsync(ct),
+            _ => throw new ArgumentOutOfRangeException(),
+        };
+
+        public List<string> ListVectorCollections()
+            => ListVectorCollectionsAsync().GetAwaiter().GetResult();
     }
 }
 #nullable restore

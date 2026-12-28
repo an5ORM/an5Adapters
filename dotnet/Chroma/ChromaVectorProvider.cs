@@ -18,6 +18,30 @@ namespace An5Adapters.Vector
             return true;
         }
 
+        private async Task<List<string>> ChromaListCollectionsAsync(CancellationToken ct)
+        {
+            var names = new List<string>();
+            using var doc = await SendJsonAsync(HttpMethod.Get, ChromaBase(), null, ct);
+            var arr = doc.RootElement.ValueKind == JsonValueKind.Array
+                ? doc.RootElement
+                : (doc.RootElement.TryGetProperty("collections", out var colEl) && colEl.ValueKind == JsonValueKind.Array ? colEl : default);
+            if (arr.ValueKind != JsonValueKind.Array) return names;
+            foreach (var el in arr.EnumerateArray())
+            {
+                if (el.ValueKind == JsonValueKind.String)
+                {
+                    var name = el.GetString()?.Trim();
+                    if (!string.IsNullOrEmpty(name)) names.Add(name);
+                }
+                else if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String)
+                {
+                    var name = nEl.GetString()?.Trim();
+                    if (!string.IsNullOrEmpty(name)) names.Add(name);
+                }
+            }
+            return names;
+        }
+
         private async Task<int> ChromaUpsertAsync(List<VectorRecord> list, string col, CancellationToken ct)
         {
             var cid = await ResolveChromaIdAsync(col, ct);

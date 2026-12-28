@@ -6,6 +6,20 @@ pub(super) fn health(client: &HttpVectorClient) -> VectorResult<Value> {
     client.call("POST", "/describe_index_stats", Some(&json!({})))
 }
 
+pub(super) fn list_vector_collections(client: &HttpVectorClient) -> VectorResult<Vec<String>> {
+    let res = client.call("POST", "/describe_index_stats", Some(&json!({})))?;
+    let mut names = Vec::new();
+    if let Some(ns_map) = res.get("namespaces").and_then(|v| v.as_object()) {
+        for key in ns_map.keys() {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                names.push(trimmed.to_string());
+            }
+        }
+    }
+    Ok(names)
+}
+
 pub(super) fn upsert(
     client: &HttpVectorClient,
     vectors: &[VectorRecord],

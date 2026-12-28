@@ -15,6 +15,16 @@ extension HttpVectorStoreClient {
         return true
     }
 
+    func qdrantListVectorCollections() throws -> [String] {
+        let doc = try sendJSON(method: "GET", path: "/collections")
+        guard let res = doc["result"] as? [String: Any],
+              let cols = res["collections"] as? [[String: Any]] else {
+            return []
+        }
+        return cols.compactMap { ($0["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     func qdrantUpsert(_ vectors: [VectorRecord]) throws -> Int {
         let col = Self.pathSegment(collection)
         let points: [[String: Any]] = vectors.map { v in

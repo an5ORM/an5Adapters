@@ -470,6 +470,22 @@ impl An5Adapter {
         Ok(store.health()?)
     }
 
+    /// Discovers collections or namespaces across the attached external vector store,
+    /// falling back to its configured collection/namespace when empty.
+    pub async fn list_vector_collections(&self) -> Result<Vec<String>> {
+        let Some(ref store) = self.vector_store else {
+            return Ok(Vec::new());
+        };
+        let names = store.list_vector_collections()?;
+        if !names.is_empty() {
+            return Ok(names);
+        }
+        Ok(store
+            .configured_collection()
+            .map(|c| vec![c.to_string()])
+            .unwrap_or_default())
+    }
+
     fn require_pool(&self) -> Result<&AnyPool> {
         if self.vector_store_only {
             return Err("adapter is configured in vector-only mode and has no relational database connection".into());

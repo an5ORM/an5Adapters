@@ -274,3 +274,55 @@ func TestAllGoVectorClients(t *testing.T) {
 		t.Fatalf("expected invalid nbase collection name error, got %v", err)
 	}
 }
+
+func TestListVectorCollectionsAcrossProviders(t *testing.T) {
+	ctx := context.Background()
+
+	qdDoer, _ := stubHTTP(map[string]string{
+		"GET /collections": `{"result":{"collections":[{"name":"q1"},{"name":"q2"}]}}`,
+	})
+	qd := NewQdrantClient("http://localhost:6333", "fallback_q", "", qdDoer)
+	if cols, err := qd.ListVectorCollections(ctx); err != nil || len(cols) != 2 || cols[0] != "q1" || cols[1] != "q2" {
+		t.Fatalf("qdrant ListVectorCollections failed: %#v %v", cols, err)
+	}
+
+	chDoer, _ := stubHTTP(map[string]string{
+		"GET /api/v2/tenants/default_tenant/databases/default_database/collections": `[{"name":"c1"},{"name":"c2"}]`,
+	})
+	ch := NewChromaClient("http://localhost:8000", "fallback_c", "", "", "", chDoer)
+	if cols, err := ch.ListVectorCollections(ctx); err != nil || len(cols) != 2 || cols[0] != "c1" || cols[1] != "c2" {
+		t.Fatalf("chroma ListVectorCollections failed: %#v %v", cols, err)
+	}
+
+	pcDoer, _ := stubHTTP(map[string]string{
+		"POST /describe_index_stats": `{"namespaces":{"":{"vectorCount":1},"ns1":{"vectorCount":2},"ns2":{"vectorCount":3}}}`,
+	})
+	pc := NewPineconeClient("https://idx.pinecone.io", "ns1", "k", pcDoer)
+	if cols, err := pc.ListVectorCollections(ctx); err != nil || len(cols) != 2 {
+		t.Fatalf("pinecone ListVectorCollections failed: %#v %v", cols, err)
+	}
+
+	wvDoer, _ := stubHTTP(map[string]string{
+		"GET /v1/schema": `{"classes":[{"class":"Article"},{"class":"Chunk"}]}`,
+	})
+	wv := NewWeaviateClient("http://localhost:8080", "Article", "", wvDoer)
+	if cols, err := wv.ListVectorCollections(ctx); err != nil || len(cols) != 2 || cols[0] != "Article" || cols[1] != "Chunk" {
+		t.Fatalf("weaviate ListVectorCollections failed: %#v %v", cols, err)
+	}
+
+	mvDoer, _ := stubHTTP(map[string]string{
+		"POST /v2/vectordb/collections/list": `{"code":0,"data":["m1",{"collectionName":"m2"}]}`,
+	})
+	mv := NewMilvusClient("http://localhost:19530", "docs", "", "", mvDoer)
+	if cols, err := mv.ListVectorCollections(ctx); err != nil || len(cols) != 2 || cols[0] != "m1" || cols[1] != "m2" {
+		t.Fatalf("milvus ListVectorCollections failed: %#v %v", cols, err)
+	}
+
+	nbDoer, _ := stubHTTP(map[string]string{
+		"GET /api/collections": `{"collections":[{"name":"nb1"},{"name":"nb2"}]}`,
+	})
+	nb := NewNBaseClient("http://localhost:1307", "", nbDoer)
+	if cols, err := nb.ListVectorCollections(ctx); err != nil || len(cols) != 2 || cols[0] != "nb1" || cols[1] != "nb2" {
+		t.Fatalf("nbase ListVectorCollections failed: %#v %v", cols, err)
+	}
+}

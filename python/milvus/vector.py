@@ -36,6 +36,22 @@ class MilvusVectorClient(VectorStoreProvider):
         except Exception as err:
             return {"ok": False, "provider": self.provider, "endpoint": self.endpoint, "error": str(err)}
 
+    def list_vector_collections(self) -> List[str]:
+        body: Dict[str, Any] = {"dbName": self.db_name} if self.db_name else {}
+        res = self._request("POST", "/v2/vectordb/collections/list", body)
+        self._check_code(res, "/v2/vectordb/collections/list")
+        data = res.get("data") if isinstance(res, dict) else None
+        raw = data if isinstance(data, list) else (data.get("collections") if isinstance(data, dict) else []) or []
+        names: List[str] = []
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                names.append(item.strip())
+            elif isinstance(item, dict):
+                name = item.get("collectionName") or item.get("name") or ""
+                if isinstance(name, str) and name.strip():
+                    names.append(name.strip())
+        return names
+
     def upsert(self, vectors: List[Dict[str, Any]], collection: Optional[str] = None, namespace: Optional[str] = None) -> Dict[str, int]:
         if not vectors:
             return {"count": 0}

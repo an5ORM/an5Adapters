@@ -62,6 +62,17 @@ class ChromaVectorClient(VectorStoreProvider):
         except Exception as err:
             return {"ok": False, "provider": self.provider, "endpoint": self.endpoint, "error": str(err)}
 
+    def list_vector_collections(self) -> List[str]:
+        res = self._request("GET", self._base_path())
+        raw = res if isinstance(res, list) else (res.get("collections") if isinstance(res, dict) else []) or []
+        names: List[str] = []
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                names.append(item.strip())
+            elif isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip():
+                names.append(item["name"].strip())
+        return names
+
     def upsert(self, vectors: List[Dict[str, Any]], collection: Optional[str] = None, namespace: Optional[str] = None) -> Dict[str, int]:
         if not vectors:
             return {"count": 0}

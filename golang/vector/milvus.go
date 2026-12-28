@@ -66,6 +66,51 @@ func (c *MilvusClient) Health(ctx context.Context) (map[string]interface{}, erro
 	return map[string]interface{}{"ok": true, "provider": c.provider, "endpoint": c.endpoint}, nil
 }
 
+func (c *MilvusClient) ListVectorCollections(ctx context.Context) ([]string, error) {
+	body := map[string]interface{}{}
+	if c.DBName != "" {
+		body["dbName"] = c.DBName
+	}
+	var res struct {
+		Code    int         `json:"code"`
+		Message string      `json:"message"`
+		Data    interface{} `json:"data"`
+	}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/v2/vectordb/collections/list", c.headers(), body, &res); err != nil {
+		return nil, err
+	}
+	if err := checkMilvusStatus(c.provider, res.Code, res.Message, "/v2/vectordb/collections/list"); err != nil {
+		return nil, err
+	}
+	var items []interface{}
+	switch v := res.Data.(type) {
+	case []interface{}:
+		items = v
+	case map[string]interface{}:
+		if arr, ok := v["collections"].([]interface{}); ok {
+			items = arr
+		}
+	}
+	names := make([]string, 0, len(items))
+	for _, it := range items {
+		switch s := it.(type) {
+		case string:
+			if t := strings.TrimSpace(s); t != "" {
+				names = append(names, t)
+			}
+		case map[string]interface{}:
+			raw, _ := s["collectionName"].(string)
+			if raw == "" {
+				raw, _ = s["name"].(string)
+			}
+			if t := strings.TrimSpace(raw); t != "" {
+				names = append(names, t)
+			}
+		}
+	}
+	return names, nil
+}
+
 func (c *MilvusClient) Upsert(ctx context.Context, vectors []VectorRecord, opts *UpsertOptions) (int, error) {
 	if len(vectors) == 0 {
 		return 0, nil

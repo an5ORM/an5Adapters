@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Http;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -15,6 +16,19 @@ namespace An5Adapters.Vector
         {
             await SendJsonAsync(HttpMethod.Post, "/describe_index_stats", new { }, ct);
             return true;
+        }
+
+        private async Task<List<string>> PineconeListCollectionsAsync(CancellationToken ct)
+        {
+            var names = new List<string>();
+            using var doc = await SendJsonAsync(HttpMethod.Post, "/describe_index_stats", new { }, ct);
+            if (!doc.RootElement.TryGetProperty("namespaces", out var ns) || ns.ValueKind != JsonValueKind.Object) return names;
+            foreach (var prop in ns.EnumerateObject())
+            {
+                var name = prop.Name?.Trim();
+                if (!string.IsNullOrEmpty(name)) names.Add(name);
+            }
+            return names;
         }
 
         private async Task<int> PineconeUpsertAsync(List<VectorRecord> list, CancellationToken ct)

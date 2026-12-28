@@ -196,6 +196,18 @@ public final class HttpVectorStoreClient {
         }
     }
 
+    /// Discovers live collections or namespaces across all 6 external vector providers.
+    public func listVectorCollections() throws -> [String] {
+        switch provider {
+        case .nbase: return try nbaseListVectorCollections()
+        case .qdrant: return try qdrantListVectorCollections()
+        case .chroma: return try chromaListVectorCollections()
+        case .pinecone: return try pineconeListVectorCollections()
+        case .weaviate: return try weaviateListVectorCollections()
+        case .milvus: return try milvusListVectorCollections()
+        }
+    }
+
     /// Inserts or updates a batch of vectors and returns the processed count.
     @discardableResult
     public func upsert(_ vectors: [VectorRecord], collection collectionOverride: String? = nil) throws -> Int {
@@ -259,6 +271,11 @@ public final class HttpVectorStoreClient {
     // MARK: - Shared wire and JSON helpers
 
     func sendJSON(method: String, path: String, payload: Any? = nil) throws -> [String: Any] {
+        let obj = try sendAnyJSON(method: method, path: path, payload: payload)
+        return (obj as? [String: Any]) ?? [:]
+    }
+
+    func sendAnyJSON(method: String, path: String, payload: Any? = nil) throws -> Any {
         var headers: [String: String] = ["Accept": "application/json"]
         if let token, !token.isEmpty {
             if provider == .qdrant || provider == .pinecone {
@@ -277,11 +294,10 @@ public final class HttpVectorStoreClient {
             let text = String(data: data, encoding: .utf8) ?? ""
             throw An5Error.driver("Vector provider \(provider.rawValue) HTTP \(status): \(text)")
         }
-        if data.isEmpty { return [:] }
+        if data.isEmpty { return [String: Any]() }
         let trimmed = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if trimmed.isEmpty { return [:] }
-        let obj = try JSONSerialization.jsonObject(with: data, options: [])
-        return (obj as? [String: Any]) ?? [:]
+        if trimmed.isEmpty { return [String: Any]() }
+        return try JSONSerialization.jsonObject(with: data, options: [])
     }
 
     static func pathSegment(_ value: String) -> String {

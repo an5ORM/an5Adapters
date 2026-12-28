@@ -28,6 +28,33 @@ extension HttpVectorStoreClient {
         return true
     }
 
+    func milvusListVectorCollections() throws -> [String] {
+        var body: [String: Any] = [:]
+        if let dbName, !dbName.isEmpty { body["dbName"] = dbName }
+        let doc = try sendJSON(method: "POST", path: "/v2/vectordb/collections/list", payload: body)
+        try checkMilvusCode(doc, path: "/v2/vectordb/collections/list")
+        let items: [Any]
+        if let arr = doc["data"] as? [Any] {
+            items = arr
+        } else if let obj = doc["data"] as? [String: Any], let arr = obj["collections"] as? [Any] {
+            items = arr
+        } else {
+            items = []
+        }
+        return items.compactMap { el -> String? in
+            if let s = el as? String {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : t
+            }
+            if let dict = el as? [String: Any] {
+                let raw = (dict["collectionName"] as? String) ?? (dict["name"] as? String)
+                let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return t.isEmpty ? nil : t
+            }
+            return nil
+        }
+    }
+
     func milvusUpsert(_ vectors: [VectorRecord]) throws -> Int {
         let rows: [[String: Any]] = vectors.map { v in
             var row: [String: Any] = [:]

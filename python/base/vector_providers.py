@@ -172,6 +172,14 @@ class VectorStoreProvider:
     def health(self) -> Dict[str, Any]:
         raise NotImplementedError
 
+    def list_vector_collections(self) -> List[str]:
+        candidate = (
+            getattr(self, "collection", None)
+            or getattr(self, "class_name", None)
+            or getattr(self, "namespace", None)
+        )
+        return [candidate.strip()] if isinstance(candidate, str) and candidate.strip() else []
+
     def upsert(
         self,
         vectors: List[Dict[str, Any]],

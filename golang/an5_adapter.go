@@ -159,6 +159,50 @@ func (a *An5Adapter) VectorHealth(ctx context.Context) (map[string]interface{}, 
 	return a.VectorStore.Health(ctx)
 }
 
+// ListVectorCollections discovers collections or namespaces across the attached
+// external vector store, falling back to the configured name when empty.
+func (a *An5Adapter) ListVectorCollections(ctx context.Context) ([]string, error) {
+	if a.VectorStore == nil {
+		return []string{}, nil
+	}
+	if lister, ok := a.VectorStore.(vector.CollectionLister); ok {
+		cols, err := lister.ListVectorCollections(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if len(cols) > 0 {
+			return cols, nil
+		}
+	}
+	switch s := a.VectorStore.(type) {
+	case *vector.QdrantClient:
+		if t := strings.TrimSpace(s.Collection); t != "" {
+			return []string{t}, nil
+		}
+	case *vector.ChromaClient:
+		if t := strings.TrimSpace(s.Collection); t != "" {
+			return []string{t}, nil
+		}
+	case *vector.PineconeClient:
+		if t := strings.TrimSpace(s.Namespace); t != "" {
+			return []string{t}, nil
+		}
+	case *vector.WeaviateClient:
+		if t := strings.TrimSpace(s.ClassName); t != "" {
+			return []string{t}, nil
+		}
+	case *vector.MilvusClient:
+		if t := strings.TrimSpace(s.Collection); t != "" {
+			return []string{t}, nil
+		}
+	case *vector.NBaseClient:
+		if t := strings.TrimSpace(s.Collection); t != "" {
+			return []string{t}, nil
+		}
+	}
+	return []string{}, nil
+}
+
 func (a *An5Adapter) requireRelationalDB() error {
 	if a.VectorStoreOnly || a.DB == nil {
 		return fmt.Errorf("adapter is configured in vector-only mode and has no relational database connection")

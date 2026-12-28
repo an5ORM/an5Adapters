@@ -170,6 +170,22 @@ namespace An5Adapters.Vector
             return DeserializeJsonObject(doc.RootElement);
         }
 
+        private async Task<List<string>> NBaseListVectorCollectionsAsync(CancellationToken ct)
+        {
+            var names = new List<string>();
+            using var doc = await SendJsonAsync(HttpMethod.Get, "/api/collections", null, ct);
+            if (!doc.RootElement.TryGetProperty("collections", out var arr) || arr.ValueKind != JsonValueKind.Array) return names;
+            foreach (var el in arr.EnumerateArray())
+            {
+                string? raw = el.ValueKind == JsonValueKind.String
+                    ? el.GetString()
+                    : (el.ValueKind == JsonValueKind.Object && el.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String ? nEl.GetString() : null);
+                var trimmed = raw?.Trim();
+                if (!string.IsNullOrEmpty(trimmed)) names.Add(trimmed);
+            }
+            return names;
+        }
+
         public async Task<Dictionary<string, object?>> GetNBaseCollectionAsync(string name, CancellationToken ct = default)
         {
             var col = ValidateNBaseCollection(name);

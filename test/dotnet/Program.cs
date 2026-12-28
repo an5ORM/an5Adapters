@@ -1610,6 +1610,16 @@ INSERT INTO grp_orders VALUES
         Check("vector-only VectorHealth ok", health["ok"], true);
         Check("vector-only VectorHealth provider", health["provider"], "nbase");
 
+        Check("qdrant ListVectorCollections", string.Join(",", HttpVectorStoreClient.FromConnectionString("qdrant://localhost:6333/f", new HttpClient(new MockVectorHttpHandler(r => r.PathAndQuery == "/collections" ? (HttpStatusCode.OK, "{\"result\":{\"collections\":[{\"name\":\"q1\"},{\"name\":\"q2\"}]}}") : (HttpStatusCode.NotFound, "{}")))).ListVectorCollections()), "q1,q2");
+        Check("chroma ListVectorCollections", string.Join(",", HttpVectorStoreClient.FromConnectionString("chroma://localhost:8000/f", new HttpClient(new MockVectorHttpHandler(r => r.PathAndQuery.EndsWith("/collections") ? (HttpStatusCode.OK, "[{\"name\":\"c1\"},{\"name\":\"c2\"}]") : (HttpStatusCode.NotFound, "{}")))).ListVectorCollections()), "c1,c2");
+        Check("pinecone ListVectorCollections", string.Join(",", HttpVectorStoreClient.FromConnectionString("pinecone://idx.pinecone.io?namespace=ns1", new HttpClient(new MockVectorHttpHandler(r => r.PathAndQuery == "/describe_index_stats" ? (HttpStatusCode.OK, "{\"namespaces\":{\"\":{\"vectorCount\":1},\"ns1\":{\"vectorCount\":2},\"ns2\":{\"vectorCount\":3}}}") : (HttpStatusCode.NotFound, "{}")))).ListVectorCollections()), "ns1,ns2");
+        Check("weaviate ListVectorCollections", string.Join(",", HttpVectorStoreClient.FromConnectionString("weaviate://localhost:8080/Article", new HttpClient(new MockVectorHttpHandler(r => r.PathAndQuery == "/v1/schema" ? (HttpStatusCode.OK, "{\"classes\":[{\"class\":\"Article\"},{\"class\":\"Chunk\"}]}") : (HttpStatusCode.NotFound, "{}")))).ListVectorCollections()), "Article,Chunk");
+        Check("milvus ListVectorCollections", string.Join(",", HttpVectorStoreClient.FromConnectionString("milvus://localhost:19530/m", new HttpClient(new MockVectorHttpHandler(r => r.PathAndQuery == "/v2/vectordb/collections/list" ? (HttpStatusCode.OK, "{\"code\":0,\"data\":[\"m1\",{\"collectionName\":\"m2\"}]}") : (HttpStatusCode.NotFound, "{}")))).ListVectorCollections()), "m1,m2");
+        var adapterWithFallback = new An5Adapter("sqlite::memory:");
+        Check("unconfigured ListVectorCollections empty", adapterWithFallback.ListVectorCollections().Count, 0);
+        adapterWithFallback.SetVectorStore(HttpVectorStoreClient.FromConnectionString("qdrant://localhost:6333/fallback_q", new HttpClient(new MockVectorHttpHandler(r => (HttpStatusCode.OK, "{\"result\":{\"collections\":[]}}")))));
+        Check("adapter ListVectorCollections fallback", string.Join(",", adapterWithFallback.ListVectorCollections()), "fallback_q");
+
         var onlyHits = vectorOnlyAdapter.Table<Dictionary<string, object>>("VecDoc").VectorSearch(new VectorSearchArgs
         {
             Vector = new List<double> { 1.0, 0.0, 0.0 },

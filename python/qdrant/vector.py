@@ -29,6 +29,11 @@ class QdrantVectorClient(VectorStoreProvider):
         except Exception as err:
             return {"ok": False, "provider": self.provider, "endpoint": self.endpoint, "error": str(err)}
 
+    def list_vector_collections(self) -> List[str]:
+        res = self._request("GET", "/collections")
+        cols = (res.get("result") or {}).get("collections") if isinstance(res, dict) else None
+        return [str(c.get("name", "")).strip() for c in (cols or []) if isinstance(c, dict) and str(c.get("name", "")).strip()]
+
     def upsert(self, vectors: List[Dict[str, Any]], collection: Optional[str] = None, namespace: Optional[str] = None) -> Dict[str, int]:
         if not vectors:
             return {"count": 0}

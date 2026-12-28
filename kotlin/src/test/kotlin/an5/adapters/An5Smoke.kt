@@ -235,6 +235,14 @@ object An5Smoke {
         vecOnly.use {
             check("kotlin vector-only flag") { it.isVectorStoreOnly }
             check("kotlin vector-only health") { it.vectorHealth()["ok"] == true }
+            val qdCols = VectorProviders.connect("qdrant://mock:6333/f") { _, url, _, _, _ ->
+                if (url.indexOf("/collections") >= 0) "{\"result\":{\"collections\":[{\"name\":\"q1\"},{\"name\":\"q2\"}]}}" else "{}"
+            }
+            check("kotlin qdrant listVectorCollections") { VectorProviders.listVectorCollections(qdCols) == listOf("q1", "q2") }
+            val mvCols = VectorProviders.connect("milvus://mock:19530/f") { _, _, _, _, _ ->
+                "{\"code\":0,\"data\":[\"m1\",{\"collectionName\":\"m2\"}]}"
+            }
+            check("kotlin milvus listVectorCollections") { VectorProviders.listVectorCollections(mvCols) == listOf("m1", "m2") }
             check("kotlin vector-only queryRaw guard") {
                 runCatching { it.queryRaw("SELECT 1") }.exceptionOrNull() is IllegalStateException
             }

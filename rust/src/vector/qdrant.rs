@@ -6,6 +6,19 @@ pub(super) fn health(client: &HttpVectorClient) -> VectorResult<Value> {
     client.call("GET", "/healthz", None)
 }
 
+pub(super) fn list_vector_collections(client: &HttpVectorClient) -> VectorResult<Vec<String>> {
+    let res = client.call("GET", "/collections", None)?;
+    let items = res
+        .pointer("/result/collections")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .filter_map(|c| c.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+        .collect())
+}
+
 pub(super) fn upsert(
     client: &HttpVectorClient,
     vectors: &[VectorRecord],

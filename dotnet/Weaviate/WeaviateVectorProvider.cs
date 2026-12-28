@@ -18,6 +18,22 @@ namespace An5Adapters.Vector
             return true;
         }
 
+        private async Task<List<string>> WeaviateListCollectionsAsync(CancellationToken ct)
+        {
+            var names = new List<string>();
+            using var doc = await SendJsonAsync(HttpMethod.Get, "/v1/schema", null, ct);
+            if (!doc.RootElement.TryGetProperty("classes", out var classes) || classes.ValueKind != JsonValueKind.Array) return names;
+            foreach (var el in classes.EnumerateArray())
+            {
+                string? raw = null;
+                if (el.TryGetProperty("class", out var cEl) && cEl.ValueKind == JsonValueKind.String) raw = cEl.GetString();
+                else if (el.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String) raw = nEl.GetString();
+                var trimmed = raw?.Trim();
+                if (!string.IsNullOrEmpty(trimmed)) names.Add(trimmed);
+            }
+            return names;
+        }
+
         private async Task<int> WeaviateUpsertAsync(List<VectorRecord> list, string col, CancellationToken ct)
         {
             await SendJsonAsync(

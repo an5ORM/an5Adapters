@@ -361,6 +361,31 @@ class TestPythonVectorProviders(unittest.TestCase):
                 db.close()
             set_adapter_metadata({})
 
+    def test_list_vector_collections_across_all_providers(self):
+        q = create_vector_store("qdrant://localhost:6333/fallback_q", requester=lambda m, u, h, b, t: {"result": {"collections": [{"name": "q1"}, {"name": "q2"}]}})
+        self.assertEqual(q.list_vector_collections(), ["q1", "q2"])
+        q_empty = create_vector_store("qdrant://localhost:6333/fallback_q", requester=lambda *a: {"result": {"collections": []}})
+        db_q = An5Adapter(":memory:")
+        self.assertEqual(db_q.list_vector_collections(), [])
+        db_q.set_vector_store(q_empty)
+        self.assertEqual(db_q.list_vector_collections(), ["fallback_q"])
+        db_q.close()
+
+        c = create_vector_store("chroma://localhost:8000/c_def", requester=lambda *a: [{"name": "c1"}, {"name": "c2"}])
+        self.assertEqual(c.list_vector_collections(), ["c1", "c2"])
+
+        p = create_vector_store("pinecone:https://idx.pinecone.io?namespace=ns1", requester=lambda *a: {"namespaces": {"": {"vectorCount": 1}, "ns1": {"vectorCount": 2}, "ns2": {"vectorCount": 3}}})
+        self.assertEqual(p.list_vector_collections(), ["ns1", "ns2"])
+
+        w = create_vector_store("weaviate://localhost:8080/Article", requester=lambda *a: {"classes": [{"class": "Article"}, {"class": "Chunk"}]})
+        self.assertEqual(w.list_vector_collections(), ["Article", "Chunk"])
+
+        m = create_vector_store("milvus://localhost:19530/m_def", requester=lambda *a: {"code": 0, "data": ["m1", {"collectionName": "m2"}]})
+        self.assertEqual(m.list_vector_collections(), ["m1", "m2"])
+
+        nb = create_vector_store("nbase://localhost:1307?collection=nb_def", requester=lambda *a: {"collections": [{"name": "docs"}, {"name": "kb"}]})
+        self.assertEqual(nb.list_vector_collections(), ["docs", "kb"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,6 +33,29 @@ extension HttpVectorStoreClient {
         return true
     }
 
+    func chromaListVectorCollections() throws -> [String] {
+        let raw = try sendAnyJSON(method: "GET", path: chromaBasePath())
+        let items: [Any]
+        if let arr = raw as? [Any] {
+            items = arr
+        } else if let obj = raw as? [String: Any], let arr = obj["collections"] as? [Any] {
+            items = arr
+        } else {
+            items = []
+        }
+        return items.compactMap { el -> String? in
+            if let s = el as? String {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : t
+            }
+            if let dict = el as? [String: Any], let name = dict["name"] as? String {
+                let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : t
+            }
+            return nil
+        }
+    }
+
     func chromaUpsert(_ vectors: [VectorRecord]) throws -> Int {
         let cid = try resolveChromaId(collection)
         let ids = vectors.map(\.id)

@@ -331,6 +331,12 @@ pub trait VectorStoreProvider: Send + Sync {
         "an5Model"
     }
     fn health(&self) -> VectorResult<Value>;
+    fn list_vector_collections(&self) -> VectorResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+    fn configured_collection(&self) -> Option<&str> {
+        None
+    }
     fn upsert(&self, vectors: &[VectorRecord], collection: Option<&str>) -> VectorResult<usize>;
     fn upsert_with_texts(
         &self,
@@ -485,6 +491,18 @@ impl HttpVectorClient {
         nbase::list_collections(self)
     }
 
+    /// Discovers live collections or namespaces across all 6 external vector providers.
+    pub fn list_vector_collections(&self) -> VectorResult<Vec<String>> {
+        match self.kind {
+            VectorProviderKind::NBase => nbase::list_vector_collections(self),
+            VectorProviderKind::Qdrant => qdrant::list_vector_collections(self),
+            VectorProviderKind::Chroma => chroma::list_vector_collections(self),
+            VectorProviderKind::Pinecone => pinecone::list_vector_collections(self),
+            VectorProviderKind::Weaviate => weaviate::list_vector_collections(self),
+            VectorProviderKind::Milvus => milvus::list_vector_collections(self),
+        }
+    }
+
     /// Fetches metadata for a single NBase collection.
     pub fn get_collection(&self, name: &str) -> VectorResult<Value> {
         self.require_nbase("get_collection")?;
@@ -573,6 +591,19 @@ impl VectorStoreProvider for HttpVectorClient {
             VectorProviderKind::Pinecone => pinecone::health(self),
             VectorProviderKind::Weaviate => weaviate::health(self),
             VectorProviderKind::Milvus => milvus::health(self),
+        }
+    }
+
+    fn list_vector_collections(&self) -> VectorResult<Vec<String>> {
+        HttpVectorClient::list_vector_collections(self)
+    }
+
+    fn configured_collection(&self) -> Option<&str> {
+        if self.kind == VectorProviderKind::Pinecone {
+            self.namespace.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        } else {
+            let trimmed = self.collection.trim();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
         }
     }
 
@@ -952,6 +983,61 @@ mod tests {
         ).unwrap();
         assert_eq!(pc.upsert(&[VectorRecord { id: "p1".into(), vector: vec![1.0], metadata: None }], None).unwrap(), 1);
         assert!(pc_rec.calls.lock().unwrap()[0].3.as_ref().unwrap().get("namespace").is_none());
+
+        // Unified list_vector_collections across all 6 providers
+        let qd_cols = HttpVectorClient::from_connection_string_with_transport(
+            "qdrant://localhost:6333/fallback_q",
+            Arc::new(StubTransport(HashMap::from([(
+                "GET /collections".into(),
+                json!({ "result": { "collections": [{ "name": "q1" }, { "name": "q2" }] } }),
+            )]))),
+        ).unwrap();
+        assert_eq!(qd_cols.list_vector_collections().unwrap(), vec!["q1", "q2"]);
+
+        let ch_cols = HttpVectorClient::from_connection_string_with_transport(
+            "chroma://localhost:8000/c",
+            Arc::new(StubTransport(HashMap::from([(
+                "GET /api/v2/tenants/default_tenant/databases/default_database/collections".into(),
+                json!([{ "name": "c1" }, { "name": "c2" }]),
+            )]))),
+        ).unwrap();
+        assert_eq!(ch_cols.list_vector_collections().unwrap(), vec!["c1", "c2"]);
+
+        let pc_cols = HttpVectorClient::from_connection_string_with_transport(
+            "pinecone://idx.pinecone.io?namespace=ns1",
+            Arc::new(StubTransport(HashMap::from([(
+                "POST /describe_index_stats".into(),
+                json!({ "namespaces": { "": { "vectorCount": 1 }, "ns1": { "vectorCount": 2 } } }),
+            )]))),
+        ).unwrap();
+        assert_eq!(pc_cols.list_vector_collections().unwrap(), vec!["ns1"]);
+
+        let wv_cols = HttpVectorClient::from_connection_string_with_transport(
+            "weaviate://localhost:8080/Article",
+            Arc::new(StubTransport(HashMap::from([(
+                "GET /v1/schema".into(),
+                json!({ "classes": [{ "class": "Article" }, { "class": "Chunk" }] }),
+            )]))),
+        ).unwrap();
+        assert_eq!(wv_cols.list_vector_collections().unwrap(), vec!["Article", "Chunk"]);
+
+        let mv_cols = HttpVectorClient::from_connection_string_with_transport(
+            "milvus://localhost:19530/docs",
+            Arc::new(StubTransport(HashMap::from([(
+                "POST /v2/vectordb/collections/list".into(),
+                json!({ "code": 0, "data": ["m1", { "collectionName": "m2" }] }),
+            )]))),
+        ).unwrap();
+        assert_eq!(mv_cols.list_vector_collections().unwrap(), vec!["m1", "m2"]);
+
+        let nb_cols = HttpVectorClient::from_connection_string_with_transport(
+            "nbase://localhost:1307",
+            Arc::new(StubTransport(HashMap::from([(
+                "GET /api/collections".into(),
+                json!({ "collections": [{ "name": "nb1" }, { "name": "nb2" }] }),
+            )]))),
+        ).unwrap();
+        assert_eq!(nb_cols.list_vector_collections().unwrap(), vec!["nb1", "nb2"]);
     }
 }
 

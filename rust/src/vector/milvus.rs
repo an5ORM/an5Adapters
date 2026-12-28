@@ -26,6 +26,34 @@ pub(super) fn health(client: &HttpVectorClient) -> VectorResult<Value> {
     Ok(res)
 }
 
+pub(super) fn list_vector_collections(client: &HttpVectorClient) -> VectorResult<Vec<String>> {
+    let mut body = json!({});
+    if let Some(ref db) = client.db_name {
+        body["dbName"] = json!(db);
+    }
+    let res = client.call("POST", "/v2/vectordb/collections/list", Some(&body))?;
+    check_milvus_status(&res, "/v2/vectordb/collections/list")?;
+    let items = res
+        .get("data")
+        .and_then(|d| {
+            d.as_array()
+                .cloned()
+                .or_else(|| d.get("collections").and_then(|v| v.as_array()).cloned())
+        })
+        .unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .filter_map(|c| {
+            c.as_str()
+                .or_else(|| c.get("collectionName").and_then(|v| v.as_str()))
+                .or_else(|| c.get("name").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect())
+}
+
 pub(super) fn upsert(
     client: &HttpVectorClient,
     vectors: &[VectorRecord],

@@ -49,6 +49,9 @@ class An5 internal constructor(
     /** Checks the health of the attached external vector store. */
     fun vectorHealth(): Map<String, Any?> = delegate.vectorHealth()
 
+    /** Lists live collections/namespaces on the attached external vector store with configured fallback. */
+    fun listVectorCollections(): List<String> = delegate.listVectorCollections()
+
     /** The table client for a model. */
     fun table(model: String): TableClient = TableClient(delegate, model)
 

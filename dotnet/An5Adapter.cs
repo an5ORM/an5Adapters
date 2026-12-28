@@ -83,6 +83,26 @@ namespace An5Orm
         public Dictionary<string, object> VectorHealth()
             => VectorHealthAsync().GetAwaiter().GetResult();
 
+        public async Task<List<string>> ListVectorCollectionsAsync(CancellationToken ct = default)
+        {
+            if (VectorStore == null) return new List<string>();
+            if (VectorStore is HttpVectorStoreClient httpStore)
+            {
+                var names = await httpStore.ListVectorCollectionsAsync(ct);
+                if (names.Count > 0) return names;
+                var fallback = httpStore.Provider == VectorProviderKind.Pinecone
+                    ? httpStore.Namespace
+                    : httpStore.Collection;
+                return !string.IsNullOrWhiteSpace(fallback)
+                    ? new List<string> { fallback.Trim() }
+                    : new List<string>();
+            }
+            return new List<string>();
+        }
+
+        public List<string> ListVectorCollections()
+            => ListVectorCollectionsAsync().GetAwaiter().GetResult();
+
         private IQueryEngine RequireEngine()
         {
             if (VectorStoreOnly || _engine == null)

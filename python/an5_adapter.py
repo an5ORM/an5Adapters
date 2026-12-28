@@ -88,6 +88,20 @@ class An5Adapter:
             return {"ok": False, "error": "No vector store configured."}
         return self._vector_store.health()
 
+    def list_vector_collections(self) -> List[str]:
+        """Discovers live collections/namespaces across external vector providers with configured fallback."""
+        if self._vector_store is None:
+            return []
+        names = self._vector_store.list_vector_collections()
+        if names:
+            return names
+        candidate = (
+            getattr(self._vector_store, "collection", None)
+            or getattr(self._vector_store, "class_name", None)
+            or getattr(self._vector_store, "namespace", None)
+        )
+        return [candidate.strip()] if isinstance(candidate, str) and candidate.strip() else []
+
     def _connect(self):
         if self._vector_store_only:
             raise RuntimeError("Adapter is configured in vector-only mode and has no relational database connection.")

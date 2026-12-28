@@ -56,6 +56,10 @@ object VectorProviders {
     @JvmStatic
     fun listCollections(store: VectorStoreProvider): Map<String, Any?> = store.listCollections()
 
+    /** Discovers live collections/namespaces across NBase, Qdrant, Chroma, Pinecone, Weaviate, and Milvus. */
+    @JvmStatic
+    fun listVectorCollections(store: VectorStoreProvider): List<String> = store.listVectorCollections()
+
     @JvmStatic
     fun getCollection(store: VectorStoreProvider, name: String): Map<String, Any?> = store.getCollection(name)
 

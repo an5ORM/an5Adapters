@@ -444,6 +444,34 @@ public final class An5AdaptersSmoke {
     An5Adapter sidecar = openWithBlobDocuments();
     try {
       equals("unconfigured vectorHealth ok false", Boolean.FALSE, sidecar.vectorHealth().get("ok"));
+      equals("unconfigured listVectorCollections empty", 0, sidecar.listVectorCollections().size());
+
+      VectorStoreProvider qdCols = VectorStoreProvider.fromConnectionString(
+          "qdrant://localhost:6333/fallback_q",
+          (m, url, h, b, t) -> url.endsWith("/collections") ? "{\"result\":{\"collections\":[{\"name\":\"q1\"},{\"name\":\"q2\"}]}}" : "{}");
+      equals("java qdrant listVectorCollections", java.util.Arrays.asList("q1", "q2"), qdCols.listVectorCollections());
+      VectorStoreProvider chCols = VectorStoreProvider.fromConnectionString(
+          "chroma://localhost:8000/c",
+          (m, url, h, b, t) -> "[{\"name\":\"c1\"},{\"name\":\"c2\"}]");
+      equals("java chroma listVectorCollections", java.util.Arrays.asList("c1", "c2"), chCols.listVectorCollections());
+      VectorStoreProvider pcCols = VectorStoreProvider.fromConnectionString(
+          "pinecone://idx.pinecone.io?namespace=ns1",
+          (m, url, h, b, t) -> "{\"namespaces\":{\"\":{\"vectorCount\":1},\"ns1\":{\"vectorCount\":2}}}");
+      equals("java pinecone listVectorCollections", Collections.singletonList("ns1"), pcCols.listVectorCollections());
+      VectorStoreProvider wvCols = VectorStoreProvider.fromConnectionString(
+          "weaviate://localhost:8080/Article",
+          (m, url, h, b, t) -> "{\"classes\":[{\"class\":\"Article\"},{\"class\":\"Chunk\"}]}");
+      equals("java weaviate listVectorCollections", java.util.Arrays.asList("Article", "Chunk"), wvCols.listVectorCollections());
+      VectorStoreProvider mvCols = VectorStoreProvider.fromConnectionString(
+          "milvus://localhost:19530/m",
+          (m, url, h, b, t) -> "{\"code\":0,\"data\":[\"m1\",{\"collectionName\":\"m2\"}]}");
+      equals("java milvus listVectorCollections", java.util.Arrays.asList("m1", "m2"), mvCols.listVectorCollections());
+      VectorStoreProvider qdEmpty = VectorStoreProvider.fromConnectionString(
+          "qdrant://localhost:6333/fallback_q",
+          (m, url, h, b, t) -> "{\"result\":{\"collections\":[]}}");
+      sidecar.setVectorStore(qdEmpty);
+      equals("java An5Adapter listVectorCollections fallback", Collections.singletonList("fallback_q"), sidecar.listVectorCollections());
+
       sidecar.setVectorStore(sidecarStore);
       An5TableClient docs = sidecar.table("Document");
       int indexed = docs.indexVectors("embedding", "title", null, null, Integer.valueOf(2), "docs_v2", null);

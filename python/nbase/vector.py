@@ -121,6 +121,17 @@ class NBaseVectorClient(VectorStoreProvider):
     def list_collections(self) -> Dict[str, Any]:
         return self._request("GET", "/api/collections")
 
+    def list_vector_collections(self) -> List[str]:
+        res = self.list_collections()
+        raw = res if isinstance(res, list) else (res.get("collections") if isinstance(res, dict) else []) or []
+        names: List[str] = []
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                names.append(item.strip())
+            elif isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip():
+                names.append(item["name"].strip())
+        return names
+
     def get_collection(self, name: str) -> Dict[str, Any]:
         col = self._validate_collection_name(name)
         return self._request("GET", f"/api/collections/{urllib.parse.quote(col, safe='')}")

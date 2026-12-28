@@ -40,6 +40,26 @@ func (c *QdrantClient) Health(ctx context.Context) (map[string]interface{}, erro
 	return map[string]interface{}{"ok": true, "provider": c.provider, "endpoint": c.endpoint}, nil
 }
 
+func (c *QdrantClient) ListVectorCollections(ctx context.Context) ([]string, error) {
+	var res struct {
+		Result struct {
+			Collections []struct {
+				Name string `json:"name"`
+			} `json:"collections"`
+		} `json:"result"`
+	}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "GET", "/collections", c.headers(), nil, &res); err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(res.Result.Collections))
+	for _, col := range res.Result.Collections {
+		if t := strings.TrimSpace(col.Name); t != "" {
+			names = append(names, t)
+		}
+	}
+	return names, nil
+}
+
 func (c *QdrantClient) Upsert(ctx context.Context, vectors []VectorRecord, opts *UpsertOptions) (int, error) {
 	if len(vectors) == 0 {
 		return 0, nil

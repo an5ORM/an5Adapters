@@ -29,6 +29,13 @@ class PineconeVectorClient(VectorStoreProvider):
         except Exception as err:
             return {"ok": False, "provider": self.provider, "endpoint": self.endpoint, "error": str(err)}
 
+    def list_vector_collections(self) -> List[str]:
+        res = self._request("POST", "/describe_index_stats", {})
+        ns_map = res.get("namespaces") if isinstance(res, dict) else None
+        if not isinstance(ns_map, dict):
+            return []
+        return [str(k).strip() for k in ns_map.keys() if isinstance(k, str) and k.strip()]
+
     def upsert(self, vectors: List[Dict[str, Any]], collection: Optional[str] = None, namespace: Optional[str] = None) -> Dict[str, int]:
         if not vectors:
             return {"count": 0}

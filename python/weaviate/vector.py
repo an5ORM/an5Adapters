@@ -29,6 +29,17 @@ class WeaviateVectorClient(VectorStoreProvider):
         except Exception as err:
             return {"ok": False, "provider": self.provider, "endpoint": self.endpoint, "error": str(err)}
 
+    def list_vector_collections(self) -> List[str]:
+        res = self._request("GET", "/v1/schema")
+        classes = res.get("classes") if isinstance(res, dict) else None
+        names: List[str] = []
+        for item in classes or []:
+            if isinstance(item, dict):
+                name = item.get("class") or item.get("name") or ""
+                if isinstance(name, str) and name.strip():
+                    names.append(name.strip())
+        return names
+
     def upsert(self, vectors: List[Dict[str, Any]], collection: Optional[str] = None, namespace: Optional[str] = None) -> Dict[str, int]:
         if not vectors:
             return {"count": 0}

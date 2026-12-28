@@ -107,6 +107,26 @@ pub(super) fn list_collections(client: &HttpVectorClient) -> VectorResult<Value>
     client.call("GET", "/api/collections", None)
 }
 
+pub(super) fn list_vector_collections(client: &HttpVectorClient) -> VectorResult<Vec<String>> {
+    let res = list_collections(client)?;
+    let items = res
+        .get("collections")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .or_else(|| res.as_array().cloned())
+        .unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .filter_map(|c| {
+            c.as_str()
+                .or_else(|| c.get("name").and_then(|v| v.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .collect())
+}
+
 pub(super) fn get_collection(client: &HttpVectorClient, name: &str) -> VectorResult<Value> {
     let col = validate_collection_name(name)?;
     client.call("GET", &format!("/api/collections/{}", url_encode_segment(col)), None)

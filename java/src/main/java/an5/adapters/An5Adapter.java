@@ -3,6 +3,7 @@ package an5.adapters;
 import an5.adapters.base.Dialect;
 import an5.adapters.base.JdbcUrls;
 import an5.adapters.vector.VectorStoreProvider;
+import java.io.IOException;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -188,6 +189,27 @@ public class An5Adapter implements AutoCloseable {
     out.put("provider", vectorStore.getKind().id());
     out.put("endpoint", vectorStore.getEndpoint());
     return out;
+  }
+
+  /**
+   * Lists collections or namespaces reported by the attached external vector store,
+   * falling back to its configured collection/namespace when empty.
+   */
+  public List<String> listVectorCollections() throws IOException, InterruptedException {
+    if (vectorStore == null) {
+      return Collections.emptyList();
+    }
+    List<String> names = vectorStore.listVectorCollections();
+    if (!names.isEmpty()) {
+      return names;
+    }
+    String fallback = vectorStore.getKind() == VectorStoreProvider.Kind.PINECONE
+        ? vectorStore.namespace()
+        : vectorStore.collection();
+    if (fallback != null && !fallback.trim().isEmpty()) {
+      return Collections.singletonList(fallback.trim());
+    }
+    return Collections.emptyList();
   }
 
   private void requireRelationalDb() {

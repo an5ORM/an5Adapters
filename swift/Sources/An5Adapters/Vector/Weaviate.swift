@@ -15,6 +15,16 @@ extension HttpVectorStoreClient {
         return true
     }
 
+    func weaviateListVectorCollections() throws -> [String] {
+        let doc = try sendJSON(method: "GET", path: "/v1/schema")
+        guard let classes = doc["classes"] as? [[String: Any]] else { return [] }
+        return classes.compactMap { cls -> String? in
+            let raw = (cls["class"] as? String) ?? (cls["name"] as? String)
+            let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return t.isEmpty ? nil : t
+        }
+    }
+
     func weaviateUpsert(_ vectors: [VectorRecord]) throws -> Int {
         let objects: [[String: Any]] = vectors.map { v in
             var obj: [String: Any] = ["class": collection, "id": v.id, "vector": v.vector]

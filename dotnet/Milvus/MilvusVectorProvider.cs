@@ -29,6 +29,32 @@ namespace An5Adapters.Vector
             return true;
         }
 
+        private async Task<List<string>> MilvusListCollectionsAsync(CancellationToken ct)
+        {
+            var names = new List<string>();
+            object body = DbName is null ? new { } : new { dbName = DbName };
+            using var doc = await SendJsonAsync(HttpMethod.Post, "/v2/vectordb/collections/list", body, ct);
+            EnsureMilvusOk(doc, "/v2/vectordb/collections/list");
+            if (!doc.RootElement.TryGetProperty("data", out var data)) return names;
+            var arr = data.ValueKind == JsonValueKind.Array
+                ? data
+                : (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("collections", out var cEl) && cEl.ValueKind == JsonValueKind.Array ? cEl : default);
+            if (arr.ValueKind != JsonValueKind.Array) return names;
+            foreach (var el in arr.EnumerateArray())
+            {
+                string? raw = null;
+                if (el.ValueKind == JsonValueKind.String) raw = el.GetString();
+                else if (el.ValueKind == JsonValueKind.Object)
+                {
+                    if (el.TryGetProperty("collectionName", out var cn) && cn.ValueKind == JsonValueKind.String) raw = cn.GetString();
+                    else if (el.TryGetProperty("name", out var nEl) && nEl.ValueKind == JsonValueKind.String) raw = nEl.GetString();
+                }
+                var trimmed = raw?.Trim();
+                if (!string.IsNullOrEmpty(trimmed)) names.Add(trimmed);
+            }
+            return names;
+        }
+
         private async Task<int> MilvusUpsertAsync(List<VectorRecord> list, string col, CancellationToken ct)
         {
             var rows = list.Select(v =>

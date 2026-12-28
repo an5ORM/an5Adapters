@@ -36,6 +36,22 @@ func (c *PineconeClient) Health(ctx context.Context) (map[string]interface{}, er
 	return map[string]interface{}{"ok": true, "provider": c.provider, "endpoint": c.endpoint}, nil
 }
 
+func (c *PineconeClient) ListVectorCollections(ctx context.Context) ([]string, error) {
+	var res struct {
+		Namespaces map[string]interface{} `json:"namespaces"`
+	}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "POST", "/describe_index_stats", c.headers(), map[string]interface{}{}, &res); err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(res.Namespaces))
+	for k := range res.Namespaces {
+		if t := strings.TrimSpace(k); t != "" {
+			names = append(names, t)
+		}
+	}
+	return names, nil
+}
+
 func (c *PineconeClient) Upsert(ctx context.Context, vectors []VectorRecord, opts *UpsertOptions) (int, error) {
 	if len(vectors) == 0 {
 		return 0, nil

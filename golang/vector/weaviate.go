@@ -41,6 +41,29 @@ func (c *WeaviateClient) Health(ctx context.Context) (map[string]interface{}, er
 	return map[string]interface{}{"ok": true, "provider": c.provider, "endpoint": c.endpoint}, nil
 }
 
+func (c *WeaviateClient) ListVectorCollections(ctx context.Context) ([]string, error) {
+	var res struct {
+		Classes []struct {
+			Class string `json:"class"`
+			Name  string `json:"name"`
+		} `json:"classes"`
+	}
+	if err := doJSON(ctx, c.httpClient, c.timeout, c.provider, c.endpoint, "GET", "/v1/schema", c.headers(), nil, &res); err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(res.Classes))
+	for _, cls := range res.Classes {
+		name := strings.TrimSpace(cls.Class)
+		if name == "" {
+			name = strings.TrimSpace(cls.Name)
+		}
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
 func (c *WeaviateClient) Upsert(ctx context.Context, vectors []VectorRecord, opts *UpsertOptions) (int, error) {
 	if len(vectors) == 0 {
 		return 0, nil

@@ -469,6 +469,100 @@ public final class VectorStoreProvider {
         return asStringMap(new SimpleJson(call("GET", "/api/collections", null)).parseValue());
     }
 
+    /** Discovers live collections or namespaces across all 6 external vector providers. */
+    public List<String> listVectorCollections() throws IOException, InterruptedException {
+        List<String> names = new ArrayList<String>();
+        switch (kind) {
+            case NBASE: {
+                Map<String, Object> root = asStringMap(new SimpleJson(call("GET", "/api/collections", null)).parseValue());
+                for (Object itemObj : asObjectList(root.get("collections"))) {
+                    if (itemObj instanceof String) {
+                        String trimmed = ((String) itemObj).trim();
+                        if (!trimmed.isEmpty()) names.add(trimmed);
+                    } else {
+                        String name = asIdString(asStringMap(itemObj).get("name")).trim();
+                        if (!name.isEmpty()) names.add(name);
+                    }
+                }
+                return names;
+            }
+            case QDRANT: {
+                Map<String, Object> root = asStringMap(new SimpleJson(call("GET", "/collections", null)).parseValue());
+                Map<String, Object> result = asStringMap(root.get("result"));
+                for (Object itemObj : asObjectList(result.get("collections"))) {
+                    String name = asIdString(asStringMap(itemObj).get("name")).trim();
+                    if (!name.isEmpty()) names.add(name);
+                }
+                return names;
+            }
+            case CHROMA: {
+                String path = "/api/v2/tenants/" + enc(tenant) + "/databases/" + enc(database) + "/collections";
+                Object parsed = new SimpleJson(call("GET", path, null)).parseValue();
+                List<Object> items = parsed instanceof List<?>
+                        ? asObjectList(parsed)
+                        : asObjectList(asStringMap(parsed).get("collections"));
+                for (Object itemObj : items) {
+                    if (itemObj instanceof String) {
+                        String trimmed = ((String) itemObj).trim();
+                        if (!trimmed.isEmpty()) names.add(trimmed);
+                    } else {
+                        String name = asIdString(asStringMap(itemObj).get("name")).trim();
+                        if (!name.isEmpty()) names.add(name);
+                    }
+                }
+                return names;
+            }
+            case PINECONE: {
+                Map<String, Object> root = asStringMap(
+                        new SimpleJson(call("POST", "/describe_index_stats", "{}")).parseValue());
+                Map<String, Object> ns = asStringMap(root.get("namespaces"));
+                for (String key : ns.keySet()) {
+                    if (key != null) {
+                        String trimmed = key.trim();
+                        if (!trimmed.isEmpty()) names.add(trimmed);
+                    }
+                }
+                return names;
+            }
+            case WEAVIATE: {
+                Map<String, Object> root = asStringMap(new SimpleJson(call("GET", "/v1/schema", null)).parseValue());
+                for (Object itemObj : asObjectList(root.get("classes"))) {
+                    Map<String, Object> cls = asStringMap(itemObj);
+                    String name = asIdString(cls.get("class")).trim();
+                    if (name.isEmpty()) name = asIdString(cls.get("name")).trim();
+                    if (!name.isEmpty()) names.add(name);
+                }
+                return names;
+            }
+            case MILVUS: {
+                String body = dbName != null && !dbName.isEmpty()
+                        ? "{\"dbName\":" + quote(dbName) + "}"
+                        : "{}";
+                String raw = call("POST", "/v2/vectordb/collections/list", body);
+                checkMilvusCode(raw, "/v2/vectordb/collections/list");
+                Map<String, Object> root = asStringMap(new SimpleJson(raw).parseValue());
+                Object data = root.get("data");
+                List<Object> items = data instanceof List<?>
+                        ? asObjectList(data)
+                        : asObjectList(asStringMap(data).get("collections"));
+                for (Object itemObj : items) {
+                    if (itemObj instanceof String) {
+                        String trimmed = ((String) itemObj).trim();
+                        if (!trimmed.isEmpty()) names.add(trimmed);
+                    } else {
+                        Map<String, Object> rec = asStringMap(itemObj);
+                        String name = asIdString(rec.get("collectionName")).trim();
+                        if (name.isEmpty()) name = asIdString(rec.get("name")).trim();
+                        if (!name.isEmpty()) names.add(name);
+                    }
+                }
+                return names;
+            }
+            default:
+                return names;
+        }
+    }
+
     /** Fetches metadata for a single NBase collection. */
     public Map<String, Object> getCollection(String name) throws IOException, InterruptedException {
         requireNBase("getCollection");

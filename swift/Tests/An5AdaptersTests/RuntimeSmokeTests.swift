@@ -1642,6 +1642,37 @@ final class RuntimeSmokeTests: XCTestCase {
         )
         let sidecar = try An5Adapter(path: ":memory:", metadata: blobMetadata)
         XCTAssertEqual(sidecar.vectorHealth()["ok"] as? Bool, false)
+        XCTAssertEqual(try sidecar.listVectorCollections(), [])
+
+        let qdCols = try HttpVectorStoreClient.fromConnectionString("qdrant://mock:6333/fallback_q") { _, url, _, _, _ in
+            url.hasSuffix("/collections")
+                ? (200, Data("{\"result\":{\"collections\":[{\"name\":\"q1\"},{\"name\":\"q2\"}]}}".utf8))
+                : (200, Data("{}".utf8))
+        }
+        XCTAssertEqual(try qdCols.listVectorCollections(), ["q1", "q2"])
+        let chCols = try HttpVectorStoreClient.fromConnectionString("chroma://mock:8000/c") { _, _, _, _, _ in
+            (200, Data("[{\"name\":\"c1\"},{\"name\":\"c2\"}]".utf8))
+        }
+        XCTAssertEqual(try chCols.listVectorCollections(), ["c1", "c2"])
+        let pcCols = try HttpVectorStoreClient.fromConnectionString("pinecone://idx.pinecone.io?namespace=ns1") { _, _, _, _, _ in
+            (200, Data("{\"namespaces\":{\"\":{\"vectorCount\":1},\"ns1\":{\"vectorCount\":2}}}".utf8))
+        }
+        XCTAssertEqual(try pcCols.listVectorCollections(), ["ns1"])
+        let wvCols = try HttpVectorStoreClient.fromConnectionString("weaviate://mock:8080/Article") { _, _, _, _, _ in
+            (200, Data("{\"classes\":[{\"class\":\"Article\"},{\"class\":\"Chunk\"}]}".utf8))
+        }
+        XCTAssertEqual(try wvCols.listVectorCollections(), ["Article", "Chunk"])
+        let mvCols = try HttpVectorStoreClient.fromConnectionString("milvus://mock:19530/m") { _, _, _, _, _ in
+            (200, Data("{\"code\":0,\"data\":[\"m1\",{\"collectionName\":\"m2\"}]}".utf8))
+        }
+        XCTAssertEqual(try mvCols.listVectorCollections(), ["m1", "m2"])
+        let qdEmpty = try HttpVectorStoreClient.fromConnectionString("qdrant://mock:6333/fallback_q") { _, _, _, _, _ in
+            (200, Data("{\"result\":{\"collections\":[]}}".utf8))
+        }
+        sidecar.setVectorStore(qdEmpty)
+        XCTAssertEqual(try sidecar.listVectorCollections(), ["fallback_q"])
+        sidecar.setVectorStore(nil)
+
         try sidecar.execute("CREATE TABLE documents (id TEXT PRIMARY KEY, title TEXT, embedding BLOB)")
         for (id, vec) in [
             ("d1", [1.0, 0.0, 0.0]),

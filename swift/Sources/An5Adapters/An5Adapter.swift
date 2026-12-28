@@ -125,6 +125,17 @@ public final class An5Adapter {
         ]
     }
 
+    /// Discovers collections or namespaces across the attached external vector store,
+    /// falling back to the configured collection/namespace when empty.
+    public func listVectorCollections() throws -> [String] {
+        guard let store = vectorStore else { return [] }
+        let names = try store.listVectorCollections()
+        if !names.isEmpty { return names }
+        let fallback = store.provider == .pinecone ? (store.namespace ?? "") : store.collection
+        let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? [] : [trimmed]
+    }
+
     private func requireDriver() throws -> SQLDriver {
         guard !vectorStoreOnly, let driver else {
             throw An5Error.configuration(

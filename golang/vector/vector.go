@@ -90,6 +90,11 @@ type HybridSearchProvider interface {
 	SearchHybrid(ctx context.Context, vector []float64, text string, opts *SearchOptions) ([]VectorSearchHit, error)
 }
 
+// CollectionLister is implemented by vector stores supporting collection/namespace discovery.
+type CollectionLister interface {
+	ListVectorCollections(ctx context.Context) ([]string, error)
+}
+
 // HTTPDoer abstracts *http.Client for offline testing.
 type HTTPDoer interface {
 	Do(req *http.Request) (*http.Response, error)

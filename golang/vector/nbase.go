@@ -152,6 +152,30 @@ func (c *NBaseClient) ListCollections(ctx context.Context) (map[string]interface
 	return res, nil
 }
 
+func (c *NBaseClient) ListVectorCollections(ctx context.Context) ([]string, error) {
+	res, err := c.ListCollections(ctx)
+	if err != nil {
+		return nil, err
+	}
+	arr, _ := res["collections"].([]interface{})
+	names := make([]string, 0, len(arr))
+	for _, it := range arr {
+		switch s := it.(type) {
+		case string:
+			if t := strings.TrimSpace(s); t != "" {
+				names = append(names, t)
+			}
+		case map[string]interface{}:
+			if name, ok := s["name"].(string); ok {
+				if t := strings.TrimSpace(name); t != "" {
+					names = append(names, t)
+				}
+			}
+		}
+	}
+	return names, nil
+}
+
 func (c *NBaseClient) GetCollection(ctx context.Context, name string) (map[string]interface{}, error) {
 	col, err := validateNBaseCollectionName(name)
 	if err != nil {

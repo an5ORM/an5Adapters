@@ -109,6 +109,22 @@ extension HttpVectorStoreClient {
         return try sendJSON(method: "GET", path: "/api/collections")
     }
 
+    func nbaseListVectorCollections() throws -> [String] {
+        let doc = try sendJSON(method: "GET", path: "/api/collections")
+        let items = doc["collections"] as? [Any] ?? []
+        return items.compactMap { el -> String? in
+            if let s = el as? String {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : t
+            }
+            if let dict = el as? [String: Any], let name = dict["name"] as? String {
+                let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : t
+            }
+            return nil
+        }
+    }
+
     /// Fetches metadata for a single NBase collection.
     public func getCollection(_ name: String) throws -> [String: Any] {
         try requireNBaseProvider("getCollection")
