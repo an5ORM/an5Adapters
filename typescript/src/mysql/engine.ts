@@ -171,7 +171,23 @@ export class MysqlEngine implements QueryEngine {
 
   async beginTransaction(): Promise<TransactionHandle> {
     const conn = await this.pool.getConnection();
-    await conn.beginTransaction();
+    let released = false;
+    const release = (broken = false) => {
+      if (released) return;
+      released = true;
+      if (broken && typeof conn.destroy === 'function') {
+        conn.destroy();
+      } else {
+        conn.release();
+      }
+    };
+
+    try {
+      await conn.beginTransaction();
+    } catch (err) {
+      release(true);
+      throw err;
+    }
 
     return {
       exec: async <T>(q: string, p?: Record<string, any>) => {
@@ -184,8 +200,24 @@ export class MysqlEngine implements QueryEngine {
         const [result] = await conn.query(text, values);
         return (result as any).affectedRows ?? 0;
       },
-      commit: async () => { await conn.commit(); conn.release(); },
-      rollback: async () => { await conn.rollback(); conn.release(); },
+      commit: async () => {
+        try {
+          await conn.commit();
+        } finally {
+          release(false);
+        }
+      },
+      rollback: async () => {
+        let broken = false;
+        try {
+          await conn.rollback();
+        } catch (err) {
+          broken = true;
+          throw err;
+        } finally {
+          release(broken);
+        }
+      },
     };
   }
 }

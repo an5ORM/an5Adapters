@@ -257,14 +257,21 @@ class An5Adapter:
             conn.commit()
             return result
         except Exception:
-            conn.rollback()
+            try:
+                conn.rollback()
+            except Exception:
+                # Preserve the original exception if the connection broke before rollback.
+                pass
             raise
         finally:
             self._txn_conn = None
-            if self._dialect == DIALECT_SQLITE:
-                conn.isolation_level = None
-            else:
-                _set_autocommit(conn, True)
+            try:
+                if self._dialect == DIALECT_SQLITE:
+                    conn.isolation_level = None
+                else:
+                    _set_autocommit(conn, True)
+            except Exception:
+                pass
             if owned:
                 conn.close()
 
