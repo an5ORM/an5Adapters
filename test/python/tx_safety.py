@@ -192,6 +192,71 @@ class PythonTransactionSafetyTest(unittest.TestCase):
         finally:
             set_adapter_metadata({})
 
+    def test_postgres_create_many_skip_duplicates_batch_and_savepoint_in_transaction(self):
+        set_adapter_metadata(
+            {
+                "model_to_table": {"PgDedup": "pg_dedups"},
+                "model_fields": {
+                    "PgDedup": [
+                        {"name": "id", "sql": "VARCHAR(64)", "isId": True},
+                        {"name": "note", "sql": "TEXT"},
+                    ]
+                },
+            }
+        )
+        try:
+            seen = []
+
+            class _FakeDupError(Exception):
+                pgcode = "23505"
+
+            adapter = object.__new__(An5Adapter)
+            adapter._dialect = DIALECT_POSTGRES
+            adapter._conn = None
+            adapter._txn_conn = object()
+
+            def _execute(sql, params=None):
+                seen.append((sql, params))
+                if "ON CONFLICT DO NOTHING" in sql:
+                    return 1
+                if sql.startswith("INSERT INTO") and params and params[0] == "dup":
+                    raise _FakeDupError("duplicate key value violates unique constraint")
+                return 1
+
+            def _exec(_sql, params=None):
+                return [{"id": params[0] if params else "ok"}]
+
+            adapter.execute = _execute
+            adapter.exec = _exec
+            table = adapter.table("PgDedup")
+
+            batch_res = table.create_many(
+                [{"id": "dup", "note": "a"}, {"id": "ok", "note": "b"}],
+                skip_duplicates=True,
+            )
+            self.assertEqual(batch_res, {"count": 1})
+            self.assertIn("ON CONFLICT DO NOTHING", seen[0][0])
+
+            seen.clear()
+            mixed_res = table.create_many(
+                [{"id": "dup", "note": "a"}, {"id": "ok"}],
+                skip_duplicates=True,
+            )
+            self.assertEqual(mixed_res, {"count": 1})
+            savepoints = [sql for sql, _ in seen if "SAVEPOINT" in sql]
+            self.assertEqual(
+                savepoints,
+                [
+                    "SAVEPOINT an5_skip_dup",
+                    "ROLLBACK TO SAVEPOINT an5_skip_dup",
+                    "RELEASE SAVEPOINT an5_skip_dup",
+                    "SAVEPOINT an5_skip_dup",
+                    "RELEASE SAVEPOINT an5_skip_dup",
+                ],
+            )
+        finally:
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()

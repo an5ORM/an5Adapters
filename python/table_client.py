@@ -879,14 +879,89 @@ class AdapterTableClient(Generic[T]):
         return created
 
     def create_many(self, data: List[Any], skip_duplicates: bool = False) -> Dict:
+        if not data:
+            return {"count": 0}
+
+        id_field = self._resolve_id_field()
+        id_name = id_field["name"] if id_field else None
+        generates_id = bool(id_field and id_name and self._is_string_id_field(id_field))
+
+        has_relation_writes = False
+        prepared: List[Dict[str, Any]] = []
+        for raw_row in data:
+            norm = _normalize_write_data(self._model, raw_row)
+            row_data, rel_writes = _split_relation_writes(self._model, norm)
+            if rel_writes:
+                has_relation_writes = True
+            elif generates_id and id_name and not row_data.get(id_name):
+                row_data = {**row_data, id_name: str(uuid.uuid4())}
+            prepared.append(row_data)
+
+        first_cols = [k for k, v in prepared[0].items() if v is not None]
+        first_col_set = set(first_cols)
+        same_columns = all(
+            len([k for k, v in r.items() if v is not None]) == len(first_cols)
+            and all(k in first_col_set for k, v in r.items() if v is not None)
+            for r in prepared
+        )
+
+        # Batch homogeneous inserts (including PG/SQLite `ON CONFLICT DO NOTHING`
+        # so skipped duplicates inside a PostgreSQL transaction never cause 25P02).
+        supports_conflict = self._dialect in (DIALECT_POSTGRES, DIALECT_SQLITE)
+        if not has_relation_writes and first_cols and same_columns and (not skip_duplicates or supports_conflict):
+            max_batch_rows = max(1, min(1000, 900 // len(first_cols)))
+            ph = "%s" if self._dialect in (DIALECT_POSTGRES, DIALECT_MYSQL) else "?"
+            single_row_ph = "(" + ", ".join([ph] * len(first_cols)) + ")"
+            col_list = ", ".join(_quote(c, self._dialect) for c in first_cols)
+            conflict_clause = " ON CONFLICT DO NOTHING" if skip_duplicates else ""
+            inserted = 0
+
+            for offset in range(0, len(prepared), max_batch_rows):
+                chunk = prepared[offset : offset + max_batch_rows]
+                values: List[Any] = []
+                for row in chunk:
+                    encoded = self._encode_vector_fields(row)
+                    for col in first_cols:
+                        values.append(encoded[col])
+                sql = (
+                    f"INSERT INTO {self._table_sql} ({col_list}) VALUES "
+                    + ", ".join([single_row_ph] * len(chunk))
+                    + conflict_clause
+                )
+                affected = self._adapter.execute(sql, values)
+                inserted += int(affected or 0) if skip_duplicates else len(chunk)
+            return {"count": inserted}
+
+        use_pg_savepoint = (
+            self._dialect == DIALECT_POSTGRES
+            and bool(skip_duplicates)
+            and getattr(self._adapter, "_txn_conn", None) is not None
+        )
         count = 0
-        for row in data:
-            try:
-                self.create(row)
-                count += 1
-            except Exception as err:
-                if not skip_duplicates or not _is_duplicate_key_error(err, self._dialect):
-                    raise
+        for raw_row, prepared_row in zip(data, prepared):
+            target = raw_row if has_relation_writes else prepared_row
+            if use_pg_savepoint:
+                self._adapter.execute("SAVEPOINT an5_skip_dup")
+                try:
+                    self.create(target)
+                    self._adapter.execute("RELEASE SAVEPOINT an5_skip_dup")
+                    count += 1
+                except Exception as err:
+                    if not _is_duplicate_key_error(err, self._dialect):
+                        try:
+                            self._adapter.execute("ROLLBACK TO SAVEPOINT an5_skip_dup")
+                        except Exception:
+                            pass
+                        raise
+                    self._adapter.execute("ROLLBACK TO SAVEPOINT an5_skip_dup")
+                    self._adapter.execute("RELEASE SAVEPOINT an5_skip_dup")
+            else:
+                try:
+                    self.create(target)
+                    count += 1
+                except Exception as err:
+                    if not skip_duplicates or not _is_duplicate_key_error(err, self._dialect):
+                        raise
         return {"count": count}
 
     def update(self, where: Any, data: Any, include=None, select=None) -> Optional[T]:

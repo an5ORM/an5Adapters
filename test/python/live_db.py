@@ -380,6 +380,24 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                         raise
                 if not not_null_raised:
                     raise AssertionError(f"{label}: skip_duplicates swallowed NOT NULL violation")
+
+                # skip_duplicates inside an active PostgreSQL transaction must not abort with 25P02
+                def _tx_skip_dup(tx_adapter):
+                    tx_table = tx_adapter.table("pgParent")
+                    tx_dedup = tx_table.create_many(
+                        [
+                            {"id": "p1", "amount": Decimal("1.0000"), "occurred_at": expected_utc, "note": "dup-in-tx"},
+                            {"id": "p4", "amount": Decimal("4.5000"), "occurred_at": expected_utc, "note": "ok-in-tx"},
+                        ],
+                        skip_duplicates=True,
+                    )
+                    if tx_dedup.get("count") != 1:
+                        raise AssertionError(f"{label}: tx skip_duplicates got {tx_dedup!r}, want count=1")
+                    inserted_in_tx = tx_table.find_unique(where={"id": "p4"})
+                    if not inserted_in_tx or inserted_in_tx.get("note") != "ok-in-tx":
+                        raise AssertionError(f"{label}: post-skip_duplicates query failed inside tx: {inserted_in_tx!r}")
+
+                adapter.transaction(_tx_skip_dup)
             finally:
                 for drop_t1 in (f"DROP TABLE IF EXISTS {q_t1_child}", f"DROP TABLE IF EXISTS {q_t1_parent}"):
                     try:

@@ -229,3 +229,76 @@ test('Postgres adapter encodes VECTOR(n) writes as JSON literals and decodes ret
   await assert.rejects(() => docs.create({ data: { embedding: [1, Number.NaN, 0] } }), /finite numbers/);
   await assert.rejects(() => docs.vectorSearch({ vector: [1, Number.POSITIVE_INFINITY, 0] }), /finite numbers/);
 });
+
+test('Postgres createMany skipDuplicates batches with ON CONFLICT DO NOTHING and uses SAVEPOINT inside $transaction fallback', async () => {
+  const { An5Adapter, setAdapterMetadata } = require('../dist/index.js');
+  const seen = [];
+  const dupErr = Object.assign(new Error('duplicate key value violates unique constraint'), { code: '23505' });
+
+  const txHandle = {
+    exec: async (sql, params) => {
+      seen.push({ kind: 'exec', sql, params });
+      if (params && params.c_id === 'dup') throw dupErr;
+      if (sql.startsWith('INSERT INTO')) return [{ id: params?.c_id || 'ok' }];
+      return [];
+    },
+    executeRaw: async (sql, params) => {
+      seen.push({ kind: 'executeRaw', sql, params });
+      if (sql.includes('ON CONFLICT DO NOTHING')) return 1;
+      return 0;
+    },
+    commit: async () => {},
+    rollback: async () => {},
+  };
+
+  setAdapterMetadata({
+    modelToTable: { PgDedup: 'pg_dedups' },
+    modelFields: {
+      PgDedup: {
+        id: { ts: 'string', sql: 'VARCHAR(64)', isId: true },
+        note: { ts: 'string', sql: 'TEXT' },
+      },
+    },
+  });
+
+  try {
+    const adapter = Object.create(An5Adapter.prototype);
+    adapter.dialect = 'postgres';
+    adapter._engine = { dialect: 'postgres', vectorSupport: null, beginTransaction: async () => txHandle };
+    adapter._engineConfig = {};
+
+    await adapter.$transaction(async (tx) => {
+      // Homogeneous batch inside transaction emits ON CONFLICT DO NOTHING and avoids 25P02.
+      const batchRes = await tx.table('PgDedup').createMany({
+        data: [
+          { id: 'dup', note: 'first' },
+          { id: 'ok', note: 'second' },
+        ],
+        skipDuplicates: true,
+      });
+      assert.deepStrictEqual(batchRes, { count: 1 });
+      assert.match(seen.at(-1).sql, /^INSERT INTO "pg_dedups" \("id", "note"\) VALUES .* ON CONFLICT DO NOTHING$/);
+
+      // Heterogeneous rows inside transaction use SAVEPOINT / ROLLBACK TO SAVEPOINT / RELEASE SAVEPOINT.
+      seen.length = 0;
+      const mixedRes = await tx.table('PgDedup').createMany({
+        data: [
+          { id: 'dup', note: 'one' },
+          { id: 'ok' },
+        ],
+        skipDuplicates: true,
+      });
+      assert.deepStrictEqual(mixedRes, { count: 1 });
+      const savepointOps = seen.filter((s) => s.kind === 'executeRaw').map((s) => s.sql);
+      assert.deepStrictEqual(savepointOps, [
+        'SAVEPOINT an5_skip_dup',
+        'ROLLBACK TO SAVEPOINT an5_skip_dup',
+        'RELEASE SAVEPOINT an5_skip_dup',
+        'SAVEPOINT an5_skip_dup',
+        'RELEASE SAVEPOINT an5_skip_dup',
+      ]);
+    });
+  } finally {
+    setAdapterMetadata({});
+  }
+});

@@ -298,6 +298,20 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
       'postgres: skipDuplicates must not swallow NOT NULL violations'
     );
 
+    // skipDuplicates inside an interactive PostgreSQL transaction must not trigger 25P02 aborted state
+    await adapter.$transaction(async (tx) => {
+      const txDedup = await tx.table('pgParent').createMany({
+        data: [
+          { id: 'p1', amount: '1.0000', occurred_at: '2026-06-15T07:30:00.000Z', note: 'dup-in-tx' },
+          { id: 'p4', amount: '4.5000', occurred_at: '2026-06-15T07:30:00.000Z', note: 'ok-in-tx' },
+        ],
+        skipDuplicates: true,
+      });
+      assert.deepStrictEqual(txDedup, { count: 1 }, 'postgres: tx createMany skipDuplicates count');
+      const createdInTx = await tx.table('pgParent').findUnique({ where: { id: 'p4' } });
+      assert.ok(createdInTx && createdInTx.note === 'ok-in-tx', 'postgres: subsequent tx query succeeded after skipped duplicate');
+    });
+
     // Concurrent transactions over pg.Pool (isolation + clean release)
     const concurrentIds = ['pc1', 'pc2', 'pc3', 'pc4'];
     await Promise.all(concurrentIds.map((id, idx) => adapter.$transaction(async (tx) => {

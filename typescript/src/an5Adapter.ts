@@ -1356,46 +1356,91 @@ export class AdapterTableClient<T = any> {
   async createMany(args: { data: Partial<T>[]; skipDuplicates?: boolean }): Promise<{ count: number }> {
     if (args.data.length === 0) return { count: 0 };
 
-    const firstRow = args.data[0];
-    if (firstRow === undefined) return { count: 0 };
-    const firstCols = Object.keys(firstRow).filter(k => (firstRow as any)[k] !== undefined);
-
-    const sameColumns = args.data.every(row => {
-      const cols = Object.keys(row).filter(k => (row as any)[k] !== undefined);
-      return cols.length === firstCols.length && firstCols.every(col => cols.includes(col));
-    });
-
+    const modelRelations = getRelationsForModel(this.modelName);
     const fields = getFieldsForModel(this.modelName);
     const idFieldName = resolveIdField(fields);
     const generatesId = isAutoStringIdField(fields, idFieldName);
-    const needsGeneratedId = Boolean(idFieldName && generatesId && args.data.some(row => !(row as any)[idFieldName]));
 
-    // Rows needing generated IDs follow create's default handling.
-    if (firstCols.length > 0 && sameColumns && !needsGeneratedId && !args.skipDuplicates) {
-      const params: Record<string, any> = {};
-      const rowPlaceholders: string[] = [];
+    let hasRelationWrites = false;
+    const preparedRows = args.data.map((row) => {
+      const copy: Record<string, any> = { ...(row as any) };
+      for (const key of Object.keys(copy)) {
+        const val = copy[key];
+        if (modelRelations[key] && typeof val === 'object' && val !== null && !(val instanceof Date)) {
+          hasRelationWrites = true;
+          break;
+        }
+      }
+      if (!hasRelationWrites && idFieldName && generatesId && !copy[idFieldName]) {
+        copy[idFieldName] = generateUUID();
+      }
+      return copy;
+    });
 
-      for (let r = 0; r < args.data.length; r++) {
-        const row = args.data[r] as any;
-        const encoded = this.encodeVectorFields(row);
-        const vals = firstCols.map(col => {
-          const p = `r${r}_${col}`;
-          params[p] = encoded[col] ?? null;
-          return `@${p}`;
-        });
-        rowPlaceholders.push(`(${vals.join(', ')})`);
+    const firstRow = preparedRows[0];
+    if (firstRow === undefined) return { count: 0 };
+    const firstCols = Object.keys(firstRow).filter(k => firstRow[k] !== undefined);
+    const sameColumns = preparedRows.every(row => {
+      const cols = Object.keys(row).filter(k => row[k] !== undefined);
+      return cols.length === firstCols.length && firstCols.every(col => cols.includes(col));
+    });
+
+    const hasExecuteRaw = typeof (this.adapter as any)._executeRaw === 'function';
+    const supportsConflictDoNothing = hasExecuteRaw && (this.dialect === 'postgres' || this.dialect === 'sqlite');
+
+    // Batch homogeneous inserts (including PG/SQLite `ON CONFLICT DO NOTHING` so
+    // duplicate skips inside a PostgreSQL transaction never abort with 25P02).
+    if (!hasRelationWrites && firstCols.length > 0 && sameColumns && hasExecuteRaw && (!args.skipDuplicates || supportsConflictDoNothing)) {
+      const maxBatchRows = Math.max(1, Math.floor(900 / firstCols.length));
+      const conflictClause = args.skipDuplicates ? ' ON CONFLICT DO NOTHING' : '';
+      const quotedCols = firstCols.map(c => quote(c, this.dialect)).join(', ');
+      let inserted = 0;
+
+      for (let offset = 0; offset < preparedRows.length; offset += maxBatchRows) {
+        const chunk = preparedRows.slice(offset, offset + maxBatchRows);
+        const params: Record<string, any> = {};
+        const rowPlaceholders: string[] = [];
+
+        for (let r = 0; r < chunk.length; r++) {
+          const encoded = this.encodeVectorFields(chunk[r]!);
+          const vals = firstCols.map(col => {
+            const p = bindParam(params, `r${r}_${sanitizeParamName(col)}`, encoded[col] ?? null);
+            return `@${p}`;
+          });
+          rowPlaceholders.push(`(${vals.join(', ')})`);
+        }
+
+        const query = `INSERT INTO ${this.tableName} (${quotedCols}) VALUES ${rowPlaceholders.join(', ')}${conflictClause}`;
+        const rowCount = await this.doExecuteRaw(query, params);
+        inserted += args.skipDuplicates ? Number(rowCount ?? 0) : chunk.length;
       }
 
-      const query = `INSERT INTO ${this.tableName} (${firstCols.map(c => quote(c, this.dialect)).join(', ')}) VALUES ${rowPlaceholders.join(', ')}`;
-      await this.doExecuteRaw(query, params);
-      return { count: args.data.length };
+      return { count: inserted };
     }
 
-    // Row-by-row fallback
+    // Row-by-row fallback (use SAVEPOINT inside active PG transactions to avoid 25P02)
+    const usePostgresSavepoint =
+      this.dialect === 'postgres' && args.skipDuplicates === true && this.adapter instanceof An5AdapterTx;
     let count = 0;
-    for (const row of args.data) {
-      try { await this.create({ data: row }); count++; }
-      catch (e) { if (!args.skipDuplicates || !isDuplicateKeyError(e, this.dialect)) throw e; }
+    for (const row of preparedRows) {
+      if (usePostgresSavepoint) {
+        await this.doExecuteRaw('SAVEPOINT an5_skip_dup');
+        try {
+          await this.create({ data: row });
+          await this.doExecuteRaw('RELEASE SAVEPOINT an5_skip_dup');
+          count++;
+        } catch (e) {
+          if (!isDuplicateKeyError(e, this.dialect)) {
+            await this.doExecuteRaw('ROLLBACK TO SAVEPOINT an5_skip_dup').catch(() => undefined);
+            throw e;
+          }
+          await this.doExecuteRaw('ROLLBACK TO SAVEPOINT an5_skip_dup');
+          await this.doExecuteRaw('RELEASE SAVEPOINT an5_skip_dup');
+        }
+      } else {
+        try { await this.create({ data: row }); count++; }
+        catch (e) { if (!args.skipDuplicates || !isDuplicateKeyError(e, this.dialect)) throw e; }
+      }
     }
     return { count };
   }
