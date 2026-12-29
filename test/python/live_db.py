@@ -173,6 +173,13 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
             if getattr(err, "code", None) != "P2025":
                 raise AssertionError(f"{label}: expected P2025 error code, got {err!r}")
 
+        cursor_fwd = users.find_many(where={"score": {"gte": 10}}, order_by={"id": "asc"}, cursor={"id": "u1"}, skip=1, take=2)
+        if [r["id"] for r in cursor_fwd] != ["u2", "u3"]:
+            raise AssertionError(f"{label}: unexpected forward cursor rows {cursor_fwd!r}")
+        cursor_bwd = users.find_many(order_by={"id": "asc"}, cursor={"id": "u3"}, skip=1, take=-1)
+        if [r["id"] for r in cursor_bwd] != ["u2"]:
+            raise AssertionError(f"{label}: unexpected backward cursor rows {cursor_bwd!r}")
+
         # 4b. Portable raw SQL placeholders across live SQLite, PostgreSQL, MySQL, and MSSQL.
         raw_q = adapter.query_raw(
             f"SELECT {q('id')}, {q('name')} FROM {q_users} WHERE {q('score')} >= ? AND {q('name')} LIKE '%i%' ORDER BY {q('name')} ASC",

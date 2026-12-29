@@ -88,6 +88,7 @@ import {
   buildHaving,
   buildOrderBy,
   normalizeAggregateFields,
+  normalizeCursorPagination,
   normalizeDistinctFields,
   normalizeOmitFields,
   parseWhere,
@@ -831,15 +832,15 @@ export class ViewClient<T = any> {
   public get dialect(): Dialect { return this.tableClient.dialect; }
   public get tableName(): string { return this.tableClient.tableName; }
 
-  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T[]> {
+  async findMany(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; take?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T[]> {
     return this.tableClient.findMany(args);
   }
 
-  async findFirst(args?: { where?: any; orderBy?: any; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T | null> {
+  async findFirst(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T | null> {
     return this.tableClient.findFirst(args);
   }
 
-  async findFirstOrThrow(args?: { where?: any; orderBy?: any; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T> {
+  async findFirstOrThrow(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T> {
     return this.tableClient.findFirstOrThrow(args);
   }
 
@@ -1178,12 +1179,23 @@ export class AdapterTableClient<T = any> {
     return query;
   }
 
-  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T[]> {
+  async findMany(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; take?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T[]> {
     const params: Record<string, any> = {};
     const fields = getFieldsForModel(this.modelName);
     const distinctCols = normalizeDistinctFields(args?.distinct, this.modelName, fields);
     const omittedCols = normalizeOmitFields(args?.omit, this.modelName, fields, args?.select);
     const whereCtx = this.whereContext();
+    const cursorMeta = args?.cursor !== undefined && args?.cursor !== null
+      ? normalizeCursorPagination(args.cursor, args?.skip, args?.take)
+      : null;
+
+    let anchorPred = '';
+    if (cursorMeta) {
+      anchorPred = parseWhere(this.modelName, args?.cursor, params, this.dialect, 'cur_', whereCtx);
+      if (!anchorPred) {
+        throw new Error('cursor must be a non-empty filter object');
+      }
+    }
     const whereSql = parseWhere(this.modelName, args?.where, params, this.dialect, '', whereCtx);
     const orderSql = buildOrderBy(args?.orderBy, this.dialect);
     const take = args?.take;
@@ -1208,8 +1220,52 @@ export class AdapterTableClient<T = any> {
       }
     }
 
-    let query: string;
-    if (distinctCols.length > 0) {
+    let query = '';
+    if (cursorMeta) {
+      if (cursorMeta.hasTake && cursorMeta.take === 0) {
+        return [];
+      }
+      let effectiveOrderSql = orderSql;
+      if (!effectiveOrderSql) {
+        const defaultCol = resolveIdField(fields) || Object.keys(fields)[0] || Object.keys(args?.cursor || {})[0] || 'id';
+        effectiveOrderSql = `ORDER BY ${quote(defaultCol, this.dialect)} ASC`;
+      }
+      const ordCol = quote('__an5_c_ord', this.dialect);
+      const posCol = quote('__an5_c_pos', this.dialect);
+      const ordAlias = quote('__an5_c_src', this.dialect);
+      const winAlias = quote('__an5_c_win', this.dialect);
+
+      let cursorSource = `${this.tableName}${this.nolock}`;
+      let cursorSourceWhere = whereSql ? ` WHERE ${whereSql}` : '';
+      if (distinctCols.length > 0) {
+        const rnCol = quote('__an5_rn', this.dialect);
+        const partitionBy = distinctCols.map(c => quote(c, this.dialect)).join(', ');
+        const windowOrder = ` ${effectiveOrderSql}`;
+        const distinctInner = `SELECT *, ROW_NUMBER() OVER (PARTITION BY ${partitionBy}${windowOrder}) AS ${rnCol} FROM ${this.tableName}${this.nolock}${whereSql ? ` WHERE ${whereSql}` : ''}`;
+        const distinctAlias = quote('__an5_distinct', this.dialect);
+        cursorSource = `(${distinctInner}) AS ${distinctAlias}`;
+        cursorSourceWhere = ` WHERE ${rnCol} = 1`;
+      }
+
+      const orderedSub = `SELECT *, ROW_NUMBER() OVER (${effectiveOrderSql}) AS ${ordCol} FROM ${cursorSource}${cursorSourceWhere}`;
+      const windowedSub = `SELECT *, MIN(CASE WHEN ${anchorPred} THEN ${ordCol} END) OVER () AS ${posCol} FROM (${orderedSub}) AS ${ordAlias}`;
+      let rangeSql: string;
+      if (cursorMeta.isBackward) {
+        const upperExpr = cursorMeta.skip > 0 ? `${posCol} - ${cursorMeta.skip}` : posCol;
+        const lowerOffset = cursorMeta.skip + cursorMeta.absTake - 1;
+        const lowerExpr = lowerOffset > 0 ? `${posCol} - ${lowerOffset}` : posCol;
+        rangeSql = `${ordCol} >= ${lowerExpr} AND ${ordCol} <= ${upperExpr}`;
+      } else if (cursorMeta.hasTake) {
+        const lowerExpr = cursorMeta.skip > 0 ? `${posCol} + ${cursorMeta.skip}` : posCol;
+        const upperOffset = cursorMeta.skip + cursorMeta.absTake;
+        const upperExpr = upperOffset > 0 ? `${posCol} + ${upperOffset}` : posCol;
+        rangeSql = `${ordCol} >= ${lowerExpr} AND ${ordCol} < ${upperExpr}`;
+      } else {
+        const lowerExpr = cursorMeta.skip > 0 ? `${posCol} + ${cursorMeta.skip}` : posCol;
+        rangeSql = `${ordCol} >= ${lowerExpr}`;
+      }
+      query = `SELECT ${cols} FROM (${windowedSub}) AS ${winAlias} WHERE ${posCol} IS NOT NULL AND ${rangeSql} ORDER BY ${ordCol} ASC`;
+    } else if (distinctCols.length > 0) {
       const rnCol = quote('__an5_rn', this.dialect);
       const partitionBy = distinctCols.map(c => quote(c, this.dialect)).join(', ');
       const windowOrder = orderSql ? ` ${orderSql}` : (this.dialect === 'mssql' ? ' ORDER BY (SELECT NULL)' : '');
@@ -1221,10 +1277,11 @@ export class AdapterTableClient<T = any> {
     }
 
     let rawRows = await this.doExec<T>(query, params);
-    if (distinctCols.length > 0 && cols === '*') {
+    if (distinctCols.length > 0 || cursorMeta) {
       rawRows = rawRows.map((row: any) => {
-        if (!row || typeof row !== 'object' || !('__an5_rn' in row)) return row;
-        const { __an5_rn, ...rest } = row;
+        if (!row || typeof row !== 'object') return row;
+        if (!('__an5_rn' in row) && !('__an5_c_ord' in row) && !('__an5_c_pos' in row)) return row;
+        const { __an5_rn, __an5_c_ord, __an5_c_pos, ...rest } = row;
         return rest as T;
       });
     }
@@ -1246,12 +1303,12 @@ export class AdapterTableClient<T = any> {
     return rows;
   }
 
-  async findFirst(args?: { where?: any; orderBy?: any; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T | null> {
+  async findFirst(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T | null> {
     const rows = await this.findMany({ ...args, take: 1 });
     return rows[0] ?? null;
   }
 
-  async findFirstOrThrow(args?: { where?: any; orderBy?: any; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T> {
+  async findFirstOrThrow(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T> {
     const row = await this.findFirst(args);
     if (row === null) {
       throw new An5NotFoundError(`No ${this.modelName} record found`, this.modelName);

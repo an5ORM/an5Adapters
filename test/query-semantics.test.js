@@ -1767,6 +1767,60 @@ nodeTest('SheetsTableClient expands headers, computes typed aggregate(), bounds 
       () => sheetOmitClient.findUniqueOrThrow({ where: { id: 'missing' } }),
       (err) => err instanceof An5NotFoundError && err.code === 'P2025' && err.modelName === 'OmitSheet',
     );
+
+    // 9. cursor pagination (forward, backward negative take, missing cursor, and validation) on SQLite & Sheets
+    const sqliteForwardCursor = await sqliteDb.table('items').findMany({
+      orderBy: [{ rank: 'asc' }, { id: 'asc' }],
+      cursor: { id: '3' },
+      skip: 1,
+      take: 2,
+      omit: { tag: true },
+    });
+    assert.deepEqual(sqliteForwardCursor, [
+      { id: '5', grp: null, rank: 25 },
+      { id: '2', grp: 'a', rank: 30 },
+    ]);
+    const sqliteBackwardCursor = await sqliteDb.table('items').findMany({
+      orderBy: [{ rank: 'asc' }, { id: 'asc' }],
+      cursor: { id: '5' },
+      skip: 1,
+      take: -2,
+    });
+    assert.deepEqual(sqliteBackwardCursor.map((r) => r.id), ['1', '3']);
+    assert.deepEqual(
+      await sqliteDb.table('items').findMany({ cursor: { id: 'missing' }, take: 2 }),
+      [],
+    );
+
+    const sheetCursorRows = [
+      ['id', 'score'],
+      ['a', '10'],
+      ['b', '20'],
+      ['c', '30'],
+      ['d', '40'],
+    ];
+    const sheetCursorClient = new SheetsTableClient({
+      config: { spreadsheetId: 'cursor-sheet' },
+      getSheets: async () => ({
+        spreadsheets: { values: { get: async () => ({ data: { values: sheetCursorRows } }) } },
+      }),
+    }, 'CursorSheet');
+    const sheetFwd = await sheetCursorClient.findMany({
+      orderBy: { id: 'asc' },
+      cursor: { id: 'b' },
+      skip: 1,
+      take: 2,
+    });
+    assert.deepEqual(sheetFwd.map((r) => r.id), ['c', 'd']);
+    const sheetBwd = await sheetCursorClient.findMany({
+      orderBy: { id: 'asc' },
+      cursor: { id: 'd' },
+      skip: 1,
+      take: -2,
+    });
+    assert.deepEqual(sheetBwd.map((r) => r.id), ['b', 'c']);
+    assert.deepEqual(await sheetCursorClient.findMany({ cursor: { id: 'nope' }, take: 2 }), []);
+    await assert.rejects(() => sheetCursorClient.findMany({ cursor: {} }), /non-empty filter/);
   } finally {
     await sqliteDb.$disconnect();
   }

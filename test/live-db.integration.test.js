@@ -166,6 +166,26 @@ async function runDialect(target) {
       `${dialect}: findFirstOrThrow throws P2025`,
     );
 
+    const cursorForward = await table.findMany({
+      orderBy: { id: 'asc' },
+      cursor: { id: 'i1' },
+      skip: 1,
+      take: 2,
+    });
+    assert.deepStrictEqual(cursorForward.map((r) => r.id), ['i2', 'i3'], `${dialect}: forward cursor pagination`);
+    const cursorBackward = await table.findMany({
+      orderBy: { id: 'asc' },
+      cursor: { id: 'i3' },
+      skip: 1,
+      take: -1,
+    });
+    assert.deepStrictEqual(cursorBackward.map((r) => r.id), ['i2'], `${dialect}: backward cursor pagination`);
+    assert.deepStrictEqual(
+      await table.findMany({ cursor: { id: 'missing-cursor' }, take: 2 }),
+      [],
+      `${dialect}: missing cursor returns empty array`,
+    );
+
     await assert.rejects(
       () => adapter.$transaction(async (tx) => {
         await tx.table('liveItem').updateMany({ where: { id: 'i1' }, data: { score: { set: 999 } } });

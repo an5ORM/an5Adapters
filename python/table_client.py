@@ -7,12 +7,12 @@ import re
 import uuid
 from typing import Any, Dict, Generic, List, Optional, TypeVar
 try:
-    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from .base.sql import _normalize_dataclass_dict, _sanitize_param_name
     from .base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from .base.vector_providers import VectorProviderError
 except ImportError:
-    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from base.sql import _normalize_dataclass_dict, _sanitize_param_name
     from base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from base.vector_providers import VectorProviderError
@@ -120,7 +120,7 @@ def _is_find_args_dataclass(obj: Any) -> bool:
     if not is_dataclass(obj) or isinstance(obj, type):
         return False
     names = {f.name for f in dc_fields(obj)}
-    return "where" in names and names.issubset({"where", "order_by", "take", "skip", "distinct", "select", "omit", "include"})
+    return "where" in names and names.issubset({"where", "order_by", "cursor", "take", "skip", "distinct", "select", "omit", "include"})
 
 
 def _is_group_by_args_dataclass(obj: Any) -> bool:
@@ -848,12 +848,14 @@ class AdapterTableClient(Generic[T]):
             }
         return fields
 
-    def find_many(self, where=None, order_by=None, skip: int = 0, take: Optional[int] = None, select=None, include=None, distinct=None, omit=None) -> List[T]:
+    def find_many(self, where=None, order_by=None, skip: int = 0, take: Optional[int] = None, select=None, include=None, distinct=None, omit=None, cursor=None) -> List[T]:
         if _is_find_args_dataclass(where):
             args = where
             where = args.where
             if order_by is None:
                 order_by = getattr(args, "order_by", None)
+            if cursor is None:
+                cursor = getattr(args, "cursor", None)
             if skip == 0 and getattr(args, "skip", 0):
                 skip = args.skip
             if take is None:
@@ -871,8 +873,15 @@ class AdapterTableClient(Generic[T]):
         select = _resolve_select(self._model, select)
         omitted_cols = normalize_omit_fields(omit, self._model, select)
         include = _resolve_include(self._model, include)
+        cursor_meta = normalize_cursor_pagination(cursor, skip, take) if cursor is not None else None
 
         params: Dict = {}
+        anchor_pred = ""
+        if cursor_meta:
+            anchor_pred = _parse_where(self._model, cursor, params, self._dialect, prefix="cur_")
+            if not anchor_pred:
+                raise ValueError("cursor must be a non-empty filter mapping or dataclass")
+
         where_sql = _parse_where(self._model, where, params, self._dialect)
         order_sql = _build_order_by(order_by, self._dialect, model_name=self._model)
 
@@ -892,7 +901,47 @@ class AdapterTableClient(Generic[T]):
             if keep_cols:
                 col_expr = ", ".join(_quote(c, self._dialect) for c in keep_cols)
 
-        if distinct_cols:
+        if cursor_meta and cursor_meta["has_take"] and cursor_meta["take"] == 0:
+            return []
+
+        if cursor_meta:
+            effective_order_sql = order_sql
+            if not effective_order_sql:
+                default_col = self._primary_key()
+                effective_order_sql = f"ORDER BY {_quote(default_col, self._dialect)} ASC"
+            ord_col = _quote("__an5_c_ord", self._dialect)
+            pos_col = _quote("__an5_c_pos", self._dialect)
+            ord_alias = _quote("__an5_c_src", self._dialect)
+            win_alias = _quote("__an5_c_win", self._dialect)
+
+            cursor_source = f"{self._table_sql}{self._nolock}"
+            cursor_source_where = f" WHERE {where_sql}" if where_sql else ""
+            if distinct_cols:
+                rn_col = _quote("__an5_rn", self._dialect)
+                partition_by = ", ".join(_quote(c, self._dialect) for c in distinct_cols)
+                distinct_inner = f"SELECT *, ROW_NUMBER() OVER (PARTITION BY {partition_by} {effective_order_sql}) AS {rn_col} FROM {self._table_sql}{self._nolock}{cursor_source_where}"
+                distinct_alias = _quote("__an5_distinct", self._dialect)
+                cursor_source = f"({distinct_inner}) AS {distinct_alias}"
+                cursor_source_where = f" WHERE {rn_col} = 1"
+
+            ordered_sub = f"SELECT *, ROW_NUMBER() OVER ({effective_order_sql}) AS {ord_col} FROM {cursor_source}{cursor_source_where}"
+            windowed_sub = f"SELECT *, MIN(CASE WHEN {anchor_pred} THEN {ord_col} END) OVER () AS {pos_col} FROM ({ordered_sub}) AS {ord_alias}"
+            skip_val = cursor_meta["skip"]
+            if cursor_meta["is_backward"]:
+                upper_expr = f"{pos_col} - {skip_val}" if skip_val > 0 else pos_col
+                lower_offset = skip_val + cursor_meta["abs_take"] - 1
+                lower_expr = f"{pos_col} - {lower_offset}" if lower_offset > 0 else pos_col
+                range_sql = f"{ord_col} >= {lower_expr} AND {ord_col} <= {upper_expr}"
+            elif cursor_meta["has_take"]:
+                lower_expr = f"{pos_col} + {skip_val}" if skip_val > 0 else pos_col
+                upper_offset = skip_val + cursor_meta["abs_take"]
+                upper_expr = f"{pos_col} + {upper_offset}" if upper_offset > 0 else pos_col
+                range_sql = f"{ord_col} >= {lower_expr} AND {ord_col} < {upper_expr}"
+            else:
+                lower_expr = f"{pos_col} + {skip_val}" if skip_val > 0 else pos_col
+                range_sql = f"{ord_col} >= {lower_expr}"
+            query = f"SELECT {col_expr} FROM ({windowed_sub}) AS {win_alias} WHERE {pos_col} IS NOT NULL AND {range_sql} ORDER BY {ord_col} ASC"
+        elif distinct_cols:
             rn_col = _quote("__an5_rn", self._dialect)
             partition_by = ", ".join(_quote(c, self._dialect) for c in distinct_cols)
             window_order = f" {order_sql}" if order_sql else (" ORDER BY (SELECT NULL)" if self._dialect == DIALECT_MSSQL else "")
@@ -911,12 +960,13 @@ class AdapterTableClient(Generic[T]):
                 query += f" {order_sql}"
             query += self._pagination(take, skip, order_sql)
 
-        if take is not None and _to_non_negative_int(take) == 0:
+        if not cursor_meta and take is not None and _to_non_negative_int(take) == 0:
             rows = []
         else:
             raw_rows = self._adapter.exec(query, list(params.values()))
-            if distinct_cols and col_expr == "*":
-                raw_rows = [{k: v for k, v in r.items() if k != "__an5_rn"} for r in raw_rows]
+            if distinct_cols or cursor_meta:
+                internal_cols = {"__an5_rn", "__an5_c_ord", "__an5_c_pos"}
+                raw_rows = [{k: v for k, v in r.items() if k not in internal_cols} for r in raw_rows]
             rows = self._decode_vector_fields(raw_rows)
 
         if include:
@@ -929,12 +979,16 @@ class AdapterTableClient(Generic[T]):
             rows = [_omit_fields(r, omitted_cols) for r in rows]
         return rows
 
-    def find_first(self, where=None, order_by=None, select=None, include=None, distinct=None, omit=None) -> Optional[T]:
+    def find_first(self, where=None, order_by=None, select=None, include=None, distinct=None, omit=None, cursor=None, skip: int = 0) -> Optional[T]:
         if _is_find_args_dataclass(where):
             args = where
             where = args.where
             if order_by is None:
                 order_by = getattr(args, "order_by", None)
+            if cursor is None:
+                cursor = getattr(args, "cursor", None)
+            if skip == 0 and getattr(args, "skip", 0):
+                skip = args.skip
             if select is None:
                 select = getattr(args, "select", None)
             if include is None:
@@ -943,11 +997,11 @@ class AdapterTableClient(Generic[T]):
                 distinct = getattr(args, "distinct", None)
             if omit is None:
                 omit = getattr(args, "omit", None)
-        rows = self.find_many(where=where, order_by=order_by, take=1, select=select, include=include, distinct=distinct, omit=omit)
+        rows = self.find_many(where=where, order_by=order_by, skip=skip, take=1, select=select, include=include, distinct=distinct, omit=omit, cursor=cursor)
         return rows[0] if rows else None
 
-    def find_first_or_throw(self, where=None, order_by=None, select=None, include=None, distinct=None, omit=None) -> T:
-        row = self.find_first(where=where, order_by=order_by, select=select, include=include, distinct=distinct, omit=omit)
+    def find_first_or_throw(self, where=None, order_by=None, select=None, include=None, distinct=None, omit=None, cursor=None, skip: int = 0) -> T:
+        row = self.find_first(where=where, order_by=order_by, select=select, include=include, distinct=distinct, omit=omit, cursor=cursor, skip=skip)
         if row is None:
             raise An5NotFoundError(model_name=self._model)
         return row

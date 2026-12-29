@@ -113,6 +113,7 @@ class UserOmit:
 class UserFindManyArgs:
     where: Optional[UserWhereInput] = None
     order_by: Optional[UserOrderByInput] = None
+    cursor: Optional[UserWhereInput] = None
     take: Optional[int] = None
     skip: int = 0
     distinct: Optional[Any] = None
@@ -125,6 +126,8 @@ class UserFindManyArgs:
 class UserFindFirstArgs:
     where: Optional[UserWhereInput] = None
     order_by: Optional[UserOrderByInput] = None
+    cursor: Optional[UserWhereInput] = None
+    skip: int = 0
     distinct: Optional[Any] = None
     select: Optional[Any] = None
     omit: Optional[Union[UserOmit, Dict[str, Any]]] = None
@@ -865,6 +868,35 @@ class QuerySemantics(unittest.TestCase):
             self.assertEqual(missing_ctx.exception.model_name, "user")
             with self.assertRaises(An5NotFoundError):
                 db.view("user").find_first_or_throw(where={"id": "missing"})
+
+            # cursor pagination (forward, backward negative take, missing cursor, and validation)
+            cursor_fwd = db.user.find_many(
+                UserFindManyArgs(
+                    order_by=UserOrderByInput(score="asc"),
+                    cursor=UserWhereInput(id="u1"),
+                    skip=1,
+                    take=2,
+                    omit=UserOmit(is_active=True),
+                )
+            )
+            self.assertEqual([r["id"] for r in cursor_fwd], ["u3", "u2"])
+            self.assertNotIn("isActive", cursor_fwd[0])
+
+            cursor_bwd = db.user.find_many(
+                order_by={"score": "asc"},
+                cursor={"id": "u4"},
+                skip=1,
+                take=-2,
+            )
+            self.assertEqual([r["id"] for r in cursor_bwd], ["u3", "u2"])
+            self.assertEqual(db.user.find_many(cursor={"id": "no-such-user"}, take=2), [])
+            self.assertEqual(db.user.find_many(cursor={"id": "u1"}, take=0), [])
+            with self.assertRaises(ValueError):
+                db.user.find_many(cursor={})
+            with self.assertRaises(ValueError):
+                db.user.find_many(cursor={"bogus_col": "x"})
+            with self.assertRaises(ValueError):
+                db.user.find_many(cursor={"id": "u1"}, skip=-1)
         finally:
             db.close()
             set_adapter_metadata({})

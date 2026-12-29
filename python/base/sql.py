@@ -598,6 +598,28 @@ class An5NotFoundError(LookupError):
         self.meta = {"modelName": model_name} if model_name else {}
 
 
+def normalize_cursor_pagination(cursor: Any, skip: Any = 0, take: Any = None) -> Dict[str, Any]:
+    """Validates cursor, skip, and integer take (including negative backward take with cursor)."""
+    has_cursor = cursor is not None
+    if isinstance(skip, bool) or (skip is not None and (not isinstance(skip, int) or skip < 0)):
+        raise ValueError("skip must be a non-negative integer")
+    parsed_skip = int(skip or 0)
+
+    has_take = take is not None
+    if has_take and (isinstance(take, bool) or not isinstance(take, int)):
+        raise ValueError("take must be an integer")
+    parsed_take = int(take) if has_take else 0
+
+    return {
+        "has_cursor": has_cursor,
+        "skip": parsed_skip,
+        "has_take": has_take,
+        "take": parsed_take,
+        "is_backward": has_take and parsed_take < 0,
+        "abs_take": abs(parsed_take) if has_take else 0,
+    }
+
+
 # ─── Table name resolution ─────────────────────────────────────────────────────────
 
 def _resolve_table(model_name: str) -> str:

@@ -974,3 +974,46 @@ export class An5NotFoundError extends Error {
     }
   }
 }
+
+export interface NormalizedCursorOptions {
+  hasCursor: boolean;
+  skip: number;
+  hasTake: boolean;
+  take: number;
+  isBackward: boolean;
+  absTake: number;
+}
+
+/** Validates `cursor`, `skip`, and integer `take` (supporting negative backward `take` when `cursor` is provided). */
+export function normalizeCursorPagination(
+  cursor: unknown,
+  skip: unknown,
+  take: unknown,
+): NormalizedCursorOptions {
+  const hasCursor = cursor !== undefined && cursor !== null;
+  let parsedSkip = 0;
+  if (skip !== undefined && skip !== null) {
+    if (typeof skip !== 'number' || !Number.isInteger(skip) || skip < 0) {
+      throw new Error('skip must be a non-negative integer');
+    }
+    parsedSkip = skip;
+  }
+
+  const hasTake = take !== undefined && take !== null;
+  let parsedTake = 0;
+  if (hasTake) {
+    if (typeof take !== 'number' || !Number.isInteger(take)) {
+      throw new Error('take must be an integer');
+    }
+    parsedTake = take;
+  }
+
+  return {
+    hasCursor,
+    skip: parsedSkip,
+    hasTake,
+    take: parsedTake,
+    isBackward: hasTake && parsedTake < 0,
+    absTake: hasTake ? Math.abs(parsedTake) : 0,
+  };
+}

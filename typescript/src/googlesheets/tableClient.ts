@@ -1,7 +1,7 @@
 import { generateUUID } from '../base/uuid';
 import { getFieldsForModel, getRelationsForModel, resolveIdField, resolveRelationKeys } from '../base/metadata';
 import { collectIncludeKeys, hasRelationSelection, joinKeyToken, omitFields, projectFields, resolveIncludes } from '../base/relations';
-import { An5NotFoundError, normalizeAggregateFields, normalizeDistinctFields, normalizeOmitFields, resolveCountFieldTargets } from '../base/sql';
+import { An5NotFoundError, normalizeAggregateFields, normalizeCursorPagination, normalizeDistinctFields, normalizeOmitFields, resolveCountFieldTargets } from '../base/sql';
 import { normalizeMaxDistance } from '../sqlite/vector';
 import type { An5SheetsAdapter } from './adapter';
 import {
@@ -14,6 +14,7 @@ import {
   hasNonEmptyWhere,
   isPlainObject,
   matchHaving,
+  matchWhere,
   resolveSheetName,
   sortRows,
 } from './helpers';
@@ -314,14 +315,40 @@ export class SheetsTableClient<T = any> {
 
   // ── CRUD ────────────────────────────────────────────────────────────────────
 
-  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; include?: any; select?: any; omit?: any; distinct?: string | string[] }): Promise<T[]> {
+  async findMany(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; take?: number; include?: any; select?: any; omit?: any; distinct?: string | string[] }): Promise<T[]> {
     const distinctCols = normalizeDistinctFields(args?.distinct, this.modelName, this.fields);
     normalizeOmitFields(args?.omit, this.modelName, this.fields, args?.select);
+    const cursor = args?.cursor;
+    const hasCursor = cursor !== undefined && cursor !== null;
+    const cursorMeta = hasCursor ? normalizeCursorPagination(cursor, args?.skip, args?.take) : null;
+    if (cursorMeta) {
+      if (!isPlainObject(cursor) || Object.entries(cursor).every(([, v]) => v === undefined)) {
+        throw new Error('cursor must be a non-empty filter object');
+      }
+      const fieldKeys = Object.keys(this.fields);
+      if (fieldKeys.length > 0) {
+        for (const [k, v] of Object.entries(cursor)) {
+          if (v === undefined) continue;
+          if (fieldKeys.includes(k)) continue;
+          if (k.includes('_') && isPlainObject(v)) {
+            const subKeys = Object.keys(v).filter(sk => (v as any)[sk] !== undefined);
+            if (subKeys.length > 0 && subKeys.every(sk => fieldKeys.includes(sk))) continue;
+          }
+          throw new Error(`Unknown cursor field '${k}' on model '${this.modelName}'`);
+        }
+      }
+    }
+
     const { headers, rows } = await this.readAllRows();
     if (headers.length === 0) return [];
+    if (cursorMeta && cursorMeta.hasTake && cursorMeta.take === 0) return [];
 
     let filtered = await this.filterRows(rows, args?.where);
-    const orderSql = buildOrderBy(args?.orderBy);
+    let orderSql = buildOrderBy(args?.orderBy);
+    if (!orderSql && cursorMeta) {
+      const idCol = resolveIdField(this.fields) || Object.keys(this.fields)[0] || headers[0] || 'id';
+      orderSql = `${idCol} ASC`;
+    }
     if (orderSql) filtered = sortRows(filtered, orderSql);
 
     if (distinctCols.length > 0) {
@@ -334,26 +361,43 @@ export class SheetsTableClient<T = any> {
       });
     }
 
-    const skip = typeof args?.skip === 'number' && Number.isFinite(args.skip) && args.skip >= 0
-      ? Math.floor(args.skip)
-      : 0;
-    if (args?.take !== undefined && args?.take !== null) {
-      const take = Math.max(0, Math.floor(Number(args.take)));
-      filtered = filtered.slice(skip, skip + take);
-    } else if (skip > 0) {
-      filtered = filtered.slice(skip);
+    if (cursorMeta) {
+      const pos = filtered.findIndex(row => {
+        const { __row, ...clean } = row;
+        return matchWhere(clean, cursor);
+      });
+      if (pos === -1) {
+        filtered = [];
+      } else if (cursorMeta.isBackward) {
+        const end = Math.max(0, pos + 1 - cursorMeta.skip);
+        const start = Math.max(0, end - cursorMeta.absTake);
+        filtered = filtered.slice(start, end);
+      } else {
+        const start = pos + cursorMeta.skip;
+        filtered = cursorMeta.hasTake ? filtered.slice(start, start + cursorMeta.take) : filtered.slice(start);
+      }
+    } else {
+      const skip = typeof args?.skip === 'number' && Number.isFinite(args.skip) && args.skip >= 0
+        ? Math.floor(args.skip)
+        : 0;
+      if (args?.take !== undefined && args?.take !== null) {
+        const take = Math.max(0, Math.floor(Number(args.take)));
+        filtered = filtered.slice(skip, skip + take);
+      } else if (skip > 0) {
+        filtered = filtered.slice(skip);
+      }
     }
 
     const cleanRows = filtered.map(({ __row, ...rest }) => rest);
     return this.finalizeRows(cleanRows, args);
   }
 
-  async findFirst(args?: { where?: any; orderBy?: any; include?: any; select?: any; omit?: any; distinct?: string | string[] }): Promise<T | null> {
+  async findFirst(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; include?: any; select?: any; omit?: any; distinct?: string | string[] }): Promise<T | null> {
     const rows = await this.findMany({ ...args, take: 1 });
     return rows[0] ?? null;
   }
 
-  async findFirstOrThrow(args?: { where?: any; orderBy?: any; include?: any; select?: any; omit?: any; distinct?: string | string[] }): Promise<T> {
+  async findFirstOrThrow(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; include?: any; select?: any; omit?: any; distinct?: string | string[] }): Promise<T> {
     const row = await this.findFirst(args);
     if (row === null) {
       throw new An5NotFoundError(`No ${this.modelName} record found`, this.modelName);

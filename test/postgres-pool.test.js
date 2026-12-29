@@ -1106,3 +1106,80 @@ test('findFirstOrThrow and findUniqueOrThrow return rows or throw An5NotFoundErr
     setAdapterMetadata({});
   }
 });
+
+test('AdapterTableClient builds cross-dialect cursor window SQL cleanly for forward, backward, distinct, and omit queries', async () => {
+  const { An5Adapter, setAdapterMetadata } = require('../dist/index.js');
+  const captured = [];
+
+  setAdapterMetadata({
+    modelToTable: { Item: 'items' },
+    modelFields: {
+      Item: {
+        id: { ts: 'string', sql: 'VARCHAR(64)', isId: true },
+        grp: { ts: 'string', sql: 'TEXT' },
+        score: { ts: 'number', sql: 'INT' },
+      },
+    },
+  });
+
+  try {
+    const pg = Object.create(An5Adapter.prototype);
+    pg.dialect = 'postgres';
+    pg._engine = {
+      dialect: 'postgres',
+      vectorSupport: null,
+      exec: async (sql, params) => {
+        captured.push({ dialect: 'postgres', sql, params });
+        return [{ id: 'i4', grp: 'b', score: 40, __an5_c_ord: 4, __an5_c_pos: 3 }];
+      },
+      executeRaw: async () => 0,
+    };
+
+    const pgItems = pg.table('Item');
+    const forward = await pgItems.findMany({
+      where: { score: { gte: 10 } },
+      cursor: { id: 'i3' },
+      skip: 1,
+      take: 2,
+      omit: { grp: true },
+    });
+    assert.deepStrictEqual(forward, [{ id: 'i4', score: 40 }]);
+    assert.deepStrictEqual(Object.keys(captured[0].params), ['cur_id', 'score_gte']);
+    assert.match(
+      captured[0].sql,
+      /^SELECT "id", "score" FROM \(SELECT \*, MIN\(CASE WHEN "id" = @cur_id THEN "__an5_c_ord" END\) OVER \(\) AS "__an5_c_pos" FROM \(SELECT \*, ROW_NUMBER\(\) OVER \(ORDER BY "id" ASC\) AS "__an5_c_ord" FROM "items" WHERE "score" >= @score_gte\) AS "__an5_c_src"\) AS "__an5_c_win" WHERE "__an5_c_pos" IS NOT NULL AND "__an5_c_ord" >= "__an5_c_pos" \+ 1 AND "__an5_c_ord" < "__an5_c_pos" \+ 3 ORDER BY "__an5_c_ord" ASC$/,
+    );
+
+    const ms = Object.create(An5Adapter.prototype);
+    ms.dialect = 'mssql';
+    ms._engine = {
+      dialect: 'mssql',
+      vectorSupport: null,
+      exec: async (sql, params) => {
+        captured.push({ dialect: 'mssql', sql, params });
+        return [{ id: 'i1', grp: 'a', score: 10, __an5_rn: 1, __an5_c_ord: 1, __an5_c_pos: 3 }];
+      },
+      executeRaw: async () => 0,
+    };
+    const backward = await ms.table('Item').findMany({
+      distinct: 'grp',
+      cursor: { id: 'i3' },
+      orderBy: [{ score: 'asc' }, { id: 'asc' }],
+      skip: 1,
+      take: -2,
+    });
+    assert.deepStrictEqual(backward, [{ id: 'i1', grp: 'a', score: 10 }]);
+    assert.match(
+      captured[1].sql,
+      /ROW_NUMBER\(\) OVER \(PARTITION BY \[grp\] ORDER BY \[score\] ASC, \[id\] ASC\).*\[__an5_c_ord\] >= \[__an5_c_pos\] - 2 AND \[__an5_c_ord\] <= \[__an5_c_pos\] - 1/,
+    );
+
+    assert.deepStrictEqual(await pgItems.findMany({ cursor: { id: 'i3' }, take: 0 }), []);
+    await assert.rejects(() => pgItems.findMany({ cursor: {} }), /non-empty filter/);
+    await assert.rejects(() => pgItems.findMany({ cursor: { unknownCol: 'x' } }), /Unknown field/);
+    await assert.rejects(() => pgItems.findMany({ cursor: { id: 'i1' }, skip: -1 }), /non-negative integer/);
+    await assert.rejects(() => pgItems.findMany({ cursor: { id: 'i1' }, take: 1.5 }), /must be an integer/);
+  } finally {
+    setAdapterMetadata({});
+  }
+});
