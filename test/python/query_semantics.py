@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Union
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
-from an5_adapter import create_an5_adapter  # noqa: E402
+from an5_adapter import An5NotFoundError, create_an5_adapter  # noqa: E402
 from base.metadata import set_adapter_metadata  # noqa: E402
 from base.sql import _parse_where, _build_having  # noqa: E402
 
@@ -956,6 +956,64 @@ class QuerySemantics(unittest.TestCase):
                 db.user.update_many_and_return(data={"orders": {"create": {"id": "o_bad"}}})
             with self.assertRaises(ValueError):
                 db.user.create_many_and_return([{"id": "u7"}], select=["id"], omit={"email": True})
+
+            # Bidirectional nested relation writes: connect, connect_or_create, set, update[], upsert, disconnect, delete
+            db.execute("CREATE TABLE orders (id TEXT PRIMARY KEY, userId TEXT REFERENCES users(id), totalAmount INTEGER, createdAt TEXT)")
+            db.order.create({"id": "o_orphan", "userId": None, "totalAmount": 300, "createdAt": "2026-01-10"})
+            user_with_rel = db.user.create(
+                {
+                    "id": "u_rel",
+                    "email": "rel@example.com",
+                    "is_active": True,
+                    "score": 80,
+                    "orders": {
+                        "connect": {"id": "o_orphan"},
+                        "connect_or_create": {
+                            "where": {"id": "o_coc"},
+                            "create": {"id": "o_coc", "totalAmount": 450, "createdAt": "2026-01-11"},
+                        },
+                    },
+                },
+                include={"orders": {"order_by": {"id": "asc"}}},
+            )
+            self.assertEqual([o["id"] for o in user_with_rel["orders"]], ["o_coc", "o_orphan"])
+
+            fk_order = db.order.create(
+                {
+                    "id": "o_fk",
+                    "totalAmount": 500,
+                    "user": {"connect_or_create": {"where": {"id": "u_fk_new"}, "create": {"id": "u_fk_new", "email": "fk@example.com"}}},
+                },
+                include={"user": True},
+            )
+            self.assertEqual(fk_order["userId"], "u_fk_new")
+            self.assertEqual(fk_order["user"]["email"], "fk@example.com")
+
+            with self.assertRaises(An5NotFoundError):
+                db.order.create({"id": "o_missing_fk", "totalAmount": 10, "user": {"connect": {"id": "no-such-user"}}})
+
+            updated_rel = db.user.update(
+                where={"id": "u_rel"},
+                data={
+                    "orders": {
+                        "set": [{"id": "o_orphan"}],
+                        "update": [{"where": {"id": "o_orphan"}, "data": {"totalAmount": 350}}],
+                        "upsert": {"where": {"id": "o_up"}, "create": {"id": "o_up", "totalAmount": 600}, "update": {"totalAmount": 650}},
+                        "delete": {"id": "o_orphan"},
+                    }
+                },
+                include={"orders": {"order_by": {"id": "asc"}}},
+            )
+            self.assertEqual([(o["id"], o["totalAmount"]) for o in updated_rel["orders"]], [("o_up", 600)])
+            self.assertIsNone(db.order.find_unique(where={"id": "o_coc"})["userId"])
+            self.assertIsNone(db.order.find_unique(where={"id": "o_orphan"}))
+
+            detached_fk = db.order.update(
+                where={"id": "o_fk"},
+                data={"user": {"delete": True}},
+            )
+            self.assertIsNone(detached_fk["userId"])
+            self.assertIsNone(db.user.find_unique(where={"id": "u_fk_new"}))
         finally:
             db.close()
             set_adapter_metadata({})

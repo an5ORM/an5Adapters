@@ -121,10 +121,12 @@ import {
   getRelationsForModel,
 } from './base/metadata';
 import {
+  applyNestedRelationWrites,
   collectIncludeJoinKeys,
   collectIncludeKeys,
   hasRelationSelection,
   omitFields,
+  prepareParentFkRelationWrites,
   projectFields,
   resolveIncludes,
 } from './base/relations';
@@ -1421,6 +1423,9 @@ export class AdapterTableClient<T = any> {
     }
 
     const idFieldName = resolveIdField(fields);
+    if (Object.keys(relationWrites).length > 0) {
+      await prepareParentFkRelationWrites(this.modelName, relationWrites, rawData, this.adapter, null, false);
+    }
 
     const data: any = this.encodeVectorFields(rawData);
     if (idFieldName && isAutoStringIdField(fields, idFieldName) && !data[idFieldName]) {
@@ -1496,21 +1501,8 @@ export class AdapterTableClient<T = any> {
     }
 
     // Handle nested relation writes
-    for (const [relKey, relWrite] of Object.entries(relationWrites)) {
-      const relation = modelRelations[relKey];
-      if (!relation) continue;
-      const childClient = this.adapter.table(relation.modelName);
-      if (relWrite.create) {
-        const createItems = Array.isArray(relWrite.create) ? relWrite.create : [relWrite.create];
-        for (const item of createItems) {
-          await childClient.create({
-            data: {
-              ...item,
-              [relation.foreignKey]: createdRecord[relation.localKey],
-            },
-          });
-        }
-      }
+    if (Object.keys(relationWrites).length > 0) {
+      await applyNestedRelationWrites(this.modelName, createdRecord, relationWrites, this.adapter);
     }
 
     const [finalized] = await this.finalizeMutationRows([createdRecord], args, omittedCols);
@@ -1702,20 +1694,28 @@ export class AdapterTableClient<T = any> {
       }
     }
 
-    const data = this.encodeVectorFields(rawData, true);
-    const setCols = Object.keys(rawData).filter(k => rawData[k] !== undefined);
+    const hasRelationWrites = Object.keys(relationWrites).length > 0;
+    const setColsInitial = Object.keys(rawData).filter(k => rawData[k] !== undefined);
     const whereColsLower = new Set(Array.from(collectWhereColumns(args.where), col => col.toLowerCase()));
-    const whereOverlapsUpdate = setCols.some(col => whereColsLower.has(col.toLowerCase()));
+    const whereOverlapsUpdate = setColsInitial.some(col => whereColsLower.has(col.toLowerCase()));
 
-    // When SET mutates any column referenced by `where`, re-querying with the
-    // original `where` after UPDATE would miss the row; resolve a post-update key first.
+    // Pre-fetch existing row before UPDATE when `where` overlaps `data` or parent-FK
+    // relation writes inspect/delete the currently linked record.
     let existingBefore: any = null;
-    if (whereOverlapsUpdate) {
+    if (whereOverlapsUpdate || hasRelationWrites) {
       existingBefore = await this.findFirst({ where: args.where });
       if (!existingBefore) {
         return null as unknown as T;
       }
     }
+
+    const pendingParentDeletes = hasRelationWrites
+      ? await prepareParentFkRelationWrites(this.modelName, relationWrites, rawData, this.adapter, existingBefore, true)
+      : [];
+
+    const data = this.encodeVectorFields(rawData, true);
+    const setCols = Object.keys(rawData).filter(k => rawData[k] !== undefined);
+    const whereOverlapsAfterRel = setCols.some(col => whereColsLower.has(col.toLowerCase()));
 
     if (setCols.length > 0) {
       const sets: string[] = [];
@@ -1729,7 +1729,7 @@ export class AdapterTableClient<T = any> {
     }
 
     let refetchWhere = args.where;
-    if (whereOverlapsUpdate && existingBefore) {
+    if (whereOverlapsAfterRel && existingBefore) {
       const idFieldName = resolveIdField(fields);
       const hasPrimaryId = Boolean(
         idFieldName
@@ -1776,35 +1776,15 @@ export class AdapterTableClient<T = any> {
     }
 
     // Handle nested writes
-    for (const [relKey, relWrite] of Object.entries(relationWrites)) {
-      const relation = modelRelations[relKey];
-      if (!relation) continue;
-      const childClient = this.adapter.table(relation.modelName);
-      if (relWrite.create) {
-        const createItems = Array.isArray(relWrite.create) ? relWrite.create : [relWrite.create];
-        for (const item of createItems) {
-          await childClient.create({
-            data: {
-              ...item,
-              [relation.foreignKey]: updatedRecord[relation.localKey],
-            },
-          });
-        }
-      }
-      if (relWrite.update) {
-        const updateObj = relWrite.update;
-        await childClient.update({
-          where: updateObj.where,
-          data: updateObj.data,
-        });
-      }
-      if (relWrite.disconnect) {
-        const disc = relWrite.disconnect;
-        await childClient.updateMany({
-          where: disc,
-          data: { [relation.foreignKey]: null },
-        });
-      }
+    if (hasRelationWrites || pendingParentDeletes.length > 0) {
+      await applyNestedRelationWrites(
+        this.modelName,
+        updatedRecord,
+        relationWrites,
+        this.adapter,
+        pendingParentDeletes,
+        { isUpdate: true },
+      );
     }
 
     const [finalized] = await this.finalizeMutationRows([updatedRecord], args, omittedCols);

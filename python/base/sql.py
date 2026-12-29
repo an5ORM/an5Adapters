@@ -135,23 +135,26 @@ def _normalize_operator_dict(raw: Dict[str, Any], field_name: str) -> Dict[str, 
     return normalized
 
 
-def resolve_relation_keys(model_name: str, relation: Dict[str, str]) -> tuple[str, str]:
-    """Return `(child_key, parent_key)` matching FK-side vs inverse relations."""
+def describe_relation_direction(model_name: str, relation: Dict[str, str]) -> tuple[bool, str, str]:
+    """Return `(child_holds_fk, child_key, parent_key)` matching FK-side vs inverse relations."""
     raw_fk = relation.get("foreignKey", "id")
     raw_lk = relation.get("localKey", "id")
     if relation.get("relationType") == "many":
-        return raw_fk, raw_lk
-    # Generated RELATION_MAP records foreignKey on the referencing model (parent)
-    # and localKey on the referenced model (child), matching _resolve_includes.
-    # Hand-written fixtures may reverse them; disambiguate via model_fields.
+        return True, raw_fk, raw_lk
     parent_fields = get_field_map_for_model(model_name)
     child_fields = get_field_map_for_model(relation.get("modelName", ""))
     if (
         (child_fields and raw_fk in child_fields and raw_lk not in child_fields)
         or (parent_fields and raw_lk in parent_fields and raw_fk not in parent_fields)
     ):
-        return raw_fk, raw_lk
-    return raw_lk, raw_fk
+        return True, raw_fk, raw_lk
+    return False, raw_lk, raw_fk
+
+
+def resolve_relation_keys(model_name: str, relation: Dict[str, str]) -> tuple[str, str]:
+    """Return `(child_key, parent_key)` matching FK-side vs inverse relations."""
+    _, child_key, parent_key = describe_relation_direction(model_name, relation)
+    return child_key, parent_key
 
 
 def _parse_relation_filter(model_name: str, relation: Dict[str, str], value: Any, params: Dict, dialect: str, prefix: str = "", self_ref: str = "") -> Optional[str]:

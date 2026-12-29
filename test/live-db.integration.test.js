@@ -366,6 +366,15 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
     assert.strictEqual(p1Cleared.note, null, 'postgres: update-to-null');
 
     await children.create({ data: { id: 'c1', parent_id: 'p1' } });
+    // FK-holding to-one nested connect against real NOT NULL REFERENCES constraint
+    const c2ViaConnect = await children.create({
+      data: {
+        id: 'c2',
+        parent: { connect: { id: 'p2' } },
+      },
+    });
+    assert.strictEqual(c2ViaConnect.parent_id, 'p2', 'postgres: child.create nested parent.connect satisfied FK');
+    await children.delete({ where: { id: 'c2' } });
 
     await assert.rejects(
       () => adapter.$transaction(async (tx) => {

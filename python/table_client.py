@@ -5,14 +5,14 @@ import json
 import math
 import re
 import uuid
-from typing import Any, Dict, Generic, List, Optional, TypeVar
+from typing import Any, Dict, Generic, List, Optional, Tuple, TypeVar
 try:
-    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, describe_relation_direction, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from .base.sql import _normalize_dataclass_dict, _sanitize_param_name
     from .base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from .base.vector_providers import VectorProviderError
 except ImportError:
-    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, describe_relation_direction, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from base.sql import _normalize_dataclass_dict, _sanitize_param_name
     from base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from base.vector_providers import VectorProviderError
@@ -1082,6 +1082,8 @@ class AdapterTableClient(Generic[T]):
         has_explicit_or_generated_id = bool(id_name and data.get(id_name) is not None)
 
         data, relation_writes = _split_relation_writes(self._model, data)
+        if relation_writes:
+            self._prepare_parent_fk_relation_writes(relation_writes, data, None, is_update=False)
         data = self._encode_vector_fields(data, unwrap_set=True)
 
         cols = [k for k, v in data.items() if v is not None]
@@ -1139,28 +1141,10 @@ class AdapterTableClient(Generic[T]):
                 created = self.find_first(where=fallback_where or None, order_by=order_by) or data
 
         # Handle nested relation writes
-        relations = get_relations_for_model(self._model)
-        for rel_key, rel_write in relation_writes.items():
-            relation = relations.get(rel_key)
-            if not relation:
-                continue
-            child_client = self._adapter.table(relation["modelName"])
-            if "create" in rel_write:
-                create_items = _to_list(rel_write["create"])
-                for item in create_items:
-                    item_dict = _normalize_dataclass_dict(item) if is_dataclass(item) and not isinstance(item, type) else item
-                    merged = {**item_dict, relation["foreignKey"]: created.get(relation["localKey"])}
-                    child_client.create(data=merged)
+        if relation_writes:
+            self._apply_nested_relation_writes(created, relation_writes, is_update=False)
 
-        if include:
-            _resolve_includes(self._model, [created], include, self._adapter)
-        if select:
-            if _has_relation_select(select, relations):
-                _resolve_includes(self._model, [created], select, self._adapter)
-            return _project_fields(created, select, _collect_include_keys(include))
-        if omitted_cols:
-            return _omit_fields(created, omitted_cols)
-        return created
+        return self._finalize_rows([created], select=select, include=include, omitted_cols=omitted_cols)[0]
 
     def _finalize_rows(
         self,
@@ -1210,6 +1194,241 @@ class AdapterTableClient(Generic[T]):
             for r in prepared
         )
         return has_relation_writes, prepared, first_cols, same_columns
+
+    @staticmethod
+    def _scope_relation_where(fk_key: str, fk_value: Any, sub_where: Any) -> Dict[str, Any]:
+        base_where: Dict[str, Any] = {fk_key: fk_value}
+        if isinstance(sub_where, dict) and sub_where:
+            return {"AND": [base_where, sub_where]}
+        return base_where
+
+    def _prepare_parent_fk_relation_writes(
+        self,
+        relation_writes: Dict[str, Any],
+        scalar_data: Dict[str, Any],
+        existing_parent: Optional[Dict[str, Any]],
+        is_update: bool,
+    ) -> List[Tuple[Any, Dict[str, Any]]]:
+        relations = get_relations_for_model(self._model)
+        pending_deletes: List[Tuple[Any, Dict[str, Any]]] = []
+
+        for rel_key, rel_write in relation_writes.items():
+            relation = relations.get(rel_key)
+            if not relation or not isinstance(rel_write, dict):
+                continue
+            child_holds_fk, child_key, parent_key = describe_relation_direction(self._model, relation)
+            if child_holds_fk:
+                continue
+
+            rel_client = self._adapter.table(relation["modelName"])
+
+            if rel_write.get("create") is not None:
+                created = rel_client.create(data=rel_write["create"])
+                if isinstance(created, dict) and created.get(child_key) is not None:
+                    scalar_data[parent_key] = created[child_key]
+                continue
+
+            if rel_write.get("connect") is not None:
+                target = rel_client.find_first(where=rel_write["connect"])
+                if target is None:
+                    raise An5NotFoundError(model_name=relation["modelName"])
+                scalar_data[parent_key] = target.get(child_key)
+                continue
+
+            coc = rel_write.get("connectOrCreate", rel_write.get("connect_or_create"))
+            if isinstance(coc, dict):
+                where_obj = coc.get("where")
+                existing = rel_client.find_first(where=where_obj) if isinstance(where_obj, dict) and where_obj else None
+                if existing is not None:
+                    scalar_data[parent_key] = existing.get(child_key)
+                else:
+                    created = rel_client.create(data=coc.get("create") or {})
+                    if isinstance(created, dict) and created.get(child_key) is not None:
+                        scalar_data[parent_key] = created[child_key]
+                continue
+
+            if not is_update:
+                continue
+
+            if "set" in rel_write:
+                set_val = rel_write["set"]
+                if set_val is None:
+                    scalar_data[parent_key] = None
+                elif isinstance(set_val, dict):
+                    target = rel_client.find_first(where=set_val)
+                    if target is None:
+                        raise An5NotFoundError(model_name=relation["modelName"])
+                    scalar_data[parent_key] = target.get(child_key)
+
+            disc_val = rel_write.get("disconnect")
+            if disc_val is True:
+                scalar_data[parent_key] = None
+            elif isinstance(disc_val, dict):
+                fk_val = existing_parent.get(parent_key) if existing_parent else None
+                if fk_val is not None:
+                    matched = rel_client.find_first(where=self._scope_relation_where(child_key, fk_val, disc_val))
+                    if matched is not None:
+                        scalar_data[parent_key] = None
+
+            del_val = rel_write.get("delete")
+            if del_val is not None and del_val is not False:
+                fk_val = existing_parent.get(parent_key) if existing_parent else None
+                if fk_val is not None:
+                    if del_val is True:
+                        scalar_data[parent_key] = None
+                        pending_deletes.append((rel_client, {child_key: fk_val}))
+                    elif isinstance(del_val, dict):
+                        del_where = self._scope_relation_where(child_key, fk_val, del_val)
+                        if rel_client.find_first(where=del_where) is not None:
+                            scalar_data[parent_key] = None
+                            pending_deletes.append((rel_client, del_where))
+
+        return pending_deletes
+
+    def _apply_nested_relation_writes(
+        self,
+        parent_record: Dict[str, Any],
+        relation_writes: Dict[str, Any],
+        pending_deletes: Optional[List[Tuple[Any, Dict[str, Any]]]] = None,
+        is_update: bool = False,
+    ) -> None:
+        relations = get_relations_for_model(self._model)
+        for rel_client, del_where in pending_deletes or []:
+            rel_client.delete_many(where=del_where)
+
+        for rel_key, rel_write in relation_writes.items():
+            relation = relations.get(rel_key)
+            if not relation or not isinstance(rel_write, dict):
+                continue
+
+            child_holds_fk, child_key, parent_key = describe_relation_direction(self._model, relation)
+            child_client = self._adapter.table(relation["modelName"])
+
+            if not child_holds_fk:
+                if not is_update:
+                    continue
+                linked_fk = parent_record.get(parent_key)
+                id_field = self._resolve_id_field()
+                id_col = id_field["name"] if id_field else ("id" if "id" in parent_record else parent_key)
+
+                if rel_write.get("update") is not None:
+                    if linked_fk is None:
+                        raise An5NotFoundError(model_name=relation["modelName"])
+                    upd_raw = rel_write["update"]
+                    entry = upd_raw[0] if isinstance(upd_raw, list) and upd_raw else upd_raw
+                    if isinstance(entry, dict) and isinstance(entry.get("data"), dict):
+                        upd_data = entry["data"]
+                        upd_where = self._scope_relation_where(child_key, linked_fk, entry.get("where"))
+                    else:
+                        upd_data = entry if isinstance(entry, dict) else {}
+                        upd_where = {child_key: linked_fk}
+                    updated_child = child_client.update(where=upd_where, data=upd_data)
+                    if updated_child is None:
+                        raise An5NotFoundError(model_name=relation["modelName"])
+
+                if rel_write.get("upsert") is not None:
+                    up_raw = rel_write["upsert"]
+                    up = up_raw[0] if isinstance(up_raw, list) and up_raw else up_raw
+                    target_where = (
+                        self._scope_relation_where(child_key, linked_fk, up.get("where"))
+                        if linked_fk is not None and isinstance(up, dict)
+                        else None
+                    )
+                    existing_child = child_client.find_first(where=target_where) if target_where else None
+                    if existing_child is not None and target_where:
+                        child_client.update(where=target_where, data=(up.get("update") or {}) if isinstance(up, dict) else {})
+                    else:
+                        created_child = child_client.create(data=(up.get("create") or {}) if isinstance(up, dict) else {})
+                        if isinstance(created_child, dict) and created_child.get(child_key) is not None and parent_record.get(id_col) is not None:
+                            self.update(where={id_col: parent_record[id_col]}, data={parent_key: created_child[child_key]})
+                            parent_record[parent_key] = created_child[child_key]
+                continue
+
+            parent_val = parent_record.get(parent_key)
+
+            if "set" in rel_write and is_update:
+                child_client.update_many(where={child_key: parent_val}, data={child_key: None})
+                set_val = rel_write["set"]
+                if set_val is not None:
+                    for item in _to_list(set_val):
+                        updated = child_client.update(where=item, data={child_key: parent_val})
+                        if updated is None:
+                            raise An5NotFoundError(model_name=relation["modelName"])
+
+            if rel_write.get("create") is not None:
+                for item in _to_list(rel_write["create"]):
+                    item_dict = _normalize_dataclass_dict(item) if is_dataclass(item) and not isinstance(item, type) else dict(item)
+                    child_client.create(data={**item_dict, child_key: parent_val})
+
+            if rel_write.get("connect") is not None:
+                for item in _to_list(rel_write["connect"]):
+                    updated = child_client.update(where=item, data={child_key: parent_val})
+                    if updated is None:
+                        raise An5NotFoundError(model_name=relation["modelName"])
+
+            coc = rel_write.get("connectOrCreate", rel_write.get("connect_or_create"))
+            if coc is not None:
+                for entry in _to_list(coc):
+                    if not isinstance(entry, dict):
+                        continue
+                    where_obj = entry.get("where")
+                    existing = child_client.find_first(where=where_obj) if isinstance(where_obj, dict) and where_obj else None
+                    if existing is not None:
+                        child_client.update(where=where_obj, data={child_key: parent_val})
+                    else:
+                        child_client.create(data={**(entry.get("create") or {}), child_key: parent_val})
+
+            if not is_update:
+                continue
+
+            if rel_write.get("update") is not None:
+                for u in _to_list(rel_write["update"]):
+                    if isinstance(u, dict):
+                        child_client.update(
+                            where=self._scope_relation_where(child_key, parent_val, u.get("where")),
+                            data=u.get("data") or {},
+                        )
+
+            upd_many = rel_write.get("updateMany", rel_write.get("update_many"))
+            if upd_many is not None:
+                for u in _to_list(upd_many):
+                    if isinstance(u, dict):
+                        child_client.update_many(
+                            where=self._scope_relation_where(child_key, parent_val, u.get("where")),
+                            data=u.get("data") or {},
+                        )
+
+            if rel_write.get("upsert") is not None:
+                for up in _to_list(rel_write["upsert"]):
+                    if not isinstance(up, dict):
+                        continue
+                    scoped_where = self._scope_relation_where(child_key, parent_val, up.get("where"))
+                    if child_client.find_first(where=scoped_where) is not None:
+                        child_client.update(where=scoped_where, data=up.get("update") or {})
+                    else:
+                        child_client.create(data={**(up.get("create") or {}), child_key: parent_val})
+
+            disc_val = rel_write.get("disconnect")
+            if disc_val is True:
+                child_client.update_many(where={child_key: parent_val}, data={child_key: None})
+            elif disc_val is not None and disc_val is not False:
+                for disc in _to_list(disc_val):
+                    child_client.update_many(
+                        where=self._scope_relation_where(child_key, parent_val, disc),
+                        data={child_key: None},
+                    )
+
+            del_val = rel_write.get("delete")
+            if del_val is True:
+                child_client.delete_many(where={child_key: parent_val})
+            elif del_val is not None and del_val is not False:
+                for del_item in _to_list(del_val):
+                    child_client.delete_many(where=self._scope_relation_where(child_key, parent_val, del_item))
+
+            del_many = rel_write.get("deleteMany", rel_write.get("delete_many"))
+            if del_many is not None:
+                for del_item in _to_list(del_many):
+                    child_client.delete_many(where=self._scope_relation_where(child_key, parent_val, del_item))
 
     def create_many(self, data: Any, skip_duplicates: bool = False) -> Dict:
         if _is_create_many_args_dataclass(data):
@@ -1405,6 +1624,20 @@ class AdapterTableClient(Generic[T]):
             raise ValueError("update requires a non-empty where filter")
         data = _normalize_write_data(self._model, data)
         data, relation_writes = _split_relation_writes(self._model, data)
+        where_cols_lower = {c.lower() for c in _collect_where_columns(where)}
+        initial_scalar_keys = [k for k, v in data.items() if v is not None]
+        where_overlaps_update = any(str(col).lower() in where_cols_lower for col in initial_scalar_keys)
+        existing_before: Optional[Dict[str, Any]] = None
+        if where_overlaps_update or relation_writes:
+            existing_before = self.find_first(where=where)
+            if existing_before is None:
+                return None
+
+        pending_deletes = (
+            self._prepare_parent_fk_relation_writes(relation_writes, data, existing_before, is_update=True)
+            if relation_writes
+            else []
+        )
         raw_scalar_data = dict(data)
         data = self._encode_vector_fields(data, unwrap_set=True)
         set_parts: List[str] = []
@@ -1412,13 +1645,7 @@ class AdapterTableClient(Generic[T]):
         for col, val in data.items():
             _append_update_set(set_parts, set_values, col, val, self._dialect)
 
-        where_cols_lower = {c.lower() for c in _collect_where_columns(where)}
-        where_overlaps_update = bool(set_parts) and any(str(col).lower() in where_cols_lower for col in raw_scalar_data)
-        existing_before: Optional[Dict[str, Any]] = None
-        if where_overlaps_update:
-            existing_before = self.find_first(where=where)
-            if existing_before is None:
-                return None
+        where_overlaps_after_rel = bool(set_parts) and any(str(col).lower() in where_cols_lower for col in raw_scalar_data)
 
         if set_parts:
             all_values = set_values + list(params.values())
@@ -1429,7 +1656,7 @@ class AdapterTableClient(Generic[T]):
 
         relations = get_relations_for_model(self._model)
         refetch_where = where
-        if where_overlaps_update and existing_before is not None:
+        if where_overlaps_after_rel and existing_before is not None:
             id_field = self._resolve_id_field()
             id_name = id_field.get("name") if id_field else None
             has_primary_id = bool(
@@ -1464,22 +1691,8 @@ class AdapterTableClient(Generic[T]):
             return None
 
         # Handle nested relation writes
-        for rel_key, rel_write in relation_writes.items():
-            relation = relations.get(rel_key)
-            if not relation:
-                continue
-            child_client = self._adapter.table(relation["modelName"])
-            if "create" in rel_write:
-                create_items = _to_list(rel_write["create"])
-                for item in create_items:
-                    item_dict = _normalize_dataclass_dict(item) if is_dataclass(item) and not isinstance(item, type) else item
-                    merged = {**item_dict, relation["foreignKey"]: updated.get(relation["localKey"])}
-                    child_client.create(data=merged)
-            if "update" in rel_write:
-                update_obj = rel_write["update"]
-                child_client.update(where=update_obj.get("where"), data=update_obj.get("data") or {})
-            if "disconnect" in rel_write:
-                child_client.update_many(where=rel_write["disconnect"], data={relation["foreignKey"]: None})
+        if relation_writes or pending_deletes:
+            self._apply_nested_relation_writes(updated, relation_writes, pending_deletes=pending_deletes, is_update=True)
 
         if include:
             _resolve_includes(self._model, [updated], include, self._adapter)

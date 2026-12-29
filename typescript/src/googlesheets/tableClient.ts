@@ -1,6 +1,15 @@
 import { generateUUID } from '../base/uuid';
-import { getFieldsForModel, getRelationsForModel, resolveIdField, resolveRelationKeys } from '../base/metadata';
-import { collectIncludeKeys, hasRelationSelection, joinKeyToken, omitFields, projectFields, resolveIncludes } from '../base/relations';
+import { getFieldsForModel, getRelationsForModel, resolveIdField } from '../base/metadata';
+import {
+  applyNestedRelationWrites,
+  collectIncludeKeys,
+  hasRelationSelection,
+  joinKeyToken,
+  omitFields,
+  prepareParentFkRelationWrites,
+  projectFields,
+  resolveIncludes,
+} from '../base/relations';
 import { An5NotFoundError, normalizeAggregateFields, normalizeCursorPagination, normalizeDistinctFields, normalizeOmitFields, resolveCountFieldTargets } from '../base/sql';
 import { normalizeMaxDistance } from '../sqlite/vector';
 import type { An5SheetsAdapter } from './adapter';
@@ -69,42 +78,13 @@ export class SheetsTableClient<T = any> {
     return { scalarData, relationWrites };
   }
 
-  private async applyNestedRelationWrites(
+  private async applyNestedWrites(
     parentRow: Record<string, any>,
     relationWrites: Record<string, any>,
+    pendingDeletes: Awaited<ReturnType<typeof prepareParentFkRelationWrites>> = [],
+    isUpdate = false,
   ): Promise<void> {
-    const modelRelations = getRelationsForModel(this.modelName);
-    for (const [relKey, relWrite] of Object.entries(relationWrites)) {
-      const relation = modelRelations[relKey];
-      if (!relation) continue;
-      const child = this.childClient(relation.modelName);
-      const { childKey, parentKey } = resolveRelationKeys(this.modelName, relation, undefined, true);
-      if (relWrite.create !== undefined) {
-        const items = Array.isArray(relWrite.create) ? relWrite.create : [relWrite.create];
-        for (const item of items) {
-          await child.create({
-            data: {
-              ...item,
-              [childKey]: parentRow[parentKey],
-            },
-          });
-        }
-      }
-      if (relWrite.update !== undefined) {
-        const updates = Array.isArray(relWrite.update) ? relWrite.update : [relWrite.update];
-        for (const u of updates) {
-          if (u && isPlainObject(u)) {
-            await child.update({ where: u.where, data: u.data });
-          }
-        }
-      }
-      if (relWrite.disconnect !== undefined && relWrite.disconnect !== null) {
-        const discWhere = relWrite.disconnect === true
-          ? { [childKey]: parentRow[parentKey] }
-          : relWrite.disconnect;
-        await child.updateMany({ where: discWhere, data: { [childKey]: null } as any });
-      }
-    }
+    await applyNestedRelationWrites(this.modelName, parentRow, relationWrites, this.tableProvider, pendingDeletes, { isUpdate });
   }
 
   private async filterRows(rows: Record<string, any>[], where: any): Promise<Record<string, any>[]> {
@@ -433,6 +413,9 @@ export class SheetsTableClient<T = any> {
   async create(args: { data: Partial<T>; include?: any; select?: any; omit?: any }): Promise<T> {
     normalizeOmitFields(args.omit, this.modelName, this.fields, args.select);
     const { scalarData: data, relationWrites } = this.splitRelationWrites((args.data || {}) as Record<string, any>);
+    if (Object.keys(relationWrites).length > 0) {
+      await prepareParentFkRelationWrites(this.modelName, relationWrites, data, this.tableProvider, null, false);
+    }
     await this.assignIds([data]);
 
     const definedCols = Object.keys(data).filter(k => data[k] !== undefined);
@@ -447,7 +430,7 @@ export class SheetsTableClient<T = any> {
     ]);
 
     if (Object.keys(relationWrites).length > 0) {
-      await this.applyNestedRelationWrites(data, relationWrites);
+      await this.applyNestedWrites(data, relationWrites);
     }
 
     const [result] = await this.finalizeRows([data], args);
@@ -514,7 +497,7 @@ export class SheetsTableClient<T = any> {
     for (let i = 0; i < rowsToInsert.length; i++) {
       const relWrites = relationRowsToApply[i];
       if (relWrites && Object.keys(relWrites).length > 0) {
-        await this.applyNestedRelationWrites(rowsToInsert[i]!, relWrites);
+        await this.applyNestedWrites(rowsToInsert[i]!, relWrites);
       }
     }
     return {
@@ -553,13 +536,17 @@ export class SheetsTableClient<T = any> {
     const target = matching[0];
     if (target === undefined) throw new Error('No record found matching where clause');
     const { scalarData, relationWrites } = this.splitRelationWrites((args.data || {}) as Record<string, any>);
+    const hasRelationWrites = Object.keys(relationWrites).length > 0;
+    const pendingDeletes = hasRelationWrites
+      ? await prepareParentFkRelationWrites(this.modelName, relationWrites, scalarData, this.tableProvider, target, true)
+      : [];
     const updated = { ...applyScalarUpdateOperations(target, scalarData), __row: target.__row };
     await this.adapter.writeRange(`${this.escSheetName}!A${target.__row}`, [
       this.rowToValues(updated, headers),
     ]);
 
-    if (Object.keys(relationWrites).length > 0) {
-      await this.applyNestedRelationWrites(updated, relationWrites);
+    if (hasRelationWrites || pendingDeletes.length > 0) {
+      await this.applyNestedWrites(updated, relationWrites, pendingDeletes, true);
     }
 
     const { __row, ...cleanUpdated } = updated;

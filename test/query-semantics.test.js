@@ -1930,3 +1930,188 @@ nodeTest('SheetsTableClient expands headers, computes typed aggregate(), bounds 
     await sqliteDb.$disconnect();
   }
 });
+
+nodeTest('Nested relation writes (connect, connectOrCreate, set, update[], upsert, disconnect, delete) work bidirectionally on SQLite & Google Sheets', async () => {
+  const { createAn5Adapter, setAdapterMetadata, An5NotFoundError } = require('../dist/index.js');
+  const { SheetsTableClient } = require('../dist/googlesheets/tableClient.js');
+
+  const relMeta = {
+    modelToTable: { Author: 'authors', Book: 'books' },
+    modelFields: {
+      Author: { id: { ts: 'string', sql: 'TEXT', isId: true }, name: { ts: 'string', sql: 'TEXT' } },
+      Book: { id: { ts: 'string', sql: 'TEXT', isId: true }, title: { ts: 'string', sql: 'TEXT' }, authorId: { ts: 'string?', sql: 'TEXT' } },
+    },
+    relationMap: {
+      Author: { books: { modelName: 'Book', relationType: 'many', foreignKey: 'authorId', localKey: 'id' } },
+      Book: { author: { modelName: 'Author', relationType: 'one', foreignKey: 'authorId', localKey: 'id' } },
+    },
+  };
+
+  setAdapterMetadata(relMeta);
+  const sqliteDb = createAn5Adapter({ connectionString: ':memory:' });
+  try {
+    await sqliteDb._executeRaw('CREATE TABLE authors (id TEXT PRIMARY KEY, name TEXT NOT NULL)');
+    await sqliteDb._executeRaw('CREATE TABLE books (id TEXT PRIMARY KEY, title TEXT NOT NULL, authorId TEXT REFERENCES authors(id))');
+
+    await sqliteDb.table('Book').create({ data: { id: 'b0', title: 'Orphan Book' } });
+
+    // Parent-side create with connect + create + connectOrCreate
+    const ada = await sqliteDb.table('Author').create({
+      data: {
+        id: 'a1',
+        name: 'Ada',
+        books: {
+          connect: { id: 'b0' },
+          create: { id: 'b1', title: 'Notes' },
+          connectOrCreate: [
+            { where: { id: 'b0' }, create: { id: 'b0', title: 'Ignored' } },
+            { where: { id: 'b2' }, create: { id: 'b2', title: 'Engines' } },
+          ],
+        },
+      },
+      include: { books: { orderBy: { id: 'asc' } } },
+    });
+    assert.deepEqual(ada.books.map((b) => b.id), ['b0', 'b1', 'b2']);
+
+    // Child-side (FK-holding to-one) connect, connectOrCreate, create BEFORE INSERT
+    const b3 = await sqliteDb.table('Book').create({
+      data: {
+        id: 'b3',
+        title: 'Compilers',
+        author: {
+          connectOrCreate: { where: { id: 'a2' }, create: { id: 'a2', name: 'Grace' } },
+        },
+      },
+      include: { author: true },
+    });
+    assert.equal(b3.authorId, 'a2');
+    assert.equal(b3.author.name, 'Grace');
+
+    // Missing connect target raises An5NotFoundError (P2025)
+    await assert.rejects(
+      () => sqliteDb.table('Book').create({ data: { id: 'b_bad', title: 'Bad', author: { connect: { id: 'missing' } } } }),
+      (err) => err instanceof An5NotFoundError && err.code === 'P2025',
+    );
+
+    // Parent update: set, array update, upsert, disconnect, delete
+    const updatedAda = await sqliteDb.table('Author').update({
+      where: { id: 'a1' },
+      data: {
+        books: {
+          set: [{ id: 'b1' }, { id: 'b3' }],
+          update: [
+            { where: { id: 'b1' }, data: { title: 'Notes v2' } },
+          ],
+          upsert: [
+            { where: { id: 'b1' }, create: { id: 'b1', title: 'Unused' }, update: { title: 'Notes v3' } },
+            { where: { id: 'b4' }, create: { id: 'b4', title: 'Drafts' }, update: { title: 'Unused' } },
+          ],
+          disconnect: { id: 'b3' },
+          delete: { id: 'b4' },
+        },
+      },
+      include: { books: { orderBy: { id: 'asc' } } },
+    });
+    assert.deepEqual(updatedAda.books.map((b) => [b.id, b.title]), [['b1', 'Notes v3']]);
+    assert.equal((await sqliteDb.table('Book').findUnique({ where: { id: 'b0' } })).authorId, null);
+    assert.equal((await sqliteDb.table('Book').findUnique({ where: { id: 'b3' } })).authorId, null);
+    assert.equal(await sqliteDb.table('Book').findUnique({ where: { id: 'b4' } }), null);
+
+    // Child FK-holding update: connect -> update -> delete: true (detaches FK first!)
+    const b3Reconnected = await sqliteDb.table('Book').update({
+      where: { id: 'b3' },
+      data: { author: { connect: { id: 'a2' }, update: { name: 'Grace Hopper' } } },
+      include: { author: true },
+    });
+    assert.equal(b3Reconnected.author.name, 'Grace Hopper');
+    const b3DeletedAuthor = await sqliteDb.table('Book').update({
+      where: { id: 'b3' },
+      data: { author: { delete: true } },
+    });
+    assert.equal(b3DeletedAuthor.authorId, null);
+    assert.equal(await sqliteDb.table('Author').findUnique({ where: { id: 'a2' } }), null);
+
+    // Google Sheets nested relation write parity (set, connect, connectOrCreate, upsert, delete)
+    const sheetStore = {
+      authors: [['id', 'name'], ['sa1', 'SheetAuthor']],
+      books: [['id', 'title', 'authorId'], ['sb0', 'SheetOrphan', '']],
+    };
+    const makeSheetAdapter = () => ({
+      config: { spreadsheetId: 'rel-writes-sheet' },
+      invalidateCache: () => {},
+      getSheetMeta: async (name) => (sheetStore[name] ? { sheetId: name === 'authors' ? 1 : 2, title: name, rowCount: sheetStore[name].length } : null),
+      getSheets: async () => ({
+        spreadsheets: {
+          values: {
+            get: async ({ range }) => {
+              const name = String(range).split('!')[0].replace(/^'|'$/g, '');
+              return { data: { values: sheetStore[name] || [] } };
+            },
+            update: async ({ range, requestBody }) => {
+              const [rawName, cell] = String(range).split('!');
+              const name = rawName.replace(/^'|'$/g, '');
+              const rowIdx = Number(cell.replace(/^[A-Z]+/, '').split(':')[0]) - 1;
+              sheetStore[name][rowIdx] = requestBody.values[0];
+              return {};
+            },
+            batchUpdate: async ({ requestBody }) => {
+              for (const entry of requestBody.data) {
+                const [rawName, cell] = String(entry.range).split('!');
+                const name = rawName.replace(/^'|'$/g, '');
+                const rowIdx = Number(cell.replace(/^[A-Z]+/, '')) - 1;
+                sheetStore[name][rowIdx] = entry.values[0];
+              }
+              return {};
+            },
+          },
+          batchUpdate: async ({ requestBody }) => {
+            for (const req of requestBody.requests) {
+              if (req.deleteDimension) {
+                const target = req.deleteDimension.range.sheetId === 1 ? sheetStore.authors : sheetStore.books;
+                const { startIndex, endIndex } = req.deleteDimension.range;
+                target.splice(startIndex, Math.max(0, endIndex - startIndex));
+              }
+            }
+            return {};
+          },
+        },
+      }),
+      readRange: async (range) => {
+        const name = String(range).split('!')[0].replace(/^'|'$/g, '');
+        return sheetStore[name] || [];
+      },
+      appendRange: async (range, values) => {
+        const name = String(range).split('!')[0].replace(/^'|'$/g, '');
+        for (const row of values) sheetStore[name].push(row);
+      },
+      writeRange: async (range, values) => {
+        const [rawName, cell] = String(range).split('!');
+        const name = rawName.replace(/^'|'$/g, '');
+        const rowIdx = Number(cell.replace(/^[A-Z]+/, '')) - 1;
+        sheetStore[name][rowIdx] = values[0];
+      },
+      table(name) {
+        return new SheetsTableClient(this, name);
+      },
+    });
+    const sheetAdapter = makeSheetAdapter();
+    const sheetBook = await sheetAdapter.table('Book').create({
+      data: { id: 'sb1', title: 'SheetLinked', author: { connect: { id: 'sa1' } } },
+    });
+    assert.equal(sheetBook.authorId, 'sa1');
+    const sheetAuthor = await sheetAdapter.table('Author').update({
+      where: { id: 'sa1' },
+      data: {
+        books: {
+          set: [{ id: 'sb0' }],
+          upsert: { where: { id: 'sb2' }, create: { id: 'sb2', title: 'SheetNew' }, update: { title: 'Unused' } },
+        },
+      },
+      include: { books: { orderBy: { id: 'asc' } } },
+    });
+    assert.deepEqual(sheetAuthor.books.map((b) => b.id), ['sb0', 'sb2']);
+  } finally {
+    setAdapterMetadata({});
+    await sqliteDb.$disconnect();
+  }
+});

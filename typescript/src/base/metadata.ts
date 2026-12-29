@@ -222,6 +222,37 @@ export function resolveModelRelation(
  * which is the parent table for FK-holding to-one relations and the child table
  * for to-many or inverse one-to-one relations.
  */
+/**
+ * Return `(childHoldsFk, childKey, parentKey)` so relation write handlers know
+ * whether `parentModel` itself carries the foreign key (FK-holding to-one)
+ * or the target `relation.modelName` carries it (to-many / inverse to-one).
+ */
+export function describeRelationDirection(
+  parentModel: string,
+  relation: RelationDef,
+  fieldsMap?: Record<string, Record<string, any>>,
+): { childHoldsFk: boolean; childKey: string; parentKey: string } {
+  const { childKey, parentKey } = resolveRelationKeys(parentModel, relation, fieldsMap, true);
+  if (relation.relationType === 'many') {
+    return { childHoldsFk: true, childKey, parentKey };
+  }
+  const resolvedFields = fieldsMap === undefined ? getModelFieldsMap() : fieldsMap;
+  const fk = relation.foreignKey || 'id';
+  const lk = relation.localKey || 'id';
+  const parentHasFields = modelHasFields(parentModel, resolvedFields);
+  const childHasFields = modelHasFields(relation.modelName, resolvedFields);
+  if (parentHasFields || childHasFields) {
+    const parentHasFk = parentHasFields && modelHasField(parentModel, fk, resolvedFields);
+    const childHasFk = childHasFields && modelHasField(relation.modelName, fk, resolvedFields);
+    const parentHasLk = parentHasFields && modelHasField(parentModel, lk, resolvedFields);
+    const childHasLk = childHasFields && modelHasField(relation.modelName, lk, resolvedFields);
+    if ((childHasFk && !parentHasFk) || (parentHasLk && !childHasLk)) {
+      return { childHoldsFk: true, childKey, parentKey };
+    }
+  }
+  return { childHoldsFk: false, childKey, parentKey };
+}
+
 export function resolveRelationKeys(
   parentModel: string,
   relation: RelationDef,

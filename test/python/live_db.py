@@ -200,6 +200,18 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
             raise AssertionError(f"{label}: unexpected update_many_and_return {updated_ret!r}")
         users.delete_many(where={"id": {"in": ["u_ret1", "u_ret2"]}})
 
+        post_via_connect = posts.create(
+            data={
+                "id": "p_rel_connect",
+                "title": "Connected Author",
+                "published": 1,
+                "author": {"connect": {"id": "u2"}},
+            }
+        )
+        if post_via_connect.get("authorId") != "u2":
+            raise AssertionError(f"{label}: expected nested author connect to set authorId='u2', got {post_via_connect!r}")
+        posts.delete(where={"id": "p_rel_connect"})
+
         # 4b. Portable raw SQL placeholders across live SQLite, PostgreSQL, MySQL, and MSSQL.
         raw_q = adapter.query_raw(
             f"SELECT {q('id')}, {q('name')} FROM {q_users} WHERE {q('score')} >= ? AND {q('name')} LIKE '%i%' ORDER BY {q('name')} ASC",

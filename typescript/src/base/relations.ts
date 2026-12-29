@@ -1,16 +1,35 @@
 import {
+  describeRelationDirection,
   getRelationsForModel,
   getFieldsForModel,
   resolveModelRelation,
   resolveRelationKeys,
   type RelationDef,
 } from './metadata';
-import { normalizeOmitFields } from './sql';
+import { An5NotFoundError, normalizeOmitFields } from './sql';
 
 export interface TableReaderProvider {
   table(modelName: string): {
     findMany(args?: any): Promise<any[]>;
   };
+}
+
+export interface TableWriteClient {
+  findMany(args?: any): Promise<any[]>;
+  findFirst(args?: any): Promise<any | null>;
+  create(args: { data: any }): Promise<any>;
+  update(args: { where: any; data: any }): Promise<any>;
+  updateMany(args: { where?: any; data: any }): Promise<{ count: number }>;
+  deleteMany(args?: { where?: any }): Promise<{ count: number }>;
+}
+
+export interface TableWriteProvider {
+  table(modelName: string): TableWriteClient;
+}
+
+export interface PendingParentFkDelete {
+  relClient: TableWriteClient;
+  where: any;
 }
 
 /** Normalize scalar join values so numeric, string, and boolean keys compare consistently. */
@@ -291,5 +310,337 @@ export async function resolveIncludes(
         r[key] = finalMatches[0] || null;
       }
     });
+  }
+}
+
+function scopeRelationWhere(fkKey: string, fkValue: unknown, subWhere: any): any {
+  const baseWhere = { [fkKey]: fkValue };
+  if (subWhere && typeof subWhere === 'object' && Object.keys(subWhere).length > 0) {
+    return { AND: [baseWhere, subWhere] };
+  }
+  return baseWhere;
+}
+
+function unwrapConnectOrCreateWhere(where: any): any {
+  return where && typeof where === 'object' && Object.keys(where).length > 0 ? where : undefined;
+}
+
+/**
+ * Resolve nested writes for FK-holding to-one relations (e.g. `Order.user` where
+ * `Order` stores `userId`) BEFORE writing the parent row so foreign-key columns
+ * and constraints are satisfied atomically on INSERT/UPDATE.
+ */
+export async function prepareParentFkRelationWrites(
+  modelName: string,
+  relationWrites: Record<string, any>,
+  scalarData: Record<string, any>,
+  provider: TableWriteProvider,
+  existingParent: Record<string, any> | null,
+  isUpdate: boolean,
+): Promise<PendingParentFkDelete[]> {
+  const modelRelations = getRelationsForModel(modelName);
+  const pendingDeletes: PendingParentFkDelete[] = [];
+
+  for (const [relKey, relWrite] of Object.entries(relationWrites)) {
+    const relation = modelRelations[relKey];
+    if (!relation || !relWrite || typeof relWrite !== 'object') continue;
+    const { childHoldsFk, childKey, parentKey } = describeRelationDirection(modelName, relation);
+    if (childHoldsFk) continue;
+
+    const relClient = provider.table(relation.modelName);
+
+    if (relWrite.create !== undefined && relWrite.create !== null) {
+      const created = await relClient.create({ data: relWrite.create });
+      if (created && created[childKey] !== undefined) {
+        scalarData[parentKey] = created[childKey];
+      }
+      continue;
+    }
+
+    if (relWrite.connect !== undefined && relWrite.connect !== null) {
+      const target = await relClient.findFirst({ where: relWrite.connect });
+      if (!target) {
+        throw new An5NotFoundError(relation.modelName);
+      }
+      scalarData[parentKey] = target[childKey];
+      continue;
+    }
+
+    if (relWrite.connectOrCreate !== undefined && relWrite.connectOrCreate !== null) {
+      const spec = relWrite.connectOrCreate;
+      const whereObj = unwrapConnectOrCreateWhere(spec?.where);
+      const existing = whereObj ? await relClient.findFirst({ where: whereObj }) : null;
+      if (existing) {
+        scalarData[parentKey] = existing[childKey];
+      } else {
+        const created = await relClient.create({ data: spec?.create ?? {} });
+        if (created && created[childKey] !== undefined) {
+          scalarData[parentKey] = created[childKey];
+        }
+      }
+      continue;
+    }
+
+    if (!isUpdate) continue;
+
+    if (Object.prototype.hasOwnProperty.call(relWrite, 'set')) {
+      if (relWrite.set === null) {
+        scalarData[parentKey] = null;
+      } else if (relWrite.set && typeof relWrite.set === 'object') {
+        const target = await relClient.findFirst({ where: relWrite.set });
+        if (!target) {
+          throw new An5NotFoundError(relation.modelName);
+        }
+        scalarData[parentKey] = target[childKey];
+      }
+    }
+
+    if (relWrite.disconnect !== undefined && relWrite.disconnect !== null && relWrite.disconnect !== false) {
+      if (relWrite.disconnect === true) {
+        scalarData[parentKey] = null;
+      } else if (typeof relWrite.disconnect === 'object') {
+        const fkVal = existingParent ? existingParent[parentKey] : undefined;
+        if (fkVal !== undefined && fkVal !== null) {
+          const matched = await relClient.findFirst({ where: scopeRelationWhere(childKey, fkVal, relWrite.disconnect) });
+          if (matched) scalarData[parentKey] = null;
+        }
+      }
+    }
+
+    if (relWrite.delete !== undefined && relWrite.delete !== null && relWrite.delete !== false) {
+      const fkVal = existingParent ? existingParent[parentKey] : undefined;
+      if (fkVal !== undefined && fkVal !== null) {
+        if (relWrite.delete === true) {
+          scalarData[parentKey] = null;
+          pendingDeletes.push({ relClient, where: { [childKey]: fkVal } });
+        } else if (typeof relWrite.delete === 'object') {
+          const delWhere = scopeRelationWhere(childKey, fkVal, relWrite.delete);
+          const matched = await relClient.findFirst({ where: delWhere });
+          if (matched) {
+            scalarData[parentKey] = null;
+            pendingDeletes.push({ relClient, where: delWhere });
+          }
+        }
+      }
+    }
+  }
+
+  return pendingDeletes;
+}
+
+/**
+ * Execute post-write nested relation operations (`create`, `connect`, `connectOrCreate`,
+ * `set`, `update`, `updateMany`, `upsert`, `disconnect`, `delete`, `deleteMany`) across
+ * both child-FK and parent-FK relations.
+ */
+export async function applyNestedRelationWrites(
+  modelName: string,
+  parentRecord: Record<string, any>,
+  relationWrites: Record<string, any>,
+  provider: TableWriteProvider,
+  pendingParentDeletes: PendingParentFkDelete[] = [],
+  options: { isUpdate?: boolean } = {},
+): Promise<void> {
+  const modelRelations = getRelationsForModel(modelName);
+  const isUpdate = Boolean(options.isUpdate);
+
+  for (const pending of pendingParentDeletes) {
+    await pending.relClient.deleteMany({ where: pending.where });
+  }
+
+  for (const [relKey, relWrite] of Object.entries(relationWrites)) {
+    const relation = modelRelations[relKey];
+    if (!relation || !relWrite || typeof relWrite !== 'object') continue;
+
+    const { childHoldsFk, childKey, parentKey } = describeRelationDirection(modelName, relation);
+    const childClient = provider.table(relation.modelName);
+
+    if (!childHoldsFk) {
+      if (!isUpdate) continue;
+      const linkedFk = parentRecord[parentKey];
+      const selfClient = provider.table(modelName);
+      const parentFields = getFieldsForModel(modelName);
+      const idCol = Object.keys(parentFields).find(k => parentFields[k]?.isId) || (parentRecord.id !== undefined ? 'id' : parentKey);
+
+      if (relWrite.update !== undefined && relWrite.update !== null) {
+        if (linkedFk === undefined || linkedFk === null) {
+          throw new An5NotFoundError(relation.modelName);
+        }
+        const entry = Array.isArray(relWrite.update) ? relWrite.update[0] : relWrite.update;
+        const updateData = entry && typeof entry === 'object' && 'data' in entry && entry.data && typeof entry.data === 'object'
+          ? entry.data
+          : entry;
+        const updateWhere = entry && typeof entry === 'object' && 'where' in entry && entry.where
+          ? scopeRelationWhere(childKey, linkedFk, entry.where)
+          : { [childKey]: linkedFk };
+        const updatedChild = await childClient.update({ where: updateWhere, data: updateData });
+        if (!updatedChild) throw new An5NotFoundError(relation.modelName);
+      }
+
+      if (relWrite.upsert !== undefined && relWrite.upsert !== null) {
+        const up = Array.isArray(relWrite.upsert) ? relWrite.upsert[0] : relWrite.upsert;
+        const targetWhere = linkedFk !== undefined && linkedFk !== null
+          ? (up?.where ? scopeRelationWhere(childKey, linkedFk, up.where) : { [childKey]: linkedFk })
+          : null;
+        const existingChild = targetWhere ? await childClient.findFirst({ where: targetWhere }) : null;
+        if (existingChild && targetWhere) {
+          await childClient.update({ where: targetWhere, data: up?.update ?? {} });
+        } else {
+          const createdChild = await childClient.create({ data: up?.create ?? {} });
+          if (createdChild && createdChild[childKey] !== undefined && parentRecord[idCol] !== undefined) {
+            await selfClient.update({
+              where: { [idCol]: parentRecord[idCol] },
+              data: { [parentKey]: createdChild[childKey] },
+            });
+            parentRecord[parentKey] = createdChild[childKey];
+          }
+        }
+      }
+      continue;
+    }
+
+    const parentVal = parentRecord[parentKey];
+
+    if (relWrite.set !== undefined && isUpdate) {
+      await childClient.updateMany({
+        where: { [childKey]: parentVal },
+        data: { [childKey]: null },
+      });
+      if (relWrite.set !== null) {
+        const setItems = Array.isArray(relWrite.set) ? relWrite.set : [relWrite.set];
+        for (const item of setItems) {
+          const updated = await childClient.update({
+            where: item,
+            data: { [childKey]: parentVal },
+          });
+          if (!updated) throw new An5NotFoundError(relation.modelName);
+        }
+      }
+    }
+
+    if (relWrite.create !== undefined && relWrite.create !== null) {
+      const createItems = Array.isArray(relWrite.create) ? relWrite.create : [relWrite.create];
+      for (const item of createItems) {
+        await childClient.create({
+          data: {
+            ...item,
+            [childKey]: parentVal,
+          },
+        });
+      }
+    }
+
+    if (relWrite.connect !== undefined && relWrite.connect !== null) {
+      const connectItems = Array.isArray(relWrite.connect) ? relWrite.connect : [relWrite.connect];
+      for (const item of connectItems) {
+        const updated = await childClient.update({
+          where: item,
+          data: { [childKey]: parentVal },
+        });
+        if (!updated) throw new An5NotFoundError(relation.modelName);
+      }
+    }
+
+    if (relWrite.connectOrCreate !== undefined && relWrite.connectOrCreate !== null) {
+      const entries = Array.isArray(relWrite.connectOrCreate) ? relWrite.connectOrCreate : [relWrite.connectOrCreate];
+      for (const entry of entries) {
+        const whereObj = unwrapConnectOrCreateWhere(entry?.where);
+        const existing = whereObj ? await childClient.findFirst({ where: whereObj }) : null;
+        if (existing) {
+          await childClient.update({ where: whereObj, data: { [childKey]: parentVal } });
+        } else {
+          await childClient.create({
+            data: {
+              ...(entry?.create ?? {}),
+              [childKey]: parentVal,
+            },
+          });
+        }
+      }
+    }
+
+    if (!isUpdate) continue;
+
+    if (relWrite.update !== undefined && relWrite.update !== null) {
+      const updates = Array.isArray(relWrite.update) ? relWrite.update : [relWrite.update];
+      for (const u of updates) {
+        if (!u || typeof u !== 'object') continue;
+        await childClient.update({
+          where: scopeRelationWhere(childKey, parentVal, u.where),
+          data: u.data,
+        });
+      }
+    }
+
+    if (relWrite.updateMany !== undefined && relWrite.updateMany !== null) {
+      const updates = Array.isArray(relWrite.updateMany) ? relWrite.updateMany : [relWrite.updateMany];
+      for (const u of updates) {
+        if (!u || typeof u !== 'object') continue;
+        await childClient.updateMany({
+          where: scopeRelationWhere(childKey, parentVal, u.where),
+          data: u.data,
+        });
+      }
+    }
+
+    if (relWrite.upsert !== undefined && relWrite.upsert !== null) {
+      const upserts = Array.isArray(relWrite.upsert) ? relWrite.upsert : [relWrite.upsert];
+      for (const up of upserts) {
+        if (!up || typeof up !== 'object') continue;
+        const scopedWhere = scopeRelationWhere(childKey, parentVal, up.where);
+        const existing = await childClient.findFirst({ where: scopedWhere });
+        if (existing) {
+          await childClient.update({ where: scopedWhere, data: up.update });
+        } else {
+          await childClient.create({
+            data: {
+              ...(up.create ?? {}),
+              [childKey]: parentVal,
+            },
+          });
+        }
+      }
+    }
+
+    if (relWrite.disconnect !== undefined && relWrite.disconnect !== null && relWrite.disconnect !== false) {
+      if (relWrite.disconnect === true) {
+        await childClient.updateMany({
+          where: { [childKey]: parentVal },
+          data: { [childKey]: null },
+        });
+      } else {
+        const discs = Array.isArray(relWrite.disconnect) ? relWrite.disconnect : [relWrite.disconnect];
+        for (const disc of discs) {
+          await childClient.updateMany({
+            where: scopeRelationWhere(childKey, parentVal, disc),
+            data: { [childKey]: null },
+          });
+        }
+      }
+    }
+
+    if (relWrite.delete !== undefined && relWrite.delete !== null && relWrite.delete !== false) {
+      if (relWrite.delete === true) {
+        await childClient.deleteMany({
+          where: { [childKey]: parentVal },
+        });
+      } else {
+        const dels = Array.isArray(relWrite.delete) ? relWrite.delete : [relWrite.delete];
+        for (const delItem of dels) {
+          await childClient.deleteMany({
+            where: scopeRelationWhere(childKey, parentVal, delItem),
+          });
+        }
+      }
+    }
+
+    if (relWrite.deleteMany !== undefined && relWrite.deleteMany !== null) {
+      const dels = Array.isArray(relWrite.deleteMany) ? relWrite.deleteMany : [relWrite.deleteMany];
+      for (const delWhere of dels) {
+        await childClient.deleteMany({
+          where: scopeRelationWhere(childKey, parentVal, delWhere),
+        });
+      }
+    }
   }
 }

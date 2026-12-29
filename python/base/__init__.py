@@ -20,6 +20,7 @@ from .sql import (
     _build_order_by,
     _resolve_table,
     _quote_table,
+    describe_relation_direction,
     normalize_cursor_pagination,
     normalize_distinct_fields,
     normalize_omit_fields,
