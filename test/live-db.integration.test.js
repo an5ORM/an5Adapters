@@ -144,7 +144,7 @@ async function runDialect(target) {
 
     const distinctByCategory = await table.findMany({
       distinct: 'category',
-      orderBy: { score: 'desc' },
+      orderBy: [{ score: 'desc' }, { id: 'asc' }],
     });
     assert.deepStrictEqual(distinctByCategory.map((row) => row.id), ['i2', 'i3'], `${dialect}: distinct by category`);
     assert.strictEqual('__an5_rn' in distinctByCategory[0], false, `${dialect}: __an5_rn stripped`);
