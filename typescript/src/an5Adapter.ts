@@ -87,6 +87,7 @@ import {
   buildHaving,
   buildOrderBy,
   normalizeAggregateFields,
+  normalizeDistinctFields,
   parseWhere,
   preparePositionalRawQuery,
   quote,
@@ -826,11 +827,11 @@ export class ViewClient<T = any> {
   public get dialect(): Dialect { return this.tableClient.dialect; }
   public get tableName(): string { return this.tableClient.tableName; }
 
-  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; select?: any; include?: any }): Promise<T[]> {
+  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; select?: any; include?: any; distinct?: string | string[] }): Promise<T[]> {
     return this.tableClient.findMany(args);
   }
 
-  async findFirst(args?: { where?: any; orderBy?: any; select?: any; include?: any }): Promise<T | null> {
+  async findFirst(args?: { where?: any; orderBy?: any; select?: any; include?: any; distinct?: string | string[] }): Promise<T | null> {
     return this.tableClient.findFirst(args);
   }
 
@@ -1119,50 +1120,37 @@ export class AdapterTableClient<T = any> {
     });
   }
 
-  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; select?: any; include?: any }): Promise<T[]> {
-    const params: Record<string, any> = {};
-    const whereCtx = this.whereContext();
-    const whereSql = parseWhere(this.modelName, args?.where, params, this.dialect, '', whereCtx);
-    const orderSql = buildOrderBy(args?.orderBy, this.dialect);
-    const take = args?.take;
-    const skip = args?.skip;
+  private buildSelectQuery(
+    cols: string,
+    fromTarget: string,
+    whereSql: string,
+    orderSql: string,
+    skip?: number,
+    take?: number,
+  ): string {
     const hasSkip = skip !== undefined && skip !== null;
-
-    let cols = "*";
-    const hasInclude = Boolean(args?.include && typeof args.include === 'object' && Object.keys(args.include).length > 0);
-    if (args?.select && typeof args.select === "object") {
-      const relationKeys = getRelationsForModel(this.modelName);
-      const selectKeys = Array.isArray(args.select) ? args.select : Object.keys(args.select).filter(k => args.select[k] === true);
-      const hasRelationSelect = selectKeys.some(k => k === '_count' || relationKeys[k]);
-      const fields = getFieldsForModel(this.modelName);
-      const selectedKeys = selectKeys.filter(k => typeof k === 'string' && (Object.keys(fields).length === 0 || fields[k]));
-      if (selectedKeys.length > 0 && !hasRelationSelect && !hasInclude) {
-        cols = selectedKeys.map(k => quote(k, this.dialect)).join(", ");
-      }
-    }
-
     let query: string;
     if (take !== undefined && !hasSkip) {
       if (this.dialect === 'postgres' || this.dialect === 'mysql' || this.dialect === 'sqlite') {
-        query = `SELECT ${cols} FROM ${this.tableName}`;
+        query = `SELECT ${cols} FROM ${fromTarget}`;
         if (whereSql) query += ` WHERE ${whereSql}`;
         if (orderSql) query += ` ${orderSql}`;
         query += ` LIMIT ${take}`;
       } else {
-        query = `SELECT TOP (${take}) ${cols} FROM ${this.tableName}${this.nolock}`;
+        query = `SELECT TOP (${take}) ${cols} FROM ${fromTarget}`;
         if (whereSql) query += ` WHERE ${whereSql}`;
         if (orderSql) query += ` ${orderSql}`;
       }
     } else if (hasSkip) {
       if (this.dialect === 'postgres' || this.dialect === 'mysql' || this.dialect === 'sqlite') {
-        query = `SELECT ${cols} FROM ${this.tableName}`;
+        query = `SELECT ${cols} FROM ${fromTarget}`;
         if (whereSql) query += ` WHERE ${whereSql}`;
         if (orderSql) query += ` ${orderSql}`;
         const limit = take ?? (this.dialect === 'sqlite' ? '-1' : this.dialect === 'mysql' ? '18446744073709551615' : 'ALL');
         query += ` LIMIT ${limit} OFFSET ${skip}`;
       } else {
         // mssql requires ORDER BY before OFFSET/FETCH
-        query = `SELECT ${cols} FROM ${this.tableName}${this.nolock}`;
+        query = `SELECT ${cols} FROM ${fromTarget}`;
         if (whereSql) query += ` WHERE ${whereSql}`;
         query += ` ${orderSql || 'ORDER BY (SELECT NULL)'}`;
         query += ` OFFSET ${skip} ROWS`;
@@ -1171,12 +1159,56 @@ export class AdapterTableClient<T = any> {
         }
       }
     } else {
-      query = `SELECT ${cols} FROM ${this.tableName}${this.nolock}`;
+      query = `SELECT ${cols} FROM ${fromTarget}`;
       if (whereSql) query += ` WHERE ${whereSql}`;
       if (orderSql) query += ` ${orderSql}`;
     }
+    return query;
+  }
 
-    const rows = this.decodeVectorFields(await this.doExec<T>(query, params));
+  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; select?: any; include?: any; distinct?: string | string[] }): Promise<T[]> {
+    const params: Record<string, any> = {};
+    const fields = getFieldsForModel(this.modelName);
+    const distinctCols = normalizeDistinctFields(args?.distinct, this.modelName, fields);
+    const whereCtx = this.whereContext();
+    const whereSql = parseWhere(this.modelName, args?.where, params, this.dialect, '', whereCtx);
+    const orderSql = buildOrderBy(args?.orderBy, this.dialect);
+    const take = args?.take;
+    const skip = args?.skip;
+
+    let cols = "*";
+    const hasInclude = Boolean(args?.include && typeof args.include === 'object' && Object.keys(args.include).length > 0);
+    if (args?.select && typeof args.select === "object") {
+      const relationKeys = getRelationsForModel(this.modelName);
+      const selectKeys = Array.isArray(args.select) ? args.select : Object.keys(args.select).filter(k => args.select[k] === true);
+      const hasRelationSelect = selectKeys.some(k => k === '_count' || relationKeys[k]);
+      const selectedKeys = selectKeys.filter(k => typeof k === 'string' && (Object.keys(fields).length === 0 || fields[k]));
+      if (selectedKeys.length > 0 && !hasRelationSelect && !hasInclude) {
+        cols = selectedKeys.map(k => quote(k, this.dialect)).join(", ");
+      }
+    }
+
+    let query: string;
+    if (distinctCols.length > 0) {
+      const rnCol = quote('__an5_rn', this.dialect);
+      const partitionBy = distinctCols.map(c => quote(c, this.dialect)).join(', ');
+      const windowOrder = orderSql ? ` ${orderSql}` : (this.dialect === 'mssql' ? ' ORDER BY (SELECT NULL)' : '');
+      const inner = `SELECT *, ROW_NUMBER() OVER (PARTITION BY ${partitionBy}${windowOrder}) AS ${rnCol} FROM ${this.tableName}${this.nolock}${whereSql ? ` WHERE ${whereSql}` : ''}`;
+      const distinctAlias = quote('__an5_distinct', this.dialect);
+      query = this.buildSelectQuery(cols, `(${inner}) AS ${distinctAlias}`, `${rnCol} = 1`, orderSql, skip, take);
+    } else {
+      query = this.buildSelectQuery(cols, `${this.tableName}${this.nolock}`, whereSql, orderSql, skip, take);
+    }
+
+    let rawRows = await this.doExec<T>(query, params);
+    if (distinctCols.length > 0 && cols === '*') {
+      rawRows = rawRows.map((row: any) => {
+        if (!row || typeof row !== 'object' || !('__an5_rn' in row)) return row;
+        const { __an5_rn, ...rest } = row;
+        return rest as T;
+      });
+    }
+    const rows = this.decodeVectorFields(rawRows);
 
     if (args?.include) {
       await resolveIncludes(this.modelName, rows, args.include, this.adapter);
@@ -1191,7 +1223,7 @@ export class AdapterTableClient<T = any> {
     return rows;
   }
 
-  async findFirst(args?: { where?: any; orderBy?: any; select?: any; include?: any }): Promise<T | null> {
+  async findFirst(args?: { where?: any; orderBy?: any; select?: any; include?: any; distinct?: string | string[] }): Promise<T | null> {
     const rows = await this.findMany({ ...args, take: 1 });
     return rows[0] ?? null;
   }

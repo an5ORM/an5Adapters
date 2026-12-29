@@ -19,6 +19,7 @@ from .sql import (
     _build_order_by,
     _resolve_table,
     _quote_table,
+    normalize_distinct_fields,
     prepare_raw_query,
     resolve_relation_keys,
 )

@@ -142,6 +142,13 @@ async function runDialect(target) {
     assert.strictEqual(groupByCategory.a, 35, `${dialect}: groupBy category a`);
     assert.strictEqual(groupByCategory.null, 20, `${dialect}: groupBy category null`);
 
+    const distinctByCategory = await table.findMany({
+      distinct: 'category',
+      orderBy: { score: 'desc' },
+    });
+    assert.deepStrictEqual(distinctByCategory.map((row) => row.id), ['i2', 'i3'], `${dialect}: distinct by category`);
+    assert.strictEqual('__an5_rn' in distinctByCategory[0], false, `${dialect}: __an5_rn stripped`);
+
     await assert.rejects(
       () => adapter.$transaction(async (tx) => {
         await tx.table('liveItem').updateMany({ where: { id: 'i1' }, data: { score: { set: 999 } } });

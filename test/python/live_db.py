@@ -153,6 +153,12 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
         if [r["name"] for r in view_rows] != ["Alice", "Bob"]:
             raise AssertionError(f"{label}: unexpected view rows {view_rows!r}")
 
+        distinct_posts = posts.find_many(distinct="authorId", where={"authorId": {"not": None}}, order_by={"published": "desc"})
+        if sorted(r["authorId"] for r in distinct_posts) != ["u1", "u2"] or len(distinct_posts) != 2:
+            raise AssertionError(f"{label}: unexpected distinct posts {distinct_posts!r}")
+        if "__an5_rn" in distinct_posts[0]:
+            raise AssertionError(f"{label}: internal __an5_rn leaked in distinct result")
+
         # 4b. Portable raw SQL placeholders across live SQLite, PostgreSQL, MySQL, and MSSQL.
         raw_q = adapter.query_raw(
             f"SELECT {q('id')}, {q('name')} FROM {q_users} WHERE {q('score')} >= ? AND {q('name')} LIKE '%i%' ORDER BY {q('name')} ASC",

@@ -106,6 +106,7 @@ class UserFindManyArgs:
     order_by: Optional[UserOrderByInput] = None
     take: Optional[int] = None
     skip: int = 0
+    distinct: Optional[Any] = None
     select: Optional[Any] = None
     include: Optional[Any] = None
 
@@ -114,6 +115,7 @@ class UserFindManyArgs:
 class UserFindFirstArgs:
     where: Optional[UserWhereInput] = None
     order_by: Optional[UserOrderByInput] = None
+    distinct: Optional[Any] = None
     select: Optional[Any] = None
     include: Optional[Any] = None
 
@@ -792,6 +794,24 @@ class QuerySemantics(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 authors.delete(where={})
+
+            # Distinct queries (snake_case alias, List[str], ordering + pagination, strict unknown rejection)
+            set_adapter_metadata(TEST_METADATA)
+            db.execute("CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT, isActive INTEGER, score INTEGER, createdAt TEXT)")
+            db.user.create({"id": "u1", "email": "dup@example.com", "is_active": True, "score": 10, "created_at": "2026-01-01"})
+            db.user.create({"id": "u2", "email": "dup@example.com", "is_active": True, "score": 40, "created_at": "2026-01-02"})
+            db.user.create({"id": "u3", "email": "solo@example.com", "is_active": True, "score": 25, "created_at": "2026-01-03"})
+            top_per_active = db.user.find_many(
+                UserFindManyArgs(distinct=["is_active", "email"], order_by=UserOrderByInput(score="desc"))
+            )
+            self.assertEqual([r["id"] for r in top_per_active], ["u2", "u3"])
+            self.assertNotIn("__an5_rn", top_per_active[0])
+            distinct_first = db.user.find_first(distinct="is_active", order_by={"score": "desc"})
+            self.assertEqual(distinct_first["id"], "u2")
+            paginated_distinct = db.user.find_many(distinct="email", order_by={"score": "desc"}, skip=1, take=1)
+            self.assertEqual([r["id"] for r in paginated_distinct], ["u3"])
+            with self.assertRaises(ValueError):
+                db.user.find_many(distinct="does_not_exist")
         finally:
             db.close()
             set_adapter_metadata({})

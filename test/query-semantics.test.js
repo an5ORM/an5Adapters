@@ -1672,4 +1672,49 @@ nodeTest('SheetsTableClient expands headers, computes typed aggregate(), bounds 
   });
   assert.deepEqual(closeSheetsDot.map((r) => r.id), ['v1']);
   await assert.rejects(() => vecClient.vectorSearch({ vector: [1, 0, 0], maxDistance: Number.POSITIVE_INFINITY }), /finite number/);
+
+  // 6. distinct on both Google Sheets and SQLite
+  const sheetDistinctRows = [
+    ['id', 'group', 'score'],
+    ['s1', 'a', '10'],
+    ['s2', 'a', '50'],
+    ['s3', 'b', '20'],
+    ['s4', '', '5'],
+    ['s5', '', '40'],
+  ];
+  const sheetDistinctClient = new SheetsTableClient({
+    config: { spreadsheetId: 'distinct-sheet' },
+    getSheets: async () => ({
+      spreadsheets: {
+        values: {
+          get: async () => ({ data: { values: sheetDistinctRows } }),
+        },
+      },
+    }),
+  }, 'DistinctSheet');
+  const sheetsDistinct = await sheetDistinctClient.findMany({
+    distinct: 'group',
+    orderBy: { score: 'desc' },
+  });
+  assert.deepEqual(sheetsDistinct.map((r) => r.id), ['s2', 's5', 's3']);
+  await assert.rejects(() => sheetDistinctClient.findMany({ distinct: [''] }), /non-empty field name/);
+
+  const { createAn5Adapter } = require('../dist/index.js');
+  const sqliteDb = createAn5Adapter({ connectionString: ':memory:' });
+  try {
+    await sqliteDb._executeRaw('CREATE TABLE items (id TEXT PRIMARY KEY, grp TEXT, tag TEXT, rank INTEGER)');
+    await sqliteDb._executeRaw(
+      "INSERT INTO items (id, grp, tag, rank) VALUES ('1', 'a', 'x', 10), ('2', 'a', 'x', 30), ('3', 'b', 'y', 20), ('4', NULL, 'z', 5), ('5', NULL, 'z', 25)",
+    );
+    const sqlDistinct = await sqliteDb.table('items').findMany({
+      distinct: ['grp', 'tag'],
+      orderBy: { rank: 'desc' },
+      skip: 1,
+      take: 2,
+    });
+    assert.deepEqual(sqlDistinct.map((r) => r.id), ['5', '3']);
+    assert.equal('__an5_rn' in sqlDistinct[0], false);
+  } finally {
+    await sqliteDb.$disconnect();
+  }
 });

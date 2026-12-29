@@ -7,12 +7,12 @@ import re
 import uuid
 from typing import Any, Dict, Generic, List, Optional, TypeVar
 try:
-    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_distinct_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from .base.sql import _normalize_dataclass_dict, _sanitize_param_name
     from .base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from .base.vector_providers import VectorProviderError
 except ImportError:
-    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_distinct_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from base.sql import _normalize_dataclass_dict, _sanitize_param_name
     from base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from base.vector_providers import VectorProviderError
@@ -76,7 +76,7 @@ def _is_find_args_dataclass(obj: Any) -> bool:
     if not is_dataclass(obj) or isinstance(obj, type):
         return False
     names = {f.name for f in dc_fields(obj)}
-    return "where" in names and names.issubset({"where", "order_by", "take", "skip", "select", "include"})
+    return "where" in names and names.issubset({"where", "order_by", "take", "skip", "distinct", "select", "include"})
 
 
 def _is_group_by_args_dataclass(obj: Any) -> bool:
@@ -800,7 +800,7 @@ class AdapterTableClient(Generic[T]):
             }
         return fields
 
-    def find_many(self, where=None, order_by=None, skip: int = 0, take: Optional[int] = None, select=None, include=None) -> List[T]:
+    def find_many(self, where=None, order_by=None, skip: int = 0, take: Optional[int] = None, select=None, include=None, distinct=None) -> List[T]:
         if _is_find_args_dataclass(where):
             args = where
             where = args.where
@@ -814,7 +814,10 @@ class AdapterTableClient(Generic[T]):
                 select = getattr(args, "select", None)
             if include is None:
                 include = getattr(args, "include", None)
+            if distinct is None:
+                distinct = getattr(args, "distinct", None)
 
+        distinct_cols = normalize_distinct_fields(distinct, self._model)
         select = _resolve_select(self._model, select)
         include = _resolve_include(self._model, include)
 
@@ -824,21 +827,36 @@ class AdapterTableClient(Generic[T]):
 
         relations = get_relations_for_model(self._model)
         has_include = bool(include and isinstance(include, dict) and any(include.values()))
-        cols = "SELECT *"
+        col_expr = "*"
         if select and len(_selected_fields(select)) > 0 and not _has_relation_select(select, relations) and not has_include:
-            cols = "SELECT " + ", ".join(_quote(c, self._dialect) for c in _selected_fields(select))
+            col_expr = ", ".join(_quote(c, self._dialect) for c in _selected_fields(select))
 
-        query = f"{cols} FROM {self._table_sql}{self._nolock}"
-        if where_sql:
-            query += f" WHERE {where_sql}"
-        if order_sql:
-            query += f" {order_sql}"
-        query += self._pagination(take, skip, order_sql)
+        if distinct_cols:
+            rn_col = _quote("__an5_rn", self._dialect)
+            partition_by = ", ".join(_quote(c, self._dialect) for c in distinct_cols)
+            window_order = f" {order_sql}" if order_sql else (" ORDER BY (SELECT NULL)" if self._dialect == DIALECT_MSSQL else "")
+            inner_where = f" WHERE {where_sql}" if where_sql else ""
+            inner = f"SELECT *, ROW_NUMBER() OVER (PARTITION BY {partition_by}{window_order}) AS {rn_col} FROM {self._table_sql}{self._nolock}{inner_where}"
+            distinct_alias = _quote("__an5_distinct", self._dialect)
+            query = f"SELECT {col_expr} FROM ({inner}) AS {distinct_alias} WHERE {rn_col} = 1"
+            if order_sql:
+                query += f" {order_sql}"
+            query += self._pagination(take, skip, order_sql)
+        else:
+            query = f"SELECT {col_expr} FROM {self._table_sql}{self._nolock}"
+            if where_sql:
+                query += f" WHERE {where_sql}"
+            if order_sql:
+                query += f" {order_sql}"
+            query += self._pagination(take, skip, order_sql)
 
         if take is not None and _to_non_negative_int(take) == 0:
             rows = []
         else:
-            rows = self._decode_vector_fields(self._adapter.exec(query, list(params.values())))
+            raw_rows = self._adapter.exec(query, list(params.values()))
+            if distinct_cols and col_expr == "*":
+                raw_rows = [{k: v for k, v in r.items() if k != "__an5_rn"} for r in raw_rows]
+            rows = self._decode_vector_fields(raw_rows)
 
         if include:
             _resolve_includes(self._model, rows, include, self._adapter)
@@ -848,7 +866,7 @@ class AdapterTableClient(Generic[T]):
             rows = [_project_fields(r, select, _collect_include_keys(include)) for r in rows]
         return rows
 
-    def find_first(self, where=None, order_by=None, select=None, include=None) -> Optional[T]:
+    def find_first(self, where=None, order_by=None, select=None, include=None, distinct=None) -> Optional[T]:
         if _is_find_args_dataclass(where):
             args = where
             where = args.where
@@ -858,7 +876,9 @@ class AdapterTableClient(Generic[T]):
                 select = getattr(args, "select", None)
             if include is None:
                 include = getattr(args, "include", None)
-        rows = self.find_many(where=where, order_by=order_by, take=1, select=select, include=include)
+            if distinct is None:
+                distinct = getattr(args, "distinct", None)
+        rows = self.find_many(where=where, order_by=order_by, take=1, select=select, include=include, distinct=distinct)
         return rows[0] if rows else None
 
     def find_unique(self, where: Any, select=None, include=None) -> Optional[T]:

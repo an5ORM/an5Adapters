@@ -1,7 +1,7 @@
 import { generateUUID } from '../base/uuid';
 import { getFieldsForModel, getRelationsForModel, resolveIdField, resolveRelationKeys } from '../base/metadata';
 import { collectIncludeKeys, hasRelationSelection, joinKeyToken, projectFields, resolveIncludes } from '../base/relations';
-import { normalizeAggregateFields, resolveCountFieldTargets } from '../base/sql';
+import { normalizeAggregateFields, normalizeDistinctFields, resolveCountFieldTargets } from '../base/sql';
 import { normalizeMaxDistance } from '../sqlite/vector';
 import type { An5SheetsAdapter } from './adapter';
 import {
@@ -310,13 +310,24 @@ export class SheetsTableClient<T = any> {
 
   // ── CRUD ────────────────────────────────────────────────────────────────────
 
-  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; include?: any; select?: any }): Promise<T[]> {
+  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; include?: any; select?: any; distinct?: string | string[] }): Promise<T[]> {
+    const distinctCols = normalizeDistinctFields(args?.distinct, this.modelName, this.fields);
     const { headers, rows } = await this.readAllRows();
     if (headers.length === 0) return [];
 
     let filtered = await this.filterRows(rows, args?.where);
     const orderSql = buildOrderBy(args?.orderBy);
     if (orderSql) filtered = sortRows(filtered, orderSql);
+
+    if (distinctCols.length > 0) {
+      const seenKeys = new Set<string>();
+      filtered = filtered.filter((row) => {
+        const key = JSON.stringify(distinctCols.map(col => (row as any)[col] ?? null));
+        if (seenKeys.has(key)) return false;
+        seenKeys.add(key);
+        return true;
+      });
+    }
 
     const skip = typeof args?.skip === 'number' && Number.isFinite(args.skip) && args.skip >= 0
       ? Math.floor(args.skip)
@@ -332,7 +343,7 @@ export class SheetsTableClient<T = any> {
     return this.finalizeRows(cleanRows, args);
   }
 
-  async findFirst(args?: { where?: any; orderBy?: any; include?: any; select?: any }): Promise<T | null> {
+  async findFirst(args?: { where?: any; orderBy?: any; include?: any; select?: any; distinct?: string | string[] }): Promise<T | null> {
     const rows = await this.findMany({ ...args, take: 1 });
     return rows[0] ?? null;
   }

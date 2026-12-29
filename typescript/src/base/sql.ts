@@ -884,3 +884,39 @@ export function resolveCountFieldTargets(countSpec: unknown): string[] | null {
   }
   return null;
 }
+
+/** Validates and deduplicates `distinct` scalar field names (`string` or `string[]`). */
+export function normalizeDistinctFields(
+  distinct: unknown,
+  modelName?: string,
+  knownFields?: Record<string, unknown>,
+): string[] {
+  if (distinct === undefined || distinct === null) return [];
+  let raw: unknown[];
+  if (typeof distinct === 'string') {
+    raw = [distinct];
+  } else if (Array.isArray(distinct)) {
+    if (distinct.length === 0) return [];
+    raw = distinct;
+  } else {
+    throw new TypeError('distinct must be a field name or an array of field names');
+  }
+
+  const fieldKeys = knownFields ? Object.keys(knownFields) : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string' || !entry.trim()) {
+      throw new TypeError('distinct must contain only non-empty field name strings');
+    }
+    const trimmed = entry.trim();
+    if (fieldKeys.length > 0 && !Object.prototype.hasOwnProperty.call(knownFields, trimmed)) {
+      throw new Error(`Unknown distinct field '${trimmed}' on '${modelName ?? 'model'}'`);
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}

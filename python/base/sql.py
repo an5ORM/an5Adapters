@@ -531,6 +531,32 @@ def _build_order_by(order_by: Any, dialect: str, model_name: Optional[str] = Non
     return f"ORDER BY {', '.join(parts)}" if parts else ""
 
 
+def normalize_distinct_fields(distinct: Any, model_name: Optional[str] = None) -> List[str]:
+    """Validates and deduplicates `distinct` scalar field names (`str` or sequence)."""
+    if distinct is None:
+        return []
+    if isinstance(distinct, str):
+        raw = [distinct]
+    elif isinstance(distinct, (list, tuple)):
+        if not distinct:
+            return []
+        raw = list(distinct)
+    else:
+        raise ValueError("distinct must be a field name or a list of field names")
+
+    seen = set()
+    out: List[str] = []
+    for entry in raw:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError("distinct must contain only non-empty field name strings")
+        trimmed = entry.strip()
+        resolved = resolve_field_name(model_name, trimmed, strict=True) if model_name else trimmed
+        if resolved not in seen:
+            seen.add(resolved)
+            out.append(resolved)
+    return out
+
+
 # ─── Table name resolution ─────────────────────────────────────────────────────────
 
 def _resolve_table(model_name: str) -> str:

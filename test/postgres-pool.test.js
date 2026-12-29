@@ -890,3 +890,77 @@ test('Postgres TableClient vectorSearch pushes maxDistance to SQL and decodes hy
     setAdapterMetadata({});
   }
 });
+
+test('AdapterTableClient.findMany and findFirst support distinct with ROW_NUMBER across dialects', async () => {
+  const { An5Adapter, setAdapterMetadata } = require('../dist/index.js');
+  setAdapterMetadata({
+    modelToTable: { Event: 'events' },
+    modelFields: {
+      Event: {
+        id: { ts: 'string', sql: 'TEXT', isId: true },
+        category: { ts: 'string', sql: 'TEXT' },
+        status: { ts: 'string', sql: 'TEXT' },
+        score: { ts: 'number', sql: 'INT' },
+      },
+    },
+  });
+
+  try {
+    const pgQueries = [];
+    const pg = Object.create(An5Adapter.prototype);
+    pg.dialect = 'postgres';
+    pg._engine = {
+      dialect: 'postgres',
+      vectorSupport: null,
+      exec: async (sql, params) => {
+        pgQueries.push({ sql, params });
+        return [{ id: 'e2', category: 'news', status: 'open', score: 90, __an5_rn: 1 }];
+      },
+      executeRaw: async () => 0,
+    };
+
+    const pgEvents = pg.table('Event');
+    const rows = await pgEvents.findMany({
+      where: { status: 'open' },
+      distinct: ['category', 'category'],
+      orderBy: [{ score: 'desc' }],
+      skip: 1,
+      take: 2,
+    });
+    assert.deepStrictEqual(rows, [{ id: 'e2', category: 'news', status: 'open', score: 90 }]);
+    assert.match(
+      pgQueries[0].sql,
+      /^SELECT \* FROM \(SELECT \*, ROW_NUMBER\(\) OVER \(PARTITION BY "category" ORDER BY "score" DESC\) AS "__an5_rn" FROM "events" WHERE "status" = @status\) AS "__an5_distinct" WHERE "__an5_rn" = 1 ORDER BY "score" DESC LIMIT 2 OFFSET 1$/,
+    );
+
+    const firstDistinct = await pgEvents.findFirst({ distinct: 'category' });
+    assert.strictEqual(firstDistinct.id, 'e2');
+    assert.match(
+      pgQueries[1].sql,
+      /ROW_NUMBER\(\) OVER \(PARTITION BY "category"\) AS "__an5_rn"/,
+    );
+
+    const msQueries = [];
+    const ms = Object.create(An5Adapter.prototype);
+    ms.dialect = 'mssql';
+    ms._engine = {
+      dialect: 'mssql',
+      vectorSupport: null,
+      exec: async (sql, params) => {
+        msQueries.push({ sql, params });
+        return [{ id: 'e1' }];
+      },
+      executeRaw: async () => 0,
+    };
+    await ms.table('Event').findMany({ distinct: 'category', select: { id: true } });
+    assert.match(
+      msQueries[0].sql,
+      /ROW_NUMBER\(\) OVER \(PARTITION BY \[category\] ORDER BY \(SELECT NULL\)\) AS \[__an5_rn\]/,
+    );
+
+    await assert.rejects(() => pgEvents.findMany({ distinct: '' }), /non-empty field name/);
+    await assert.rejects(() => pgEvents.findMany({ distinct: ['missingField'] }), /Unknown distinct field/);
+  } finally {
+    setAdapterMetadata({});
+  }
+});
