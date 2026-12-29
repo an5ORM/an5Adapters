@@ -1,7 +1,7 @@
 import { generateUUID } from '../base/uuid';
 import { getFieldsForModel, getRelationsForModel, resolveIdField, resolveRelationKeys } from '../base/metadata';
 import { collectIncludeKeys, hasRelationSelection, joinKeyToken, omitFields, projectFields, resolveIncludes } from '../base/relations';
-import { normalizeAggregateFields, normalizeDistinctFields, normalizeOmitFields, resolveCountFieldTargets } from '../base/sql';
+import { An5NotFoundError, normalizeAggregateFields, normalizeDistinctFields, normalizeOmitFields, resolveCountFieldTargets } from '../base/sql';
 import { normalizeMaxDistance } from '../sqlite/vector';
 import type { An5SheetsAdapter } from './adapter';
 import {
@@ -353,8 +353,24 @@ export class SheetsTableClient<T = any> {
     return rows[0] ?? null;
   }
 
+  async findFirstOrThrow(args?: { where?: any; orderBy?: any; include?: any; select?: any; omit?: any; distinct?: string | string[] }): Promise<T> {
+    const row = await this.findFirst(args);
+    if (row === null) {
+      throw new An5NotFoundError(`No ${this.modelName} record found`, this.modelName);
+    }
+    return row;
+  }
+
   async findUnique(args: { where: any; include?: any; select?: any; omit?: any }): Promise<T | null> {
     return this.findFirst({ where: args.where, include: args.include, select: args.select, omit: args.omit });
+  }
+
+  async findUniqueOrThrow(args: { where: any; include?: any; select?: any; omit?: any }): Promise<T> {
+    const row = await this.findUnique(args);
+    if (row === null) {
+      throw new An5NotFoundError(`No ${this.modelName} record found`, this.modelName);
+    }
+    return row;
   }
 
   async count(args?: { where?: any }): Promise<number> {

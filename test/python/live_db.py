@@ -163,6 +163,16 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
         if omitted_user is None or omitted_user.get("id") != "u1" or "score" in omitted_user:
             raise AssertionError(f"{label}: unexpected omit result {omitted_user!r}")
 
+        found_user = users.find_unique_or_throw(where={"id": "u1"})
+        if found_user.get("id") != "u1":
+            raise AssertionError(f"{label}: unexpected find_unique_or_throw result {found_user!r}")
+        try:
+            users.find_first_or_throw(where={"id": "missing-live-user"})
+            raise AssertionError(f"{label}: find_first_or_throw should fail on missing row")
+        except LookupError as err:
+            if getattr(err, "code", None) != "P2025":
+                raise AssertionError(f"{label}: expected P2025 error code, got {err!r}")
+
         # 4b. Portable raw SQL placeholders across live SQLite, PostgreSQL, MySQL, and MSSQL.
         raw_q = adapter.query_raw(
             f"SELECT {q('id')}, {q('name')} FROM {q_users} WHERE {q('score')} >= ? AND {q('name')} LIKE '%i%' ORDER BY {q('name')} ASC",

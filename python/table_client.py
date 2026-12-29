@@ -7,12 +7,12 @@ import re
 import uuid
 from typing import Any, Dict, Generic, List, Optional, TypeVar
 try:
-    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from .base.sql import _normalize_dataclass_dict, _sanitize_param_name
     from .base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from .base.vector_providers import VectorProviderError
 except ImportError:
-    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from base.sql import _normalize_dataclass_dict, _sanitize_param_name
     from base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from base.vector_providers import VectorProviderError
@@ -946,8 +946,20 @@ class AdapterTableClient(Generic[T]):
         rows = self.find_many(where=where, order_by=order_by, take=1, select=select, include=include, distinct=distinct, omit=omit)
         return rows[0] if rows else None
 
+    def find_first_or_throw(self, where=None, order_by=None, select=None, include=None, distinct=None, omit=None) -> T:
+        row = self.find_first(where=where, order_by=order_by, select=select, include=include, distinct=distinct, omit=omit)
+        if row is None:
+            raise An5NotFoundError(model_name=self._model)
+        return row
+
     def find_unique(self, where: Any, select=None, include=None, omit=None) -> Optional[T]:
         return self.find_first(where=where, select=select, include=include, omit=omit)
+
+    def find_unique_or_throw(self, where: Any, select=None, include=None, omit=None) -> T:
+        row = self.find_unique(where=where, select=select, include=include, omit=omit)
+        if row is None:
+            raise An5NotFoundError(model_name=self._model)
+        return row
 
     def count(self, where=None) -> int:
         params: Dict = {}
@@ -1836,8 +1848,14 @@ class ViewClient:
     def find_first(self, *args, **kwargs):
         return self._client.find_first(*args, **kwargs)
 
+    def find_first_or_throw(self, *args, **kwargs):
+        return self._client.find_first_or_throw(*args, **kwargs)
+
     def find_unique(self, *args, **kwargs):
         return self._client.find_unique(*args, **kwargs)
+
+    def find_unique_or_throw(self, *args, **kwargs):
+        return self._client.find_unique_or_throw(*args, **kwargs)
 
     def count(self, *args, **kwargs):
         return self._client.count(*args, **kwargs)

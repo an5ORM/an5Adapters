@@ -850,6 +850,21 @@ class QuerySemantics(unittest.TestCase):
                 db.user.find_many(omit={"does_not_exist": True})
             with self.assertRaises(TypeError):
                 db.user.find_many(omit={"email": "yes"})
+
+            # find_first_or_throw / find_unique_or_throw + An5NotFoundError (P2025)
+            from an5_adapter import An5NotFoundError
+
+            found_u2 = db.user.find_unique_or_throw(where={"id": "u2"}, omit={"is_active": True})
+            self.assertEqual(found_u2["email"], "dup@example.com")
+            self.assertNotIn("isActive", found_u2)
+            found_view_u3 = db.view("user").find_first_or_throw(where={"id": "u3"})
+            self.assertEqual(found_view_u3["id"], "u3")
+            with self.assertRaises(An5NotFoundError) as missing_ctx:
+                db.user.find_unique_or_throw(where={"id": "missing"})
+            self.assertEqual(missing_ctx.exception.code, "P2025")
+            self.assertEqual(missing_ctx.exception.model_name, "user")
+            with self.assertRaises(An5NotFoundError):
+                db.view("user").find_first_or_throw(where={"id": "missing"})
         finally:
             db.close()
             set_adapter_metadata({})

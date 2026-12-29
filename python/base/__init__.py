@@ -13,6 +13,7 @@ from .metadata import (
     resolve_relation_key,
 )
 from .sql import (
+    An5NotFoundError,
     _quote,
     _parse_where,
     _build_having,

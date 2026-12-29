@@ -158,6 +158,14 @@ async function runDialect(target) {
     assert.strictEqual('score' in (omittedItem || {}), false, `${dialect}: omit strips score`);
     assert.strictEqual('embedding' in (omittedItem || {}), false, `${dialect}: omit strips embedding`);
 
+    const foundOrThrow = await table.findUniqueOrThrow({ where: { id: 'i2' } });
+    assert.strictEqual(foundOrThrow.id, 'i2', `${dialect}: findUniqueOrThrow returns matching row`);
+    await assert.rejects(
+      () => table.findFirstOrThrow({ where: { id: 'missing-live-id' } }),
+      (err) => err?.code === 'P2025' && err?.modelName === 'liveItem',
+      `${dialect}: findFirstOrThrow throws P2025`,
+    );
+
     await assert.rejects(
       () => adapter.$transaction(async (tx) => {
         await tx.table('liveItem').updateMany({ where: { id: 'i1' }, data: { score: { set: 999 } } });

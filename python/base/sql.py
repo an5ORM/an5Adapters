@@ -585,6 +585,19 @@ def normalize_omit_fields(omit: Any, model_name: Optional[str] = None, select: A
     return out
 
 
+class An5NotFoundError(LookupError):
+    """Raised by `find_first_or_throw` and `find_unique_or_throw` when no matching record exists."""
+
+    code = "P2025"
+
+    def __init__(self, message: Optional[str] = None, model_name: Optional[str] = None):
+        msg = message or (f"No {model_name} record found" if model_name else "No record found")
+        super().__init__(msg)
+        self.code = "P2025"
+        self.model_name = model_name
+        self.meta = {"modelName": model_name} if model_name else {}
+
+
 # ─── Table name resolution ─────────────────────────────────────────────────────────
 
 def _resolve_table(model_name: str) -> str:

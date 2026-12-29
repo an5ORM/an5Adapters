@@ -957,3 +957,20 @@ export function normalizeOmitFields(
   }
   return out;
 }
+
+/** Error thrown by `findFirstOrThrow` and `findUniqueOrThrow` when no matching record exists (`code: 'P2025'`). */
+export class An5NotFoundError extends Error {
+  public readonly code = 'P2025';
+  public readonly modelName?: string | undefined;
+  public readonly meta?: { modelName?: string } | undefined;
+
+  constructor(message?: string, modelName?: string) {
+    super(message || (modelName ? `No ${modelName} record found` : 'No record found'));
+    this.name = 'An5NotFoundError';
+    Object.setPrototypeOf(this, new.target.prototype);
+    if (modelName !== undefined) {
+      this.modelName = modelName;
+      this.meta = { modelName };
+    }
+  }
+}

@@ -1752,6 +1752,21 @@ nodeTest('SheetsTableClient expands headers, computes typed aggregate(), bounds 
       () => sheetOmitClient.update({ where: { id: 'u1' }, data: { email: 'x' }, select: { id: true }, omit: { secret: true } }),
       /Cannot use both select and omit/,
     );
+
+    // 8. findFirstOrThrow & findUniqueOrThrow across SQLite and Google Sheets
+    const { An5NotFoundError } = require('../dist/index.js');
+    const foundSqlite = await sqliteDb.table('items').findUniqueOrThrow({ where: { id: '2' }, omit: { tag: true } });
+    assert.deepEqual(foundSqlite, { id: '2', grp: 'a', rank: 30 });
+    await assert.rejects(
+      () => sqliteDb.table('items').findFirstOrThrow({ where: { id: 'missing' } }),
+      (err) => err instanceof An5NotFoundError && err.code === 'P2025' && err.modelName === 'items',
+    );
+    const foundSheet = await sheetOmitClient.findFirstOrThrow({ where: { id: 'u1' }, omit: { secret: true } });
+    assert.deepEqual(foundSheet, { id: 'u1', email: 'alice@example.com' });
+    await assert.rejects(
+      () => sheetOmitClient.findUniqueOrThrow({ where: { id: 'missing' } }),
+      (err) => err instanceof An5NotFoundError && err.code === 'P2025' && err.modelName === 'OmitSheet',
+    );
   } finally {
     await sqliteDb.$disconnect();
   }

@@ -83,6 +83,7 @@ import {
   type VectorStoreProvider,
 } from './vector';
 import {
+  An5NotFoundError,
   bindParam,
   buildHaving,
   buildOrderBy,
@@ -838,8 +839,16 @@ export class ViewClient<T = any> {
     return this.tableClient.findFirst(args);
   }
 
+  async findFirstOrThrow(args?: { where?: any; orderBy?: any; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T> {
+    return this.tableClient.findFirstOrThrow(args);
+  }
+
   async findUnique(args: { where: any; select?: any; omit?: any; include?: any }): Promise<T | null> {
     return this.tableClient.findUnique(args);
+  }
+
+  async findUniqueOrThrow(args: { where: any; select?: any; omit?: any; include?: any }): Promise<T> {
+    return this.tableClient.findUniqueOrThrow(args);
   }
 
   async count(args?: { where?: any }): Promise<number> {
@@ -1242,8 +1251,24 @@ export class AdapterTableClient<T = any> {
     return rows[0] ?? null;
   }
 
+  async findFirstOrThrow(args?: { where?: any; orderBy?: any; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T> {
+    const row = await this.findFirst(args);
+    if (row === null) {
+      throw new An5NotFoundError(`No ${this.modelName} record found`, this.modelName);
+    }
+    return row;
+  }
+
   async findUnique(args: { where: any; select?: any; omit?: any; include?: any }): Promise<T | null> {
     return this.findFirst({ where: args.where, select: args.select, omit: args.omit, include: args.include });
+  }
+
+  async findUniqueOrThrow(args: { where: any; select?: any; omit?: any; include?: any }): Promise<T> {
+    const row = await this.findUnique(args);
+    if (row === null) {
+      throw new An5NotFoundError(`No ${this.modelName} record found`, this.modelName);
+    }
+    return row;
   }
 
   async count(args?: { where?: any }): Promise<number> {

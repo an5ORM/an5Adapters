@@ -1061,3 +1061,48 @@ test('AdapterTableClient supports omit projection with SQL pruning, join-key pre
     setAdapterMetadata({});
   }
 });
+
+test('findFirstOrThrow and findUniqueOrThrow return rows or throw An5NotFoundError (P2025)', async () => {
+  const { An5Adapter, An5NotFoundError, setAdapterMetadata } = require('../dist/index.js');
+  const { An5NotFoundError: BrowserNotFoundError } = require('../dist/browser.js');
+  assert.strictEqual(An5NotFoundError, BrowserNotFoundError);
+
+  setAdapterMetadata({
+    modelToTable: { Account: 'accounts' },
+    modelFields: {
+      Account: {
+        id: { ts: 'string', sql: 'VARCHAR(64)', isId: true },
+        email: { ts: 'string', sql: 'TEXT' },
+      },
+    },
+  });
+
+  try {
+    let returnRows = [{ id: 'a1', email: 'a@example.com' }];
+    const pg = Object.create(An5Adapter.prototype);
+    pg.dialect = 'postgres';
+    pg._engine = {
+      dialect: 'postgres',
+      vectorSupport: null,
+      exec: async () => returnRows,
+      executeRaw: async () => 0,
+    };
+
+    const accounts = pg.table('Account');
+    const viewAccounts = pg.view('Account');
+    assert.deepStrictEqual(await accounts.findFirstOrThrow({ where: { id: 'a1' } }), { id: 'a1', email: 'a@example.com' });
+    assert.deepStrictEqual(await viewAccounts.findUniqueOrThrow({ where: { id: 'a1' } }), { id: 'a1', email: 'a@example.com' });
+
+    returnRows = [];
+    await assert.rejects(
+      () => accounts.findFirstOrThrow({ where: { id: 'missing' } }),
+      (err) => err instanceof An5NotFoundError && err.code === 'P2025' && err.modelName === 'Account' && err.meta?.modelName === 'Account',
+    );
+    await assert.rejects(
+      () => viewAccounts.findUniqueOrThrow({ where: { id: 'missing' } }),
+      (err) => err instanceof An5NotFoundError && err.code === 'P2025' && err.modelName === 'Account',
+    );
+  } finally {
+    setAdapterMetadata({});
+  }
+});

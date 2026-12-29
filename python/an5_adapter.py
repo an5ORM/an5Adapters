@@ -5,6 +5,7 @@ from typing import Dict, List, Optional, Any
 
 try:
     from .base import (
+        An5NotFoundError,
         DIALECT_MSSQL,
         DIALECT_MYSQL,
         DIALECT_POSTGRES,
@@ -31,6 +32,7 @@ try:
     from .table_client import AdapterTableClient, ViewClient
 except ImportError:
     from base import (
+        An5NotFoundError,
         DIALECT_MSSQL,
         DIALECT_MYSQL,
         DIALECT_POSTGRES,
@@ -458,6 +460,7 @@ def create_an5_adapter(
 
 __all__ = [
     "An5Adapter",
+    "An5NotFoundError",
     "encode_vector",
     "decode_vector",
     "vector_distance",
