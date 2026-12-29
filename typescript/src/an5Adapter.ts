@@ -86,10 +86,12 @@ import {
   bindParam,
   buildHaving,
   buildOrderBy,
+  normalizeAggregateFields,
   parseWhere,
   preparePositionalRawQuery,
   quote,
   quoteTable,
+  resolveCountFieldTargets,
   sanitizeParamName,
   splitQualifiedTableName,
   unwrapIdentifier,
@@ -246,8 +248,7 @@ function appendUpdateSet(sets: string[], params: Record<string, any>, col: strin
 }
 
 function selectedAggregateFields(fields: any): string[] {
-  if (!fields || typeof fields !== 'object') return [];
-  return Object.keys(fields).filter(key => fields[key]);
+  return normalizeAggregateFields(fields);
 }
 
 function buildAggregateSelectClauses(
@@ -260,9 +261,10 @@ function buildAggregateSelectClauses(
   const aggs: string[] = [];
   if (alwaysCountAll || args?._count) {
     aggs.push(`COUNT(*) AS ${quote(countAllAlias, dialect)}`);
-    if (args?._count && typeof args._count === 'object') {
+    const countTargets = resolveCountFieldTargets(args?._count);
+    if (countTargets) {
       const countPrefix = prefixStyle === '_' ? '_count_' : 'cnt_';
-      for (const f of selectedAggregateFields(args._count)) {
+      for (const f of countTargets) {
         if (f !== '_all') {
           aggs.push(`COUNT(${quote(f, dialect)}) AS ${quote(`${countPrefix}${sanitizeParamName(f)}`, dialect)}`);
         }
@@ -295,10 +297,11 @@ function extractAggregateBuckets(
     const allCount = prefixStyle === ''
       ? Number(row.cnt_all ?? row._count ?? 0)
       : (row._count !== undefined ? Number(row._count) : 0);
-    if (typeof args._count === 'object') {
+    const countTargets = resolveCountFieldTargets(args._count);
+    if (countTargets) {
       const countPrefix = prefixStyle === '_' ? '_count_' : 'cnt_';
       out._count = { _all: allCount };
-      for (const f of selectedAggregateFields(args._count)) {
+      for (const f of countTargets) {
         if (f === '_all') continue;
         const k = `${countPrefix}${sanitizeParamName(f)}`;
         out._count[f] = row[k] !== undefined ? Number(row[k]) : allCount;

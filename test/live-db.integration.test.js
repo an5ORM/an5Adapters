@@ -404,6 +404,17 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
     assert.strictEqual(updatedViaFilteredCol.note, 'moved-note');
     assert.strictEqual(updatedViaFilteredCol.groupTag, 'beta');
 
+    // Array and string aggregate selectors on live PostgreSQL
+    const arrayAgg = await parents.aggregate({
+      where: { groupTag: 'alpha' },
+      _count: ['_all', 'note'],
+      _sum: ['totalAmount'],
+      _avg: 'totalAmount',
+    });
+    assert.deepStrictEqual(arrayAgg._count, { _all: 2, note: 0 }, 'postgres: array _count selector');
+    assert.strictEqual(arrayAgg._sum.totalAmount, 100, 'postgres: array _sum selector');
+    assert.strictEqual(arrayAgg._avg.totalAmount, 50, 'postgres: string _avg selector');
+
     if (POSTGRES_URL && /^postgres(?:ql)?:\/\//i.test(POSTGRES_URL)) {
       const parsedPg = new URL(POSTGRES_URL);
       const qVal = (v) => `'${String(v).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;

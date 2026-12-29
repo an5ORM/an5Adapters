@@ -1,6 +1,7 @@
 import { generateUUID } from '../base/uuid';
 import { getFieldsForModel, getRelationsForModel, resolveIdField, resolveRelationKeys } from '../base/metadata';
 import { collectIncludeKeys, hasRelationSelection, joinKeyToken, projectFields, resolveIncludes } from '../base/relations';
+import { normalizeAggregateFields, resolveCountFieldTargets } from '../base/sql';
 import type { An5SheetsAdapter } from './adapter';
 import {
   applyScalarUpdateOperations,
@@ -599,14 +600,13 @@ export class SheetsTableClient<T = any> {
   async aggregate(args: any): Promise<any> {
     const rows = await this.findMany({ where: args?.where });
     const rawRows = rows as Record<string, any>[];
-    const selected = (map: any): string[] =>
-      map && typeof map === 'object' ? Object.keys(map).filter(k => Boolean(map[k])) : [];
 
     const result: any = {};
     if (args?._count) {
-      if (typeof args._count === 'object') {
+      const countTargets = resolveCountFieldTargets(args._count);
+      if (countTargets) {
         const countResult: Record<string, number> = { _all: rawRows.length };
-        for (const f of selected(args._count)) {
+        for (const f of countTargets) {
           if (f === '_all') continue;
           countResult[f] = computeGroupAggregates(rawRows, '_count', f);
         }
@@ -617,7 +617,7 @@ export class SheetsTableClient<T = any> {
     }
     for (const aggKey of ['_sum', '_avg', '_min', '_max'] as const) {
       if (args?.[aggKey]) {
-        for (const f of selected(args[aggKey])) {
+        for (const f of normalizeAggregateFields(args[aggKey])) {
           result[`${aggKey}_${f}`] = computeGroupAggregates(rawRows, aggKey, f);
         }
       }
@@ -649,9 +649,6 @@ export class SheetsTableClient<T = any> {
       entry.rows.push(row as Record<string, any>);
     }
 
-    const selected = (map: any): string[] =>
-      map && typeof map === 'object' ? Object.keys(map).filter(k => Boolean(map[k])) : [];
-
     let results: any[] = [];
     for (const group of groups.values()) {
       if (!matchHaving(group.rows, byCols, args?.having)) continue;
@@ -661,9 +658,10 @@ export class SheetsTableClient<T = any> {
         entry._count = group.rows.length;
       } else {
         if (args?._count) {
-          if (typeof args._count === 'object') {
+          const countTargets = resolveCountFieldTargets(args._count);
+          if (countTargets) {
             entry._count = { _all: group.rows.length };
-            for (const f of selected(args._count)) {
+            for (const f of countTargets) {
               if (f === '_all') continue;
               entry._count[f] = computeGroupAggregates(group.rows, '_count', f);
             }
@@ -674,7 +672,7 @@ export class SheetsTableClient<T = any> {
         for (const aggKey of ['_sum', '_avg', '_min', '_max'] as const) {
           if (args?.[aggKey]) {
             entry[aggKey] = {};
-            for (const f of selected(args[aggKey])) {
+            for (const f of normalizeAggregateFields(args[aggKey])) {
               entry[aggKey][f] = computeGroupAggregates(group.rows, aggKey, f);
             }
           }

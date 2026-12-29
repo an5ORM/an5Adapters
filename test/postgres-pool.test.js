@@ -735,3 +735,80 @@ test('Postgres TableClient.update preserves return record when where columns or 
     setAdapterMetadata({});
   }
 });
+
+test('Postgres TableClient aggregate and groupBy accept string and array field selectors alongside maps', async () => {
+  const { An5Adapter, setAdapterMetadata } = require('../dist/index.js');
+  setAdapterMetadata({
+    modelToTable: { OrderLine: 'order_lines' },
+    modelFields: {
+      OrderLine: {
+        id: { ts: 'string', sql: 'VARCHAR(64)', isId: true },
+        groupTag: { ts: 'string', sql: 'TEXT' },
+        optionalNote: { ts: 'string', sql: 'TEXT' },
+        totalAmount: { ts: 'number', sql: 'NUMERIC(10, 2)' },
+      },
+    },
+  });
+
+  try {
+    const queries = [];
+    const pgAdapter = Object.create(An5Adapter.prototype);
+    pgAdapter.dialect = 'postgres';
+    pgAdapter._engine = {
+      dialect: 'postgres',
+      vectorSupport: null,
+      exec: async (sql) => {
+        queries.push(sql);
+        if (!sql.includes('GROUP BY')) {
+          return [{
+            cnt_all: '2',
+            cnt_optionalNote: '1',
+            sum_totalAmount: '150.00',
+            avg_totalAmount: '75.00',
+          }];
+        }
+        return [{
+          groupTag: 'vip',
+          _count: '2',
+          _count_optionalNote: '1',
+          _sum_totalAmount: '150',
+          _max_totalAmount: 100,
+        }];
+      },
+      executeRaw: async () => 0,
+      connect: async () => {},
+      disconnect: async () => {},
+      beginTransaction: async () => { throw new Error('unused'); },
+    };
+
+    const orders = pgAdapter.table('OrderLine');
+    const agg = await orders.aggregate({
+      _count: ['_all', 'optionalNote'],
+      _sum: ['totalAmount'],
+      _avg: 'totalAmount',
+    });
+    assert.match(queries[0], /COUNT\("optionalNote"\) AS "cnt_optionalNote"/);
+    assert.match(queries[0], /SUM\("totalAmount"\) AS "sum_totalAmount"/);
+    assert.match(queries[0], /AVG\("totalAmount"\) AS "avg_totalAmount"/);
+    assert.deepStrictEqual(agg, {
+      _count: { _all: 2, optionalNote: 1 },
+      _sum: { totalAmount: 150 },
+      _avg: { totalAmount: 75 },
+    });
+
+    const grouped = await orders.groupBy({
+      by: 'groupTag',
+      _count: ['_all', 'optionalNote'],
+      _sum: ['totalAmount'],
+      _max: 'totalAmount',
+    });
+    assert.match(queries[1], /COUNT\("optionalNote"\) AS "_count_optionalNote"/);
+    assert.match(queries[1], /SUM\("totalAmount"\) AS "_sum_totalAmount"/);
+    assert.match(queries[1], /MAX\("totalAmount"\) AS "_max_totalAmount"/);
+    assert.deepStrictEqual(grouped[0]._count, { _all: 2, optionalNote: 1 });
+    assert.deepStrictEqual(grouped[0]._sum, { totalAmount: 150 });
+    assert.deepStrictEqual(grouped[0]._max, { totalAmount: 100 });
+  } finally {
+    setAdapterMetadata({});
+  }
+});

@@ -1590,7 +1590,7 @@ nodeTest('SheetsTableClient expands headers, computes typed aggregate(), bounds 
   assert.equal(calls.valuesUpdate, 1);
   assert.equal(rows[4][3], 'd@example.com');
 
-  // 2. aggregate() supports _count objects, ignores false keys, and computes string _min/_max
+  // 2. aggregate() and groupBy() support boolean maps as well as array/string selectors
   const agg = await client.aggregate({
     _count: { _all: true, score: true },
     _sum: { score: true, ignored: false },
@@ -1605,6 +1605,29 @@ nodeTest('SheetsTableClient expands headers, computes typed aggregate(), bounds 
     _min_name: 'Alpha',
     _max_name: 'Gamma',
   });
+
+  const aggList = await client.aggregate({
+    _count: ['_all', 'score'],
+    _sum: ['score'],
+    _avg: 'score',
+  });
+  assert.deepEqual(aggList, {
+    _count: { _all: 4, score: 3 },
+    _sum_score: 60,
+    _avg_score: 20,
+  });
+
+  const groupedList = await client.groupBy({
+    by: ['name'],
+    where: { name: 'Alpha' },
+    _count: ['_all', 'score'],
+    _sum: ['score'],
+    _max: 'score',
+  });
+  assert.equal(groupedList.length, 1);
+  assert.deepEqual(groupedList[0]._count, { _all: 1, score: 1 });
+  assert.deepEqual(groupedList[0]._sum, { score: 10 });
+  assert.deepEqual(groupedList[0]._max, { score: 10 });
 
   // 3. sqlExecutor batches UPDATE and DELETE into single API requests
   const updatedCount = await execQuery(fakeAdapter, "UPDATE Ops SET name = 'Updated' WHERE score >= 20");

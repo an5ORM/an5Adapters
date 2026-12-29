@@ -857,3 +857,30 @@ export function buildOrderBy(orderBy: any, dialect: Dialect): string {
   }
   return parts.length > 0 ? `ORDER BY ${parts.join(', ')}` : '';
 }
+
+/** Normalizes string, string[], or boolean-map aggregate selectors (`_count`, `_sum`, `_avg`, `_min`, `_max`). */
+export function normalizeAggregateFields(fields: unknown): string[] {
+  if (!fields) return [];
+  if (typeof fields === 'string') return fields ? [fields] : [];
+  if (Array.isArray(fields)) {
+    return fields.filter((field): field is string => typeof field === 'string' && field.length > 0);
+  }
+  if (typeof fields === 'object') {
+    return Object.keys(fields as Record<string, unknown>).filter(
+      key => Boolean((fields as Record<string, unknown>)[key]),
+    );
+  }
+  return [];
+}
+
+/** Extracts per-field `_count` targets when `_count` specifies fields (object, array, or non-`_all` string). */
+export function resolveCountFieldTargets(countSpec: unknown): string[] | null {
+  if (!countSpec) return null;
+  if (typeof countSpec === 'string') {
+    return countSpec === '_all' ? null : [countSpec];
+  }
+  if (Array.isArray(countSpec) || typeof countSpec === 'object') {
+    return normalizeAggregateFields(countSpec);
+  }
+  return null;
+}
