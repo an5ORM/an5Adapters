@@ -2,6 +2,7 @@ import { generateUUID } from '../base/uuid';
 import { getFieldsForModel, getRelationsForModel, resolveIdField, resolveRelationKeys } from '../base/metadata';
 import { collectIncludeKeys, hasRelationSelection, joinKeyToken, projectFields, resolveIncludes } from '../base/relations';
 import { normalizeAggregateFields, resolveCountFieldTargets } from '../base/sql';
+import { normalizeMaxDistance } from '../sqlite/vector';
 import type { An5SheetsAdapter } from './adapter';
 import {
   applyScalarUpdateOperations,
@@ -701,7 +702,9 @@ export class SheetsTableClient<T = any> {
     where?: any;
     vectorField?: string;
     distanceMetric?: 'cosine' | 'euclidean' | 'dot';
+    maxDistance?: number;
   }): Promise<(T & { distance: number })[]> {
+    const maxDistance = normalizeMaxDistance(args.maxDistance);
     const take = args.take !== undefined && args.take !== null ? Math.max(0, Math.floor(Number(args.take))) : 10;
     if (take <= 0) return [];
     for (const item of args.vector) {
@@ -734,6 +737,7 @@ export class SheetsTableClient<T = any> {
       const dist = metric === 'cosine' ? 1 - cosine
         : metric === 'dot' ? -dot
         : Math.sqrt(args.vector.reduce((s, v, i) => s + (v - (vec[i] ?? 0)) ** 2, 0));
+      if (maxDistance !== undefined && dist > maxDistance) continue;
       scored.push({ row, dist });
     }
 

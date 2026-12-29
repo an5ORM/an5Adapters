@@ -9,12 +9,12 @@ from typing import Any, Dict, Generic, List, Optional, TypeVar
 try:
     from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from .base.sql import _normalize_dataclass_dict, _sanitize_param_name
-    from .base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_metric, run_sqlite_vector_search, vector_distance
+    from .base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from .base.vector_providers import VectorProviderError
 except ImportError:
     from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from base.sql import _normalize_dataclass_dict, _sanitize_param_name
-    from base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_metric, run_sqlite_vector_search, vector_distance
+    from base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from base.vector_providers import VectorProviderError
 
 # ─── Select / Include helpers ────────────────────────────────────────────────────────
@@ -1512,7 +1512,9 @@ class AdapterTableClient(Generic[T]):
         rrf_k: Optional[int] = None,
         rerank: Optional[bool] = None,
         include_text: Optional[bool] = None,
+        max_distance: Optional[float] = None,
     ) -> List[Dict]:
+        max_dist = normalize_max_distance(max_distance)
         has_vec = bool(vector)
         has_text = isinstance(text, str) and bool(text.strip())
         if not has_vec and not has_text:
@@ -1525,6 +1527,7 @@ class AdapterTableClient(Generic[T]):
         store = self._adapter.vector_store() if hasattr(self._adapter, "vector_store") else None
         if store is not None:
             try:
+                nbase_extra = {"max_distance": max_dist} if max_dist is not None and getattr(store, "provider", None) == "nbase" else {}
                 if has_text:
                     if not (hasattr(store, "search_hybrid") and hasattr(store, "search_text")):
                         raise ValueError("text or hybrid vector_search requires an NBase vector store.")
@@ -1541,6 +1544,7 @@ class AdapterTableClient(Generic[T]):
                             rerank=rerank,
                             collection=collection,
                             namespace=namespace,
+                            **nbase_extra,
                         )
                     else:
                         hits = store.search_text(
@@ -1551,6 +1555,7 @@ class AdapterTableClient(Generic[T]):
                             rerank=rerank,
                             collection=collection,
                             namespace=namespace,
+                            **nbase_extra,
                         )
                 else:
                     hits = store.search(
@@ -1560,7 +1565,10 @@ class AdapterTableClient(Generic[T]):
                         include_metadata=True,
                         collection=collection,
                         namespace=namespace,
+                        **nbase_extra,
                     )
+                if max_dist is not None:
+                    hits = [h for h in hits if h.get("distance") is not None and float(h["distance"]) <= max_dist]
                 if getattr(self._adapter, "vector_store_only", False):
                     return [
                         {
@@ -1638,10 +1646,11 @@ class AdapterTableClient(Generic[T]):
                 params=list(params.values()),
                 support=self._adapter.vector_support(),
                 preference=getattr(self._adapter, "vector_strategy", None),
+                max_distance=max_dist,
             )
             if rows is not None:
                 return self._decode_vector_fields(rows)
-            return self._score_vectors_in_memory(vector, take, where, vector_field, distance_metric)
+            return self._score_vectors_in_memory(vector, take, where, vector_field, distance_metric, max_dist)
 
         # 2. Native dialect execution (PostgreSQL pgvector / MSSQL VECTOR_DISTANCE).
         if self._dialect in (DIALECT_POSTGRES, DIALECT_MSSQL):
@@ -1651,22 +1660,26 @@ class AdapterTableClient(Generic[T]):
             try:
                 if self._dialect == DIALECT_POSTGRES:
                     op = "<=>" if metric == "cosine" else ("<->" if metric == "euclidean" else "<#>")
-                    query = f"SELECT *, ({field_sql} {op} %s::vector) AS distance FROM {self._table_sql}"
+                    dist_expr = f"({field_sql} {op} %s::vector)"
+                    query = f"SELECT *, {dist_expr} AS distance FROM {self._table_sql}"
                     query_params = [vec_json] + list(params.values())
-                    if where_sql:
-                        query += f" WHERE {field_sql} IS NOT NULL AND ({where_sql})"
-                    else:
-                        query += f" WHERE {field_sql} IS NOT NULL"
-                    query += f" ORDER BY distance ASC LIMIT {take}"
+                    where_clause = f"{field_sql} IS NOT NULL AND ({where_sql})" if where_sql else f"{field_sql} IS NOT NULL"
+                    if max_dist is not None:
+                        where_clause += f" AND {dist_expr} <= %s"
+                        # dist_expr appears twice in the SQL, so bind vec_json for the second vector literal too.
+                        query_params.extend([vec_json, max_dist])
+                    query += f" WHERE {where_clause} ORDER BY distance ASC LIMIT {take}"
                 else:
                     placeholder = "?"
-                    query = f"SELECT TOP ({take}) *, VECTOR_DISTANCE('{metric}', CAST({field_sql} AS VECTOR({dim}, float32)), CAST({placeholder} AS VECTOR({dim}, float32))) AS distance FROM {self._table_sql}{self._nolock}"
+                    dist_expr = f"VECTOR_DISTANCE('{metric}', CAST({field_sql} AS VECTOR({dim}, float32)), CAST({placeholder} AS VECTOR({dim}, float32)))"
                     query_params = [vec_json] + list(params.values())
-                    if where_sql:
-                        query += f" WHERE {field_sql} IS NOT NULL AND ({where_sql})"
+                    where_clause = f"{field_sql} IS NOT NULL AND ({where_sql})" if where_sql else f"{field_sql} IS NOT NULL"
+                    if max_dist is not None:
+                        inner = f"SELECT *, {dist_expr} AS distance FROM {self._table_sql}{self._nolock} WHERE {where_clause}"
+                        query = f"SELECT TOP ({take}) * FROM ({inner}) AS an5_vec WHERE distance IS NOT NULL AND distance <= ? ORDER BY distance ASC"
+                        query_params.append(max_dist)
                     else:
-                        query += f" WHERE {field_sql} IS NOT NULL"
-                    query += " ORDER BY distance ASC"
+                        query = f"SELECT TOP ({take}) *, {dist_expr} AS distance FROM {self._table_sql}{self._nolock} WHERE {where_clause} ORDER BY distance ASC"
 
                 rows = self._adapter.exec(query, query_params)
                 if use_pg_savepoint:
@@ -1683,7 +1696,7 @@ class AdapterTableClient(Generic[T]):
                     raise
 
         # 3. Fallback: score the column in Python.
-        return self._score_vectors_in_memory(vector, take, where, vector_field, distance_metric)
+        return self._score_vectors_in_memory(vector, take, where, vector_field, distance_metric, max_dist)
 
     def _score_vectors_in_memory(
         self,
@@ -1692,6 +1705,7 @@ class AdapterTableClient(Generic[T]):
         where,
         vector_field: str,
         distance_metric: str,
+        max_distance: Optional[float] = None,
     ) -> List[Dict]:
         """Ranks the vector column in Python.
 
@@ -1707,6 +1721,8 @@ class AdapterTableClient(Generic[T]):
                 continue
             dist = vector_distance(vector, vec, distance_metric)
             if dist is None:
+                continue
+            if max_distance is not None and dist > max_distance:
                 continue
             scored.append((row, dist))
 

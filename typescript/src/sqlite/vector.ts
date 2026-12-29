@@ -178,6 +178,18 @@ function jsonDistanceExpr(metric: VectorMetric, column: string): string {
   return `CASE WHEN ${sameLength} THEN ${terms[metric]} END`;
 }
 
+export function normalizeMaxDistance(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'boolean' || (typeof value === 'string' && value.trim().length === 0)) {
+    throw new TypeError('vectorSearch maxDistance must be a finite number');
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num)) {
+    throw new TypeError('vectorSearch maxDistance must be a finite number');
+  }
+  return num;
+}
+
 export interface SqliteVectorQuery {
   sql: string;
   params: Record<string, any>;
@@ -193,8 +205,9 @@ interface BuildArgs {
   /** The query embedding. */
   vector: number[];
   take: number;
+  maxDistance?: number | undefined;
   /** A WHERE tail built by the caller, or empty. */
-  tail?: string;
+  tail?: string | undefined;
   /** Pre-bound WHERE parameters shared with the caller. */
   params: Record<string, any>;
 }
@@ -205,14 +218,21 @@ interface BuildArgs {
  */
 export function buildSqliteVectorQuery(args: BuildArgs): SqliteVectorQuery {
   const { strategy, metric, table, column, take } = args;
+  const maxDistance = normalizeMaxDistance(args.maxDistance);
   const params = args.params;
   const tail = args.tail ?? '';
   const queryVector = args.vector as number[];
   // A row whose stored vector cannot be scored (a NULL, a text column, another
   // dimension) yields a NULL distance; those rows are dropped rather than
   // reported, so a caller never has to sort them out of the result.
+  const distanceFilter = maxDistance !== undefined
+    ? 'distance IS NOT NULL AND distance <= @an5_max_distance'
+    : 'distance IS NOT NULL';
+  if (maxDistance !== undefined) {
+    params.an5_max_distance = maxDistance;
+  }
   const rank = (inner: string) =>
-    `SELECT * FROM (${inner}) AS an5_ranked WHERE distance IS NOT NULL ORDER BY distance ASC LIMIT ${take}`;
+    `SELECT * FROM (${inner}) AS an5_ranked WHERE ${distanceFilter} ORDER BY distance ASC LIMIT ${take}`;
 
   if (strategy === 'sqlite-vec') {
     params.an5_vector = encodeVector(queryVector);
@@ -466,6 +486,7 @@ export interface SqliteVectorSearchArgs {
   vector: number[];
   metric: VectorMetric;
   take: number;
+  maxDistance?: number | undefined;
   /** A WHERE tail (leading space included) or empty. */
   tail?: string | undefined;
   /** Parameter object shared with the caller's WHERE clause. */
@@ -522,6 +543,7 @@ export async function runSqliteVectorSearch(
       column: args.column,
       vector: args.vector,
       take: args.take,
+      maxDistance: args.maxDistance,
       tail: args.tail ?? '',
       params,
     });

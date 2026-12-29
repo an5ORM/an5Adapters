@@ -175,6 +175,26 @@ def test_metrics_and_filters():
         rows = db.document.vector_search([1.0, 0.0, 0.0], take=5, where={"id": {"in": ["d1", "d3"]}})
         check("a where filter applies", sorted(r["id"] for r in rows), ["d1", "d3"])
         db.close()
+
+        for strategy in ("udf", "sql", "memory"):
+            target_path = make_db("TEXT" if strategy == "sql" else "BLOB", "json" if strategy == "sql" else "blob")
+            try:
+                strat_db = create_an5_adapter(f"sqlite:///{target_path}", vector_strategy=strategy)
+                close_cos = strat_db.document.vector_search([1.0, 0.0, 0.0], take=5, max_distance=0.01)
+                check(f"{strategy}: max_distance cosine", [r["id"] for r in close_cos], ["d1"])
+                mid_cos = strat_db.document.vector_search([1.0, 0.0, 0.0], take=5, max_distance=0.1)
+                check(f"{strategy}: max_distance cosine excludes orthogonal", [r["id"] for r in mid_cos], ["d1", "d2"])
+                close_dot = strat_db.document.vector_search([1.0, 0.0, 0.0], take=5, distance_metric="dot", max_distance=-0.9)
+                check(f"{strategy}: negative max_distance dot", [r["id"] for r in close_dot], ["d1"])
+                for bad in (float("nan"), float("inf"), True, "", "bad"):
+                    try:
+                        strat_db.document.vector_search([1.0, 0.0, 0.0], max_distance=bad)
+                        raise AssertionError(f"expected ValueError for max_distance={bad!r}")
+                    except ValueError:
+                        pass
+                strat_db.close()
+            finally:
+                cleanup(target_path)
     finally:
         cleanup(path)
 

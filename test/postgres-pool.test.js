@@ -812,3 +812,81 @@ test('Postgres TableClient aggregate and groupBy accept string and array field s
     setAdapterMetadata({});
   }
 });
+
+test('Postgres TableClient vectorSearch pushes maxDistance to SQL and decodes hydrated NBase/VectorStore rows', async () => {
+  const { An5Adapter, setAdapterMetadata } = require('../dist/index.js');
+  setAdapterMetadata({
+    modelToTable: { PgVecItem: 'pg_vec_items' },
+    modelFields: {
+      PgVecItem: {
+        id: { ts: 'string', sql: 'VARCHAR(64)', isId: true },
+        meta: { ts: 'any', sql: 'JSONB' },
+        embedding: { ts: 'number[] | string', sql: 'VECTOR(3)' },
+      },
+    },
+  });
+
+  try {
+    const seen = [];
+    const pgAdapter = Object.create(An5Adapter.prototype);
+    pgAdapter.dialect = 'postgres';
+    pgAdapter._engine = {
+      dialect: 'postgres',
+      vectorSupport: null,
+      exec: async (sql, params) => {
+        seen.push({ sql, params });
+        if (sql.includes('__an5_vec_key')) {
+          return [{ id: 'v1', meta: '{"tag":"alpha"}', embedding: '[1,0,0]', __an5_vec_key: 'v1' }];
+        }
+        if (sql.includes('__an5_nbase_key')) {
+          return [{ id: 'v1', meta: '{"tag":"nbase"}', embedding: '[1,0,0]', __an5_nbase_key: 'v1' }];
+        }
+        return [{ id: 'v1', meta: '{"tag":"alpha"}', embedding: '[1,0,0]', distance: 0.02 }];
+      },
+      executeRaw: async () => 0,
+    };
+
+    const items = pgAdapter.table('PgVecItem');
+    const cosineHits = await items.vectorSearch({
+      vector: [1, 0, 0],
+      take: 3,
+      distanceMetric: 'cosine',
+      maxDistance: 0.25,
+    });
+    assert.match(seen[0].sql, /WHERE "embedding" IS NOT NULL AND \("embedding" <=> @query_vector::vector\) <= @max_distance ORDER BY distance ASC LIMIT 3/);
+    assert.strictEqual(seen[0].params.max_distance, 0.25);
+    assert.deepStrictEqual(cosineHits[0].meta, { tag: 'alpha' });
+    assert.deepStrictEqual(cosineHits[0].embedding, [1, 0, 0]);
+
+    await items.vectorSearch({
+      vector: [1, 0, 0],
+      take: 2,
+      distanceMetric: 'dot',
+      maxDistance: -0.75,
+    });
+    assert.match(seen[1].sql, /\("embedding" <#> @query_vector::vector\) <= @max_distance/);
+    assert.strictEqual(seen[1].params.max_distance, -0.75);
+
+    await assert.rejects(() => items.vectorSearch({ vector: [1, 0, 0], maxDistance: Number.NaN }), /finite number/);
+    await assert.rejects(() => items.vectorSearch({ vector: [1, 0, 0], maxDistance: true }), /finite number/);
+
+    // External VectorStoreProvider: maxDistance pre-filters hits and decodeVectorFields decodes JSONB/VECTOR columns
+    pgAdapter.vectorStore = () => ({
+      provider: 'qdrant',
+      idField: 'an5Id',
+      modelField: 'an5Model',
+      search: async () => [
+        { id: 'PgVecItem:v1', distance: 0.1, metadata: { an5Id: 'v1', an5Model: 'PgVecItem' } },
+        { id: 'PgVecItem:v2', distance: 0.8, metadata: { an5Id: 'v2', an5Model: 'PgVecItem' } },
+      ],
+    });
+    seen.length = 0;
+    const extHits = await items.vectorSearch({ vector: [1, 0, 0], take: 5, maxDistance: 0.3 });
+    assert.strictEqual(extHits.length, 1);
+    assert.deepStrictEqual(seen[0].params, { vec_id_0: 'v1' });
+    assert.deepStrictEqual(extHits[0].meta, { tag: 'alpha' });
+    assert.deepStrictEqual(extHits[0].embedding, [1, 0, 0]);
+  } finally {
+    setAdapterMetadata({});
+  }
+});

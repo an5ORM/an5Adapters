@@ -101,6 +101,7 @@ import {
   decodeVector,
   isVectorField,
   needsVectorEncoding,
+  normalizeMaxDistance,
   runSqliteVectorSearch,
   vectorDistance,
   type SqliteVectorSupport,
@@ -1764,14 +1765,18 @@ export class AdapterTableClient<T = any> {
     const idField = config.idField ?? 'an5Id';
     const modelField = config.modelField ?? 'an5Model';
 
+    const maxDistance = normalizeMaxDistance(args.maxDistance);
     const results = await this.runNBaseSearch(nbase, args, metric, take);
+    const filteredResults = maxDistance !== undefined
+      ? results.filter((hit) => typeof hit.distance === 'number' && hit.distance <= maxDistance)
+      : results;
 
     // Map each hit back to its row id. The wire id is the uint64 NBase
     // assigned, so the row id has to come from the metadata an5 wrote when the
     // vector was indexed.
     const ids: string[] = [];
     const distances = new Map<string, number>();
-    for (const hit of results) {
+    for (const hit of filteredResults) {
       const resolved = resolveNBaseHit(hit, idField, modelField);
       if (!resolved || !resolved.id) continue;
       const { id: rawId, model } = resolved;
@@ -1805,7 +1810,7 @@ export class AdapterTableClient<T = any> {
       hydrated.push({ ...(rest as T), distance: distances.get(id) ?? 0 } as T & { distance: number });
       if (hydrated.length >= take) break;
     }
-    return hydrated;
+    return this.decodeVectorFields(hydrated);
   }
 
   /**
@@ -1837,9 +1842,13 @@ export class AdapterTableClient<T = any> {
     const { config } = nbase;
     const idField = config.idField ?? 'an5Id';
     const modelField = config.modelField ?? 'an5Model';
+    const maxDistance = normalizeMaxDistance(args.maxDistance);
     const results = await this.runNBaseSearch(nbase, args, metric, take);
+    const filteredResults = maxDistance !== undefined
+      ? results.filter((hit) => typeof hit.distance === 'number' && hit.distance <= maxDistance)
+      : results;
 
-    return results.map((hit) => {
+    return filteredResults.map((hit) => {
       const metadata = { ...(hit.metadata ?? {}) };
       const resolved = resolveNBaseHit(hit, idField, modelField);
       if (metadata[idField] === undefined) {
@@ -2022,10 +2031,11 @@ export class AdapterTableClient<T = any> {
 
   private async searchViaVectorStore(
     store: VectorStoreProvider,
-    args: { vector: number[]; take?: number; where?: any; collection?: string; namespace?: string },
+    args: { vector: number[]; take?: number; where?: any; collection?: string; namespace?: string; maxDistance?: number },
     metric: 'cosine' | 'euclidean' | 'dot',
     take: number,
   ): Promise<(T & { distance: number })[]> {
+    const maxDistance = normalizeMaxDistance(args.maxDistance);
     const hits = await store.search(args.vector, {
       k: take,
       distanceMetric: metric,
@@ -2033,10 +2043,13 @@ export class AdapterTableClient<T = any> {
       ...(args.collection ? { collection: args.collection } : {}),
       ...(args.namespace ? { namespace: args.namespace } : {}),
     });
+    const filteredHits = maxDistance !== undefined
+      ? hits.filter((hit) => typeof hit.distance === 'number' && hit.distance <= maxDistance)
+      : hits;
 
     const ids: string[] = [];
     const distances = new Map<string, number>();
-    for (const hit of hits) {
+    for (const hit of filteredHits) {
       const fromMetadata = hit.metadata?.[store.idField];
       const rawId = fromMetadata !== undefined && fromMetadata !== null
         ? String(fromMetadata)
@@ -2072,15 +2085,16 @@ export class AdapterTableClient<T = any> {
       hydrated.push({ ...(rest as T), distance: distances.get(id) ?? 0 } as T & { distance: number });
       if (hydrated.length >= take) break;
     }
-    return hydrated;
+    return this.decodeVectorFields(hydrated);
   }
 
   private async searchViaVectorStoreOnly(
     store: VectorStoreProvider,
-    args: { vector: number[]; take?: number; collection?: string; namespace?: string },
+    args: { vector: number[]; take?: number; collection?: string; namespace?: string; maxDistance?: number },
     metric: 'cosine' | 'euclidean' | 'dot',
     take: number,
   ): Promise<Array<Record<string, unknown> & { distance: number }>> {
+    const maxDistance = normalizeMaxDistance(args.maxDistance);
     const hits = await store.search(args.vector, {
       k: take,
       distanceMetric: metric,
@@ -2088,8 +2102,11 @@ export class AdapterTableClient<T = any> {
       ...(args.collection ? { collection: args.collection } : {}),
       ...(args.namespace ? { namespace: args.namespace } : {}),
     });
+    const filteredHits = maxDistance !== undefined
+      ? hits.filter((hit) => typeof hit.distance === 'number' && hit.distance <= maxDistance)
+      : hits;
 
-    return hits.map((hit) => {
+    return filteredHits.map((hit) => {
       const metadata = { ...(hit.metadata ?? {}) };
       if (metadata[store.idField] === undefined) {
         const parsed = parseVectorId(hit.id);
@@ -2127,6 +2144,7 @@ export class AdapterTableClient<T = any> {
     const metric = METRICS.includes(args.distanceMetric as string) ? args.distanceMetric! : 'cosine';
     const elementType = ELEMENT_TYPES.includes(args.vectorElementType as string) ? args.vectorElementType! : 'float32';
     const take = Math.trunc(args.take ?? 10);
+    const maxDistance = normalizeMaxDistance(args.maxDistance);
     const dim = Array.isArray(args.vector) ? args.vector.length : 0;
     let vectorJson: string | undefined;
     if (Array.isArray(args.vector)) {
@@ -2184,8 +2202,13 @@ export class AdapterTableClient<T = any> {
     if (this.dialect === 'postgres') {
       const op = metric === 'cosine' ? '<=>' : metric === 'dot' ? '<#>' : '<->';
       const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, '', this.whereContext());
-      const whereClause = whereSql ? `${col} IS NOT NULL AND (${whereSql})` : `${col} IS NOT NULL`;
-      const query = `SELECT *, (${col} ${op} @query_vector::vector) AS distance FROM ${this.tableName} WHERE ${whereClause} ORDER BY distance ASC LIMIT ${take}`;
+      let whereClause = whereSql ? `${col} IS NOT NULL AND (${whereSql})` : `${col} IS NOT NULL`;
+      const distanceExpr = `(${col} ${op} @query_vector::vector)`;
+      if (maxDistance !== undefined) {
+        params.max_distance = maxDistance;
+        whereClause += ` AND ${distanceExpr} <= @max_distance`;
+      }
+      const query = `SELECT *, ${distanceExpr} AS distance FROM ${this.tableName} WHERE ${whereClause} ORDER BY distance ASC LIMIT ${take}`;
       const usePostgresSavepoint = this.adapter instanceof An5AdapterTx;
       if (usePostgresSavepoint) {
         await this.doExecuteRaw('SAVEPOINT an5_vector_search');
@@ -2219,17 +2242,23 @@ export class AdapterTableClient<T = any> {
         vector: denseArgs.vector,
         metric,
         take,
+        maxDistance,
         tail: whereSql ? ` WHERE ${whereSql}` : '',
         params,
         preference: args.vectorStrategy ?? (this.adapter as any).vectorStrategy ?? support?.options?.vectorStrategy,
       });
       if (ranked) return this.decodeVectorFields(ranked.rows) as (T & { distance: number })[];
       // No in-database strategy: score the column in the client instead.
-      return this.scoreVectorsInMemory(denseArgs, metric, take, vectorField);
+      return this.scoreVectorsInMemory(denseArgs, metric, take, vectorField, maxDistance);
     } else if (this.dialect === 'mssql') {
       const distFn = metric === 'cosine' ? 'cosine' : metric === 'euclidean' ? 'euclidean' : 'dot';
       const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, '', this.whereContext());
-      const query = `SELECT TOP (${take}) *, VECTOR_DISTANCE('${distFn}', ${col}, CAST(@query_vector AS VECTOR(${dim}, ${elementType}))) AS distance FROM ${this.tableName}${this.nolock}${whereSql ? ` WHERE ${whereSql}` : ''} ORDER BY distance ASC`;
+      const distExpr = `VECTOR_DISTANCE('${distFn}', ${col}, CAST(@query_vector AS VECTOR(${dim}, ${elementType})))`;
+      let query = `SELECT TOP (${take}) *, ${distExpr} AS distance FROM ${this.tableName}${this.nolock}${whereSql ? ` WHERE ${whereSql}` : ''} ORDER BY distance ASC`;
+      if (maxDistance !== undefined) {
+        params.max_distance = maxDistance;
+        query = `SELECT TOP (${take}) * FROM (SELECT *, ${distExpr} AS distance FROM ${this.tableName}${this.nolock}${whereSql ? ` WHERE ${whereSql}` : ''}) AS an5_vec WHERE distance IS NOT NULL AND distance <= @max_distance ORDER BY distance ASC`;
+      }
       try {
         return this.decodeVectorFields(await this.doExec<(T & { distance: number })>(query, params));
       } catch (err: any) {
@@ -2253,7 +2282,7 @@ export class AdapterTableClient<T = any> {
     }
 
     // 2. Fallback: in-memory similarity computation when native vector support is unavailable
-    return this.scoreVectorsInMemory(denseArgs, metric, take, vectorField);
+    return this.scoreVectorsInMemory(denseArgs, metric, take, vectorField, maxDistance);
   }
 
   /**
@@ -2269,6 +2298,7 @@ export class AdapterTableClient<T = any> {
     metric: 'cosine' | 'euclidean' | 'dot',
     take: number,
     vectorField = 'embedding',
+    maxDistance?: number,
   ): Promise<(T & { distance: number })[]> {
     const rows = await this.findMany({ where: args.where });
 
@@ -2278,6 +2308,7 @@ export class AdapterTableClient<T = any> {
       if (!vec) continue;
       const dist = vectorDistance(args.vector, vec, metric);
       if (dist === null) continue;
+      if (maxDistance !== undefined && dist > maxDistance) continue;
       scored.push({ row, dist });
     }
     scored.sort((a, b) => a.dist - b.dist);

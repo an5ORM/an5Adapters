@@ -163,6 +163,23 @@ async function runDialect(target) {
     assert.deepStrictEqual(vectorRows.map((row) => row.id), ['i1', 'i3'], `${dialect}: vector fallback ranking`);
     assert.ok(vectorRows.every((row) => typeof row.distance === 'number'), `${dialect}: vector distances`);
 
+    const thresholdRows = await table.vectorSearch({
+      vector: [1, 0, 0],
+      take: 5,
+      vectorField: 'embedding',
+      maxDistance: 0.001,
+    });
+    assert.deepStrictEqual(thresholdRows.map((row) => row.id), ['i1'], `${dialect}: vector maxDistance threshold`);
+
+    const dotThresholdRows = await table.vectorSearch({
+      vector: [1, 0, 0],
+      take: 5,
+      vectorField: 'embedding',
+      distanceMetric: 'dot',
+      maxDistance: -0.95,
+    });
+    assert.deepStrictEqual(dotThresholdRows.map((row) => row.id), ['i1'], `${dialect}: dot vector negative maxDistance threshold`);
+
     if (dialect === 'postgres') {
       const txVectorRows = await adapter.$transaction(async (tx) => {
         const txItems = tx.table('liveItem');

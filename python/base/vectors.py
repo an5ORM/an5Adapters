@@ -51,6 +51,21 @@ def normalize_metric(metric: Optional[str]) -> str:
     return metric if metric in (METRIC_EUCLIDEAN, METRIC_DOT) else METRIC_COSINE
 
 
+def normalize_max_distance(value: Any) -> Optional[float]:
+    """Validates and coerces an optional max_distance threshold."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or (isinstance(value, str) and not value.strip()):
+        raise ValueError("vector_search max_distance must be a finite number.")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("vector_search max_distance must be a finite number.") from exc
+    if not math.isfinite(num):
+        raise ValueError("vector_search max_distance must be a finite number.")
+    return num
+
+
 # ─── Codec ───────────────────────────────────────────────────────────────────────
 
 
@@ -197,6 +212,7 @@ def build_sqlite_vector_query(
     take: int,
     tail: str = "",
     params: Optional[List] = None,
+    max_distance: Optional[float] = None,
 ) -> Tuple[str, List]:
     """Ranking SQL for one strategy, with the query vector appended to `params`.
 
@@ -205,13 +221,16 @@ def build_sqlite_vector_query(
     """
     bound = []
     metric = normalize_metric(metric)
+    max_dist = normalize_max_distance(max_distance)
+    distance_filter = "distance IS NOT NULL AND distance <= ?" if max_dist is not None else "distance IS NOT NULL"
+    extra_bound = [max_dist] if max_dist is not None else []
 
     def rank(inner: str) -> str:
         # A row whose stored vector cannot be scored (a NULL, a text column,
         # another dimension) yields a NULL distance; those rows are dropped
         # rather than reported, so a caller never has to sort them out.
         return (f"SELECT * FROM ({inner}) AS an5_ranked"
-                f" WHERE distance IS NOT NULL ORDER BY distance ASC LIMIT {int(take)}")
+                f" WHERE {distance_filter} ORDER BY distance ASC LIMIT {int(take)}")
 
 
     if strategy == STRATEGY_SQLITE_VEC:
@@ -223,19 +242,19 @@ def build_sqlite_vector_query(
             + (tail + " AND " if tail else " WHERE ")
             + f"{column} IS NOT NULL"
         )
-        return query, bound + list(params or [])
+        return query, bound + list(params or []) + extra_bound
 
     if strategy == STRATEGY_UDF:
         bound.append(encode_vector(vector))
         distance = f"{AN5_VECTOR_FUNCTIONS[metric]}({column}, ?)"
-        return rank(f"SELECT *, {distance} AS distance FROM {table}{tail}"), bound + list(params or [])
+        return rank(f"SELECT *, {distance} AS distance FROM {table}{tail}"), bound + list(params or []) + extra_bound
 
     bound.append(json.dumps(list(vector)))
     query = (
         "WITH q AS (SELECT je.key AS k, CAST(je.value AS REAL) AS v FROM json_each(?) je) "
         + rank(f"SELECT *, {_json_distance_expr(metric, column)} AS distance FROM {table}{tail}")
     )
-    return query, bound + list(params or [])
+    return query, bound + list(params or []) + extra_bound
 
 
 # ─── Capabilities ──────────────────────────────────────────────────────────────────
@@ -391,6 +410,7 @@ def run_sqlite_vector_search(
     params: Optional[List] = None,
     support: Optional[SqliteVectorSupport] = None,
     preference: Optional[str] = None,
+    max_distance: Optional[float] = None,
 ) -> Optional[List[Dict]]:
     """Ranks a SQLite table inside the database.
 
@@ -421,7 +441,15 @@ def run_sqlite_vector_search(
             if binary:
                 continue
         query, bound = build_sqlite_vector_query(
-            strategy, metric, table, column, vector, take, tail, list(params or [])
+            strategy,
+            metric,
+            table,
+            column,
+            vector,
+            take,
+            tail,
+            list(params or []),
+            max_distance=max_distance,
         )
         try:
             return exec_fn(query, bound)

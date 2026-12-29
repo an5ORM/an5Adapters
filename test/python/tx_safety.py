@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "python"))
 
 from an5_adapter import An5Adapter, create_an5_adapter  # noqa: E402
-from base import DIALECT_POSTGRES, set_adapter_metadata  # noqa: E402
+from base import DIALECT_MSSQL, DIALECT_POSTGRES, set_adapter_metadata  # noqa: E402
 from table_client import _is_unsupported_native_vector_error  # noqa: E402
 
 
@@ -911,6 +911,78 @@ class PythonTransactionSafetyTest(unittest.TestCase):
             )
             self.assertEqual(fast_path, {"id": "acc-2", "email": "new@example.com", "version": 3})
             self.assertEqual(len(ops) - before_fast, 2)
+        finally:
+            set_adapter_metadata({})
+
+    def test_vector_search_max_distance_across_postgres_mssql_and_stores(self):
+        set_adapter_metadata(
+            {
+                "model_to_table": {"PgMaxVec": "pg_max_vec"},
+                "model_fields": {
+                    "PgMaxVec": [
+                        {"name": "id", "sql": "VARCHAR(64)", "isId": True},
+                        {"name": "embedding", "sql": "VECTOR(3)", "ts": "number[] | string"},
+                    ]
+                },
+            }
+        )
+        try:
+            pg = object.__new__(An5Adapter)
+            pg._dialect = DIALECT_POSTGRES
+            pg._conn = None
+            pg._txn_conn = None
+            pg._vector_store = None
+            pg._vector_store_only = False
+            pg_calls = []
+
+            def pg_exec(sql, params=None):
+                pg_calls.append((sql, list(params or [])))
+                return [{"id": "v1", "embedding": "[1,0,0]", "distance": 0.0}]
+
+            pg.exec = pg_exec  # type: ignore[method-assign]
+            tbl = pg.table("PgMaxVec")
+            res = tbl.vector_search(vector=[1.0, 0.0, 0.0], take=4, distance_metric="dot", max_distance=-0.5)
+            self.assertEqual([r["id"] for r in res], ["v1"])
+            self.assertIn('("embedding" <#> %s::vector) <= %s', pg_calls[0][0])
+            self.assertEqual(pg_calls[0][1], ["[1.0, 0.0, 0.0]", "[1.0, 0.0, 0.0]", -0.5])
+
+            ms = object.__new__(An5Adapter)
+            ms._dialect = DIALECT_MSSQL
+            ms._conn = None
+            ms._txn_conn = None
+            ms._vector_store = None
+            ms._vector_store_only = False
+            ms_calls = []
+
+            def ms_exec(sql, params=None):
+                ms_calls.append((sql, list(params or [])))
+                return [{"id": "m1", "embedding": "[1,0,0]", "distance": 0.1}]
+
+            ms.exec = ms_exec  # type: ignore[method-assign]
+            ms_res = ms.table("PgMaxVec").vector_search(vector=[1.0, 0.0, 0.0], take=2, max_distance=0.25)
+            self.assertEqual([r["id"] for r in ms_res], ["m1"])
+            self.assertIn("WHERE distance IS NOT NULL AND distance <= ?", ms_calls[0][0])
+            self.assertEqual(ms_calls[0][1], ["[1.0, 0.0, 0.0]", 0.25])
+
+            class FakeNBase:
+                provider = "nbase"
+                id_field = "an5Id"
+                model_field = "an5Model"
+                seen = []
+
+                def search(self, vec, **kwargs):
+                    self.seen.append(kwargs)
+                    return [
+                        {"id": "PgMaxVec:v1", "distance": 0.05, "metadata": {"an5Id": "v1"}},
+                        {"id": "PgMaxVec:v2", "distance": 0.5, "metadata": {"an5Id": "v2"}},
+                    ]
+
+            fake_store = FakeNBase()
+            pg.set_vector_store(fake_store)
+            pg._vector_store_only = True
+            only_hits = tbl.vector_search(vector=[1.0, 0.0, 0.0], max_distance=0.2)
+            self.assertEqual([h["id"] for h in only_hits], ["PgMaxVec:v1"])
+            self.assertEqual(fake_store.seen[0]["max_distance"], 0.2)
         finally:
             set_adapter_metadata({})
 

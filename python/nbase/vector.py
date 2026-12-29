@@ -233,6 +233,8 @@ class NBaseVectorClient(VectorStoreProvider):
         rerank_weights: Optional[Dict[str, float]] = None,
         alpha: Optional[float] = None,
         rrf_k: Optional[int] = None,
+        max_distance: Optional[float] = None,
+        ef_search: Optional[int] = None,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "k": k,
@@ -247,6 +249,10 @@ class NBaseVectorClient(VectorStoreProvider):
             )
         if filter is not None:
             payload["filters"] = filter
+        if max_distance is not None:
+            payload["maxDistance"] = max_distance
+        if ef_search is not None:
+            payload["efSearch"] = ef_search
         if include_text is not None:
             payload["includeText"] = include_text
         if rerank is not None:
@@ -310,6 +316,8 @@ class NBaseVectorClient(VectorStoreProvider):
                 rerank_weights=extra.get("rerank_weights"),
                 alpha=extra.get("alpha"),
                 rrf_k=extra.get("rrf_k"),
+                max_distance=extra.get("max_distance"),
+                ef_search=extra.get("ef_search"),
             ),
         }
         path = self._scoped_path("/api/search", collection=collection, namespace=namespace)
@@ -329,6 +337,8 @@ class NBaseVectorClient(VectorStoreProvider):
         rerank_weights: Optional[Dict[str, float]] = None,
         collection: Optional[str] = None,
         namespace: Optional[str] = None,
+        max_distance: Optional[float] = None,
+        ef_search: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         if not isinstance(query, str):
             raise TypeError("query must be a string.")
@@ -344,6 +354,8 @@ class NBaseVectorClient(VectorStoreProvider):
                 reranking_method=reranking_method,
                 rerank_lambda=rerank_lambda,
                 rerank_weights=rerank_weights,
+                max_distance=max_distance,
+                ef_search=ef_search,
             ),
         }
         path = self._scoped_path("/api/search/text", collection=collection, namespace=namespace)
@@ -367,6 +379,8 @@ class NBaseVectorClient(VectorStoreProvider):
         rerank_weights: Optional[Dict[str, float]] = None,
         collection: Optional[str] = None,
         namespace: Optional[str] = None,
+        max_distance: Optional[float] = None,
+        ef_search: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         if query is None and (not text or not text.strip()):
             raise ValueError("Provide a query vector or non-empty text.")
@@ -386,6 +400,8 @@ class NBaseVectorClient(VectorStoreProvider):
                 reranking_method=reranking_method,
                 rerank_lambda=rerank_lambda,
                 rerank_weights=rerank_weights,
+                max_distance=max_distance,
+                ef_search=ef_search,
             ),
         }
         path = self._scoped_path("/api/search/hybrid", collection=collection, namespace=namespace)

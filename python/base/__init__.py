@@ -31,6 +31,7 @@ from .vectors import (
     is_vector_field,
     make_distance_function,
     needs_vector_encoding,
+    normalize_max_distance,
     parse_vector,
     plan_sqlite_vector_strategies,
     read_sqlite_column_type,

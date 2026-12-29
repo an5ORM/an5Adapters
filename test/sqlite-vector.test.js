@@ -348,6 +348,45 @@ async function main() {
     }
   });
 
+  await test('maxDistance filters udf, sql, and memory searches including negative dot thresholds', async () => {
+    for (const [strategy, declared, store] of [['udf', 'BLOB', 'blob'], ['sql', 'TEXT', 'json'], ['memory', 'BLOB', 'blob']]) {
+      const file = makeDb({ declared, store });
+      const db = adapter(file, { vectorStrategy: strategy });
+      try {
+        const closeCosine = await db.document.vectorSearch({
+          vector: [1, 0, 0],
+          take: 5,
+          distanceMetric: 'cosine',
+          maxDistance: 0.01,
+        });
+        assert.deepStrictEqual(closeCosine.map((r) => r.id), ['d1'], `${strategy} cosine maxDistance`);
+        const midCosine = await db.document.vectorSearch({
+          vector: [1, 0, 0],
+          take: 5,
+          distanceMetric: 'cosine',
+          maxDistance: 0.1,
+        });
+        assert.deepStrictEqual(midCosine.map((r) => r.id), ['d1', 'd2'], `${strategy} cosine mid maxDistance`);
+
+        // For dot metric, distance is -dot(a, b); d1=-1.0, d2=-0.8, d3=0.0.
+        const closeDot = await db.document.vectorSearch({
+          vector: [1, 0, 0],
+          take: 5,
+          distanceMetric: 'dot',
+          maxDistance: -0.9,
+        });
+        assert.deepStrictEqual(closeDot.map((r) => r.id), ['d1'], `${strategy} negative dot maxDistance`);
+        assert.deepStrictEqual(await db.document.vectorSearch({ vector: [1, 0, 0], take: 5, maxDistance: -5 }), []);
+
+        for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, true, '', 'not-a-number']) {
+          await assert.rejects(() => db.document.vectorSearch({ vector: [1, 0, 0], maxDistance: bad }), /finite number/);
+        }
+      } finally {
+        await db.$disconnect();
+      }
+    }
+  });
+
   if (!sqlJs) {
     console.log('  - skipped: sql.js is not installed');
   } else await test('browser SQLite round-trips and ranks BLOBs without a Buffer global', async () => {

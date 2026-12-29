@@ -497,6 +497,12 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                     vec_hits = tx_table.vector_search(vector=[1.0, 0.0, 0.0], take=1, vector_field="embedding")
                     if [r["id"] for r in vec_hits] != ["p5"]:
                         raise AssertionError(f"{label}: tx vector_search fallback got {vec_hits!r}, want ['p5']")
+                    close_hits = tx_table.vector_search(vector=[1.0, 0.0, 0.0], take=5, vector_field="embedding", max_distance=0.05)
+                    if [r["id"] for r in close_hits] != ["p5"]:
+                        raise AssertionError(f"{label}: tx vector_search max_distance got {close_hits!r}, want ['p5']")
+                    empty_hits = tx_table.vector_search(vector=[1.0, 0.0, 0.0], take=5, vector_field="embedding", distance_metric="dot", max_distance=-1.5)
+                    if empty_hits != []:
+                        raise AssertionError(f"{label}: tx vector_search impossible max_distance got {empty_hits!r}, want []")
 
                 adapter.transaction(_tx_skip_dup)
 

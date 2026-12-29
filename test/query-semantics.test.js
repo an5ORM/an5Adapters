@@ -1644,4 +1644,32 @@ nodeTest('SheetsTableClient expands headers, computes typed aggregate(), bounds 
   await client.deleteAll();
   assert.equal(calls.deleteEndIndex, 4);
   assert.equal(rows.length, 1);
+
+  // 5. vectorSearch enforces maxDistance and rejects invalid thresholds
+  const vecRows = [
+    ['id', 'embedding'],
+    ['v1', '[1,0,0]'],
+    ['v2', '[0,1,0]'],
+  ];
+  const vecAdapter = {
+    config: { spreadsheetId: 'vec-sheet' },
+    getSheets: async () => ({
+      spreadsheets: {
+        values: {
+          get: async () => ({ data: { values: vecRows } }),
+        },
+      },
+    }),
+  };
+  const vecClient = new SheetsTableClient(vecAdapter, 'VecSheet');
+  const closeSheets = await vecClient.vectorSearch({ vector: [1, 0, 0], take: 5, maxDistance: 0.1 });
+  assert.deepEqual(closeSheets.map((r) => r.id), ['v1']);
+  const closeSheetsDot = await vecClient.vectorSearch({
+    vector: [1, 0, 0],
+    take: 5,
+    distanceMetric: 'dot',
+    maxDistance: -0.5,
+  });
+  assert.deepEqual(closeSheetsDot.map((r) => r.id), ['v1']);
+  await assert.rejects(() => vecClient.vectorSearch({ vector: [1, 0, 0], maxDistance: Number.POSITIVE_INFINITY }), /finite number/);
 });
