@@ -8,12 +8,12 @@ import uuid
 from typing import Any, Dict, Generic, List, Optional, TypeVar
 try:
     from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, resolve_field_name, resolve_relation_key, resolve_relation_keys
-    from .base.sql import _normalize_dataclass_dict
+    from .base.sql import _normalize_dataclass_dict, _sanitize_param_name
     from .base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_metric, run_sqlite_vector_search, vector_distance
     from .base.vector_providers import VectorProviderError
 except ImportError:
     from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, resolve_field_name, resolve_relation_key, resolve_relation_keys
-    from base.sql import _normalize_dataclass_dict
+    from base.sql import _normalize_dataclass_dict, _sanitize_param_name
     from base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_metric, run_sqlite_vector_search, vector_distance
     from base.vector_providers import VectorProviderError
 
@@ -819,7 +819,7 @@ class AdapterTableClient(Generic[T]):
     def count(self, where=None) -> int:
         params: Dict = {}
         where_sql = _parse_where(self._model, where, params, self._dialect)
-        query = f"SELECT COUNT(*) AS cnt FROM {self._table_sql}{self._nolock}"
+        query = f"SELECT COUNT(*) AS {_quote('cnt', self._dialect)} FROM {self._table_sql}{self._nolock}"
         if where_sql:
             query += f" WHERE {where_sql}"
         rows = self._adapter.exec(query, list(params.values()))
@@ -1159,6 +1159,73 @@ class AdapterTableClient(Generic[T]):
                     return raced
             raise
 
+    def _build_agg_select_clauses(
+        self,
+        dialect: str,
+        always_count_all: bool,
+        _count=None,
+        _sum=None,
+        _avg=None,
+        _min=None,
+        _max=None,
+    ) -> List[str]:
+        """Builds quoted aggregate projection clauses so PostgreSQL preserves camelCase alias casing."""
+        aggs: List[str] = []
+        if always_count_all or _count:
+            aggs.append(f"COUNT(*) AS {_quote('_count', dialect)}")
+            if isinstance(_count, (list, dict)):
+                for f in _selected_aggregate_fields(_count):
+                    if f != "_all":
+                        alias = f"_count_{_sanitize_param_name(f)}"
+                        aggs.append(f"COUNT({_quote(f, dialect)}) AS {_quote(alias, dialect)}")
+        for agg_key, sql_fn, spec in (
+            ("_sum", "SUM", _sum),
+            ("_avg", "AVG", _avg),
+            ("_min", "MIN", _min),
+            ("_max", "MAX", _max),
+        ):
+            if spec:
+                for f in _selected_aggregate_fields(spec):
+                    alias = f"{agg_key}_{_sanitize_param_name(f)}"
+                    aggs.append(f"{sql_fn}({_quote(f, dialect)}) AS {_quote(alias, dialect)}")
+        return aggs
+
+    @staticmethod
+    def _reshape_agg_buckets(
+        row: Dict,
+        scalar_count: bool,
+        _count=None,
+        _sum=None,
+        _avg=None,
+        _min=None,
+        _max=None,
+    ) -> Dict[str, Any]:
+        result: Dict[str, Any] = {}
+        if _count:
+            all_count = int(row.get("_count") or 0)
+            if isinstance(_count, (list, dict)):
+                result["_count"] = {"_all": all_count}
+                for f in _selected_aggregate_fields(_count):
+                    if f != "_all":
+                        alias = f"_count_{_sanitize_param_name(f)}"
+                        result["_count"][f] = int(row.get(alias, all_count))
+            else:
+                result["_count"] = all_count if scalar_count else {"_all": all_count}
+        for agg_key, spec, float_cast in (
+            ("_sum", _sum, True),
+            ("_avg", _avg, True),
+            ("_min", _min, False),
+            ("_max", _max, False),
+        ):
+            if not spec:
+                continue
+            bucket: Dict[str, Any] = {}
+            for f in _selected_aggregate_fields(spec):
+                v = row.get(f"{agg_key}_{_sanitize_param_name(f)}")
+                bucket[f] = (float(v) if v is not None else None) if float_cast else v
+            result[agg_key] = bucket
+        return result
+
     def aggregate(self, where=None, _count=None, _sum=None, _avg=None, _min=None, _max=None) -> Dict:
         _count = self._resolve_agg_fields(_count, allow_all=True) if isinstance(_count, (str, list, dict)) else _count
         _sum = self._resolve_agg_fields(_sum)
@@ -1167,25 +1234,15 @@ class AdapterTableClient(Generic[T]):
         _max = self._resolve_agg_fields(_max)
         params: Dict = {}
         where_sql = _parse_where(self._model, where, params, self._dialect)
-        aggs: List[str] = []
-        if _count:
-            aggs.append("COUNT(*) AS _count")
-            if isinstance(_count, (list, dict)):
-                for f in _selected_aggregate_fields(_count):
-                    if f != "_all":
-                        aggs.append(f"COUNT({_quote(f, self._dialect)}) AS _count_{f}")
-        if _sum:
-            for f in _selected_aggregate_fields(_sum):
-                aggs.append(f"SUM({_quote(f, self._dialect)}) AS _sum_{f}")
-        if _avg:
-            for f in _selected_aggregate_fields(_avg):
-                aggs.append(f"AVG({_quote(f, self._dialect)}) AS _avg_{f}")
-        if _min:
-            for f in _selected_aggregate_fields(_min):
-                aggs.append(f"MIN({_quote(f, self._dialect)}) AS _min_{f}")
-        if _max:
-            for f in _selected_aggregate_fields(_max):
-                aggs.append(f"MAX({_quote(f, self._dialect)}) AS _max_{f}")
+        aggs = self._build_agg_select_clauses(
+            self._dialect,
+            always_count_all=False,
+            _count=_count,
+            _sum=_sum,
+            _avg=_avg,
+            _min=_min,
+            _max=_max,
+        )
         if not aggs:
             raise ValueError("Aggregate requires at least one aggregator field")
 
@@ -1194,33 +1251,15 @@ class AdapterTableClient(Generic[T]):
             query += f" WHERE {where_sql}"
         rows = self._adapter.exec(query, list(params.values()))
         row = rows[0] if rows else {}
-        result: Dict = {}
-        if _count:
-            all_count = int(row.get("_count") or 0)
-            result["_count"] = {"_all": all_count}
-            if isinstance(_count, (list, dict)):
-                for f in _selected_aggregate_fields(_count):
-                    if f != "_all":
-                        result["_count"][f] = int(row.get(f"_count_{f}", all_count))
-        if _sum:
-            result["_sum"] = {}
-            for f in _selected_aggregate_fields(_sum):
-                v = row.get(f"_sum_{f}")
-                result["_sum"][f] = float(v) if v is not None else None
-        if _avg:
-            result["_avg"] = {}
-            for f in _selected_aggregate_fields(_avg):
-                v = row.get(f"_avg_{f}")
-                result["_avg"][f] = float(v) if v is not None else None
-        if _min:
-            result["_min"] = {}
-            for f in _selected_aggregate_fields(_min):
-                result["_min"][f] = row.get(f"_min_{f}")
-        if _max:
-            result["_max"] = {}
-            for f in _selected_aggregate_fields(_max):
-                result["_max"][f] = row.get(f"_max_{f}")
-        return result
+        return self._reshape_agg_buckets(
+            row,
+            scalar_count=False,
+            _count=_count,
+            _sum=_sum,
+            _avg=_avg,
+            _min=_min,
+            _max=_max,
+        )
 
     def group_by(self, by, where=None, order_by=None, skip: int = 0, take: Optional[int] = None,
                  _count=None, _sum=None, _avg=None, _min=None, _max=None, having=None) -> List[Dict]:
@@ -1260,19 +1299,15 @@ class AdapterTableClient(Generic[T]):
             raise ValueError("group_by requires 'by' fields")
 
         by_cols = ", ".join(_quote(f, self._dialect) for f in by_fields)
-        aggs = ["COUNT(*) AS _count"]
-        if isinstance(_count, (list, dict)):
-            for f in _selected_aggregate_fields(_count):
-                if f != "_all":
-                    aggs.append(f"COUNT({_quote(f, self._dialect)}) AS _count_{f}")
-        for f in _selected_aggregate_fields(_sum):
-            aggs.append(f"SUM({_quote(f, self._dialect)}) AS _sum_{f}")
-        for f in _selected_aggregate_fields(_avg):
-            aggs.append(f"AVG({_quote(f, self._dialect)}) AS _avg_{f}")
-        for f in _selected_aggregate_fields(_min):
-            aggs.append(f"MIN({_quote(f, self._dialect)}) AS _min_{f}")
-        for f in _selected_aggregate_fields(_max):
-            aggs.append(f"MAX({_quote(f, self._dialect)}) AS _max_{f}")
+        aggs = self._build_agg_select_clauses(
+            self._dialect,
+            always_count_all=True,
+            _count=_count,
+            _sum=_sum,
+            _avg=_avg,
+            _min=_min,
+            _max=_max,
+        )
 
         having_sql = _build_having(having, params, self._dialect, by_fields=by_fields, model_name=self._model)
         query = f"SELECT {by_cols}, {', '.join(aggs)} FROM {self._table_sql}"
@@ -1311,31 +1346,17 @@ class AdapterTableClient(Generic[T]):
         reshaped = []
         for r in rows:
             item = dict(r)
-            if _count:
-                all_count = int(r.get("_count") or 0)
-                item["_count"] = all_count if not isinstance(_count, (list, dict)) else {"_all": all_count}
-                if isinstance(_count, (list, dict)):
-                    for f in _selected_aggregate_fields(_count):
-                        if f != "_all":
-                            item["_count"][f] = int(r.get(f"_count_{f}", all_count))
-            if _sum:
-                item["_sum"] = {}
-                for f in _selected_aggregate_fields(_sum):
-                    v = r.get(f"_sum_{f}")
-                    item["_sum"][f] = float(v) if v is not None else None
-            if _avg:
-                item["_avg"] = {}
-                for f in _selected_aggregate_fields(_avg):
-                    v = r.get(f"_avg_{f}")
-                    item["_avg"][f] = float(v) if v is not None else None
-            if _min:
-                item["_min"] = {}
-                for f in _selected_aggregate_fields(_min):
-                    item["_min"][f] = r.get(f"_min_{f}")
-            if _max:
-                item["_max"] = {}
-                for f in _selected_aggregate_fields(_max):
-                    item["_max"][f] = r.get(f"_max_{f}")
+            item.update(
+                self._reshape_agg_buckets(
+                    r,
+                    scalar_count=True,
+                    _count=_count,
+                    _sum=_sum,
+                    _avg=_avg,
+                    _min=_min,
+                    _max=_max,
+                )
+            )
             reshaped.append(item)
         return reshaped
 

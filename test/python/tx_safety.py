@@ -746,6 +746,95 @@ class PythonTransactionSafetyTest(unittest.TestCase):
         finally:
             set_adapter_metadata({})
 
+    def test_postgres_camelcase_aggregate_and_group_by_quote_aliases(self):
+        set_adapter_metadata(
+            {
+                "model_to_table": {"OrderLine": "order_lines"},
+                "model_fields": {
+                    "OrderLine": [
+                        {"name": "id", "type": "TEXT", "sql": "TEXT", "isId": True},
+                        {"name": "groupTag", "type": "TEXT", "sql": "TEXT"},
+                        {"name": "totalAmount", "type": "INT", "sql": "INT"},
+                        {"name": "optionalNote", "type": "TEXT", "sql": "TEXT"},
+                    ]
+                },
+            }
+        )
+        try:
+            queries = []
+            pg_adapter = An5Adapter("postgres://user:pw@localhost:5432/app")
+
+            def fake_pg_exec(query, _values=None):
+                queries.append(query)
+                if "GROUP BY" in query:
+                    self.assertIn('COUNT("optionalNote") AS "_count_optionalNote"', query)
+                    self.assertIn('SUM("totalAmount") AS "_sum_totalAmount"', query)
+                    self.assertIn('AVG("totalAmount") AS "_avg_totalAmount"', query)
+                    self.assertIn('MIN("totalAmount") AS "_min_totalAmount"', query)
+                    self.assertIn('MAX("totalAmount") AS "_max_totalAmount"', query)
+                    return [
+                        {
+                            "groupTag": "vip",
+                            "_count": 2,
+                            "_count_optionalNote": 1,
+                            "_sum_totalAmount": 150,
+                            "_avg_totalAmount": 75.0,
+                            "_min_totalAmount": 50,
+                            "_max_totalAmount": 100,
+                        }
+                    ]
+                self.assertIn('COUNT(*) AS "_count"', query)
+                self.assertIn('COUNT("optionalNote") AS "_count_optionalNote"', query)
+                self.assertIn('SUM("totalAmount") AS "_sum_totalAmount"', query)
+                self.assertIn('AVG("totalAmount") AS "_avg_totalAmount"', query)
+                self.assertIn('MIN("totalAmount") AS "_min_totalAmount"', query)
+                self.assertIn('MAX("totalAmount") AS "_max_totalAmount"', query)
+                return [
+                    {
+                        "_count": 2,
+                        "_count_optionalNote": 1,
+                        "_sum_totalAmount": 150,
+                        "_avg_totalAmount": 75.0,
+                        "_min_totalAmount": 50,
+                        "_max_totalAmount": 100,
+                    }
+                ]
+
+            pg_adapter.exec = fake_pg_exec  # type: ignore[method-assign]
+            orders = pg_adapter.table("OrderLine")
+            agg = orders.aggregate(
+                _count={"_all": True, "optionalNote": True},
+                _sum={"totalAmount": True},
+                _avg={"totalAmount": True},
+                _min={"totalAmount": True},
+                _max={"totalAmount": True},
+            )
+            self.assertEqual(agg["_count"], {"_all": 2, "optionalNote": 1})
+            self.assertEqual(agg["_sum"], {"totalAmount": 150.0})
+            self.assertEqual(agg["_avg"], {"totalAmount": 75.0})
+            self.assertEqual(agg["_min"], {"totalAmount": 50})
+            self.assertEqual(agg["_max"], {"totalAmount": 100})
+
+            grouped = orders.group_by(
+                by=["groupTag"],
+                _count={"_all": True, "optionalNote": True},
+                _sum={"totalAmount": True},
+                _avg={"totalAmount": True},
+                _min={"totalAmount": True},
+                _max={"totalAmount": True},
+                having={"_sum": {"totalAmount": {"gte": 100}}},
+            )
+            self.assertEqual(len(grouped), 1)
+            self.assertEqual(grouped[0]["groupTag"], "vip")
+            self.assertEqual(grouped[0]["_count"], {"_all": 2, "optionalNote": 1})
+            self.assertEqual(grouped[0]["_sum"], {"totalAmount": 150.0})
+            self.assertEqual(grouped[0]["_avg"], {"totalAmount": 75.0})
+            self.assertEqual(grouped[0]["_min"], {"totalAmount": 50})
+            self.assertEqual(grouped[0]["_max"], {"totalAmount": 100})
+            self.assertEqual(len(queries), 2)
+        finally:
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -562,3 +562,103 @@ test('TypeScript adapter serializes and decodes JSON/JSONB objects, arrays, bool
     setAdapterMetadata({});
   }
 });
+
+test('TypeScript adapter quotes camelCase aggregate and groupBy aliases for PostgreSQL', async () => {
+  const { An5Adapter, setAdapterMetadata } = require('../dist/index.js');
+  setAdapterMetadata({
+    modelToTable: { OrderLine: '"order_lines"' },
+    modelFields: {
+      OrderLine: {
+        id: { ts: 'string', sql: 'TEXT', isId: true },
+        groupTag: { ts: 'string', sql: 'TEXT' },
+        totalAmount: { ts: 'number', sql: 'INT' },
+        optionalNote: { ts: 'string?', sql: 'TEXT' },
+      },
+    },
+  });
+
+  try {
+    const queries = [];
+    const pgAdapter = new An5Adapter({ connectionString: 'postgres://u:p@localhost:5432/app' });
+    pgAdapter._engine = {
+      dialect: 'postgres',
+      exec: async (sql) => {
+        queries.push(sql);
+        if (sql.includes('GROUP BY')) {
+          assert.match(sql, /AS "_count"/);
+          assert.match(sql, /COUNT\("optionalNote"\) AS "_count_optionalNote"/);
+          assert.match(sql, /SUM\("totalAmount"\) AS "_sum_totalAmount"/);
+          assert.match(sql, /AVG\("totalAmount"\) AS "_avg_totalAmount"/);
+          assert.match(sql, /MIN\("totalAmount"\) AS "_min_totalAmount"/);
+          assert.match(sql, /MAX\("totalAmount"\) AS "_max_totalAmount"/);
+          return [
+            {
+              groupTag: 'vip',
+              _count: '2',
+              _count_optionalNote: '1',
+              _sum_totalAmount: '150',
+              _avg_totalAmount: '75.0',
+              _min_totalAmount: 50,
+              _max_totalAmount: 100,
+            },
+          ];
+        }
+        assert.match(sql, /AS "cnt_all"/);
+        assert.match(sql, /COUNT\("optionalNote"\) AS "cnt_optionalNote"/);
+        assert.match(sql, /SUM\("totalAmount"\) AS "sum_totalAmount"/);
+        assert.match(sql, /AVG\("totalAmount"\) AS "avg_totalAmount"/);
+        assert.match(sql, /MIN\("totalAmount"\) AS "min_totalAmount"/);
+        assert.match(sql, /MAX\("totalAmount"\) AS "max_totalAmount"/);
+        return [
+          {
+            cnt_all: '2',
+            cnt_optionalNote: '1',
+            sum_totalAmount: '150',
+            avg_totalAmount: '75.0',
+            min_totalAmount: 50,
+            max_totalAmount: 100,
+          },
+        ];
+      },
+      executeRaw: async () => 1,
+      connect: async () => {},
+      disconnect: async () => {},
+      beginTransaction: async () => { throw new Error('unused'); },
+    };
+
+    const agg = await pgAdapter.table('OrderLine').aggregate({
+      _count: { _all: true, optionalNote: true },
+      _sum: { totalAmount: true },
+      _avg: { totalAmount: true },
+      _min: { totalAmount: true },
+      _max: { totalAmount: true },
+    });
+    assert.deepStrictEqual(agg, {
+      _count: { _all: 2, optionalNote: 1 },
+      _sum: { totalAmount: 150 },
+      _avg: { totalAmount: 75 },
+      _min: { totalAmount: 50 },
+      _max: { totalAmount: 100 },
+    });
+
+    const grouped = await pgAdapter.table('OrderLine').groupBy({
+      by: ['groupTag'],
+      _count: { _all: true, optionalNote: true },
+      _sum: { totalAmount: true },
+      _avg: { totalAmount: true },
+      _min: { totalAmount: true },
+      _max: { totalAmount: true },
+      having: { _sum: { totalAmount: { gte: 100 } } },
+    });
+    assert.strictEqual(grouped.length, 1);
+    assert.strictEqual(grouped[0].groupTag, 'vip');
+    assert.deepStrictEqual(grouped[0]._count, { _all: 2, optionalNote: 1 });
+    assert.deepStrictEqual(grouped[0]._sum, { totalAmount: 150 });
+    assert.deepStrictEqual(grouped[0]._avg, { totalAmount: 75 });
+    assert.deepStrictEqual(grouped[0]._min, { totalAmount: 50 });
+    assert.deepStrictEqual(grouped[0]._max, { totalAmount: 100 });
+    assert.strictEqual(queries.length, 2);
+  } finally {
+    setAdapterMetadata({});
+  }
+});

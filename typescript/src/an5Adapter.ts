@@ -212,6 +212,85 @@ function selectedAggregateFields(fields: any): string[] {
   return Object.keys(fields).filter(key => fields[key]);
 }
 
+function buildAggregateSelectClauses(
+  args: { _count?: any; _sum?: any; _avg?: any; _min?: any; _max?: any } | undefined,
+  dialect: Dialect,
+  countAllAlias: string,
+  prefixStyle: '' | '_',
+  alwaysCountAll: boolean,
+): string[] {
+  const aggs: string[] = [];
+  if (alwaysCountAll || args?._count) {
+    aggs.push(`COUNT(*) AS ${quote(countAllAlias, dialect)}`);
+    if (args?._count && typeof args._count === 'object') {
+      const countPrefix = prefixStyle === '_' ? '_count_' : 'cnt_';
+      for (const f of selectedAggregateFields(args._count)) {
+        if (f !== '_all') {
+          aggs.push(`COUNT(${quote(f, dialect)}) AS ${quote(`${countPrefix}${sanitizeParamName(f)}`, dialect)}`);
+        }
+      }
+    }
+  }
+  const aggDefs: Array<[keyof { _sum: any; _avg: any; _min: any; _max: any }, string, string]> = [
+    ['_sum', 'SUM', `${prefixStyle}sum_`],
+    ['_avg', 'AVG', `${prefixStyle}avg_`],
+    ['_min', 'MIN', `${prefixStyle}min_`],
+    ['_max', 'MAX', `${prefixStyle}max_`],
+  ];
+  for (const [key, fn, aliasPrefix] of aggDefs) {
+    if (!args?.[key]) continue;
+    for (const f of selectedAggregateFields(args[key])) {
+      aggs.push(`${fn}(${quote(f, dialect)}) AS ${quote(`${aliasPrefix}${sanitizeParamName(f)}`, dialect)}`);
+    }
+  }
+  return aggs;
+}
+
+function extractAggregateBuckets(
+  row: Record<string, any>,
+  args: { _count?: any; _sum?: any; _avg?: any; _min?: any; _max?: any } | undefined,
+  prefixStyle: '' | '_',
+  countAllIsScalar: boolean,
+): Record<string, any> {
+  const out: Record<string, any> = {};
+  if (args?._count) {
+    const allCount = prefixStyle === ''
+      ? Number(row.cnt_all ?? row._count ?? 0)
+      : (row._count !== undefined ? Number(row._count) : 0);
+    if (typeof args._count === 'object') {
+      const countPrefix = prefixStyle === '_' ? '_count_' : 'cnt_';
+      out._count = { _all: allCount };
+      for (const f of selectedAggregateFields(args._count)) {
+        if (f === '_all') continue;
+        const k = `${countPrefix}${sanitizeParamName(f)}`;
+        out._count[f] = row[k] !== undefined ? Number(row[k]) : allCount;
+      }
+    } else {
+      out._count = countAllIsScalar ? allCount : { _all: allCount };
+    }
+  }
+  for (const [key, numericCast] of [
+    ['_sum', true],
+    ['_avg', true],
+    ['_min', false],
+    ['_max', false],
+  ] as const) {
+    const spec = args?.[key];
+    if (!spec) continue;
+    const aliasPrefix = prefixStyle === '_' ? `${key}_` : `${key.slice(1)}_`;
+    out[key] = {};
+    for (const f of selectedAggregateFields(spec)) {
+      const val = row[`${aliasPrefix}${sanitizeParamName(f)}`];
+      if (numericCast) {
+        out[key][f] = val !== null && val !== undefined ? Number(val) : null;
+      } else {
+        out[key][f] = val ?? null;
+      }
+    }
+  }
+  return out;
+}
+
 function normalizeByFields(by: any): string[] {
   if (typeof by === 'string') return [by];
   return Array.isArray(by) ? by.filter(field => typeof field === 'string' && field.length > 0) : [];
@@ -1082,7 +1161,7 @@ export class AdapterTableClient<T = any> {
   async count(args?: { where?: any }): Promise<number> {
     const params: Record<string, any> = {};
     const whereSql = parseWhere(this.modelName, args?.where, params, this.dialect, '', this.whereContext());
-    let query = `SELECT COUNT(*) AS cnt FROM ${this.tableName}${this.nolock}`;
+    let query = `SELECT COUNT(*) AS ${quote('cnt', this.dialect)} FROM ${this.tableName}${this.nolock}`;
     if (whereSql) query += ` WHERE ${whereSql}`;
     const rows = await this.doExec<any>(query, params);
     return Number(rows[0]?.cnt ?? rows[0]?.CNT ?? 0);
@@ -1464,69 +1543,14 @@ export class AdapterTableClient<T = any> {
   async aggregate(args: any): Promise<any> {
     const params: Record<string, any> = {};
     const whereSql = parseWhere(this.modelName, args?.where, params, this.dialect, '', this.whereContext());
-    const aggs: string[] = [];
-
-    if (args._count) {
-      aggs.push('COUNT(*) AS cnt_all');
-      if (typeof args._count === 'object') {
-        for (const f of selectedAggregateFields(args._count)) {
-          if (f !== '_all') aggs.push(`COUNT(${quote(f, this.dialect)}) AS cnt_${sanitizeParamName(f)}`);
-        }
-      }
-    }
-    if (args._sum) for (const f of selectedAggregateFields(args._sum)) aggs.push(`SUM(${quote(f, this.dialect)}) AS sum_${sanitizeParamName(f)}`);
-    if (args._avg) for (const f of selectedAggregateFields(args._avg)) aggs.push(`AVG(${quote(f, this.dialect)}) AS avg_${sanitizeParamName(f)}`);
-    if (args._min) for (const f of selectedAggregateFields(args._min)) aggs.push(`MIN(${quote(f, this.dialect)}) AS min_${sanitizeParamName(f)}`);
-    if (args._max) for (const f of selectedAggregateFields(args._max)) aggs.push(`MAX(${quote(f, this.dialect)}) AS max_${sanitizeParamName(f)}`);
+    const aggs = buildAggregateSelectClauses(args, this.dialect, 'cnt_all', '', false);
 
     if (aggs.length === 0) throw new Error('Aggregate requires at least one aggregator field');
 
     const query = `SELECT ${aggs.join(', ')} FROM ${this.tableName}${this.nolock}${whereSql ? ` WHERE ${whereSql}` : ''}`;
     const rows = await this.doExec<any>(query, params);
     const row = rows[0] || {};
-
-    const result: any = {};
-    if (args._count) {
-      const allCount = Number(row.cnt_all ?? row._count ?? 0);
-      result._count = { _all: allCount };
-      if (typeof args._count === 'object') {
-        for (const f of selectedAggregateFields(args._count)) {
-          if (f === '_all') continue;
-          const k = `cnt_${sanitizeParamName(f)}`;
-          result._count[f] = row[k] !== undefined ? Number(row[k]) : allCount;
-        }
-      }
-    }
-    if (args._sum) {
-      result._sum = {};
-      for (const f of selectedAggregateFields(args._sum)) {
-        const k = `sum_${sanitizeParamName(f)}`;
-        result._sum[f] = row[k] !== null && row[k] !== undefined ? Number(row[k]) : null;
-      }
-    }
-    if (args._avg) {
-      result._avg = {};
-      for (const f of selectedAggregateFields(args._avg)) {
-        const k = `avg_${sanitizeParamName(f)}`;
-        result._avg[f] = row[k] !== null && row[k] !== undefined ? Number(row[k]) : null;
-      }
-    }
-    if (args._min) {
-      result._min = {};
-      for (const f of selectedAggregateFields(args._min)) {
-        const k = `min_${sanitizeParamName(f)}`;
-        result._min[f] = row[k] ?? null;
-      }
-    }
-    if (args._max) {
-      result._max = {};
-      for (const f of selectedAggregateFields(args._max)) {
-        const k = `max_${sanitizeParamName(f)}`;
-        result._max[f] = row[k] ?? null;
-      }
-    }
-
-    return result;
+    return extractAggregateBuckets(row, args, '', false);
   }
 
   async groupBy(args: any): Promise<any[]> {
@@ -1536,16 +1560,7 @@ export class AdapterTableClient<T = any> {
     const byFields = normalizeByFields(args?.by);
     if (byFields.length === 0) throw new Error("groupBy requires 'by' fields");
     const byCols = byFields.map((b: string) => quote(b, this.dialect)).join(', ');
-    const aggs: string[] = ['COUNT(*) AS _count'];
-    if (args?._count && typeof args._count === 'object') {
-      for (const f of selectedAggregateFields(args._count)) {
-        if (f !== '_all') aggs.push(`COUNT(${quote(f, this.dialect)}) AS _count_${sanitizeParamName(f)}`);
-      }
-    }
-    if (args?._sum) for (const f of selectedAggregateFields(args._sum)) aggs.push(`SUM(${quote(f, this.dialect)}) AS _sum_${sanitizeParamName(f)}`);
-    if (args?._avg) for (const f of selectedAggregateFields(args._avg)) aggs.push(`AVG(${quote(f, this.dialect)}) AS _avg_${sanitizeParamName(f)}`);
-    if (args?._min) for (const f of selectedAggregateFields(args._min)) aggs.push(`MIN(${quote(f, this.dialect)}) AS _min_${sanitizeParamName(f)}`);
-    if (args?._max) for (const f of selectedAggregateFields(args._max)) aggs.push(`MAX(${quote(f, this.dialect)}) AS _max_${sanitizeParamName(f)}`);
+    const aggs = buildAggregateSelectClauses(args, this.dialect, '_count', '_', true);
     const havingSql = buildHaving(args?.having, params, this.dialect, byFields, this.modelName, 'having_', whereCtx);
     let query = `SELECT ${byCols}, ${aggs.join(', ')} FROM ${this.tableName}${whereSql ? ` WHERE ${whereSql}` : ''} GROUP BY ${byCols}${havingSql ? ` HAVING ${havingSql}` : ''}`;
     const orderSql = buildOrderBy(args?.orderBy, this.dialect);
@@ -1568,47 +1583,10 @@ export class AdapterTableClient<T = any> {
     if (!args?._sum && !args?._avg && !args?._min && !args?._max && !args?._count) {
       return rows;
     }
-    return rows.map((row: any) => {
-      const res: any = { ...row };
-      if (args._count) {
-        const allCount = row._count !== undefined ? Number(row._count) : 0;
-        res._count = typeof args._count === 'object' ? { _all: allCount } : allCount;
-        if (typeof args._count === 'object') {
-          for (const f of selectedAggregateFields(args._count)) {
-            if (f === '_all') continue;
-            const k = `_count_${sanitizeParamName(f)}`;
-            res._count[f] = row[k] !== undefined ? Number(row[k]) : allCount;
-          }
-        }
-      }
-      if (args._sum) {
-        res._sum = {};
-        for (const f of selectedAggregateFields(args._sum)) {
-          const val = row[`_sum_${sanitizeParamName(f)}`];
-          res._sum[f] = val !== null && val !== undefined ? Number(val) : null;
-        }
-      }
-      if (args._avg) {
-        res._avg = {};
-        for (const f of selectedAggregateFields(args._avg)) {
-          const val = row[`_avg_${sanitizeParamName(f)}`];
-          res._avg[f] = val !== null && val !== undefined ? Number(val) : null;
-        }
-      }
-      if (args._min) {
-        res._min = {};
-        for (const f of selectedAggregateFields(args._min)) {
-          res._min[f] = row[`_min_${sanitizeParamName(f)}`] ?? null;
-        }
-      }
-      if (args._max) {
-        res._max = {};
-        for (const f of selectedAggregateFields(args._max)) {
-          res._max[f] = row[`_max_${sanitizeParamName(f)}`] ?? null;
-        }
-      }
-      return res;
-    });
+    return rows.map((row: any) => ({
+      ...row,
+      ...extractAggregateBuckets(row, args, '_', true),
+    }));
   }
 
   // Runs vector or hybrid search against an optional collection-scoped NBase client.

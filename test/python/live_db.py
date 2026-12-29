@@ -267,7 +267,9 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                     f"{q('occurred_at')} TIMESTAMPTZ NOT NULL, "
                     f"{q('note')} TEXT NULL, "
                     f"{q('embedding')} TEXT NULL, "
-                    f"{q('meta')} JSONB NULL)"
+                    f"{q('meta')} JSONB NULL, "
+                    f"{q('groupTag')} TEXT NULL, "
+                    f"{q('totalAmount')} INT NOT NULL DEFAULT 0)"
                 )
                 adapter.execute_raw(
                     f"CREATE TABLE {q_t1_child} ("
@@ -285,6 +287,8 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                                 {"name": "note"},
                                 {"name": "embedding"},
                                 {"name": "meta", "sql": "JSONB"},
+                                {"name": "groupTag"},
+                                {"name": "totalAmount"},
                             ],
                             "PgChild": [
                                 {"name": "id", "isId": True},
@@ -306,6 +310,8 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                         "occurred_at": "2026-06-15T14:30:00+07:00",
                         "note": "initial",
                         "meta": {"role": "admin", "flags": [1, 2]},
+                        "groupTag": "alpha",
+                        "totalAmount": 40,
                     }
                 )
                 pg_parents.create(
@@ -315,6 +321,8 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                         "occurred_at": expected_utc,
                         "note": None,
                         "meta": ["pg", "tier1"],
+                        "groupTag": "alpha",
+                        "totalAmount": 60,
                     }
                 )
 
@@ -331,6 +339,40 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                 p2_bool = pg_parents.find_unique(where={"id": "p2"})
                 if not p2_bool or p2_bool.get("meta") is not True:
                     raise AssertionError(f"{label}: JSONB set scalar round-trip got {p2_bool!r}")
+
+                camel_agg = pg_parents.aggregate(
+                    where={"groupTag": "alpha"},
+                    _count={"_all": True, "note": True},
+                    _sum={"totalAmount": True},
+                    _avg={"totalAmount": True},
+                    _min={"totalAmount": True},
+                    _max={"totalAmount": True},
+                )
+                if (
+                    camel_agg.get("_count") != {"_all": 2, "note": 1}
+                    or camel_agg.get("_sum") != {"totalAmount": 100.0}
+                    or camel_agg.get("_avg") != {"totalAmount": 50.0}
+                    or camel_agg.get("_min") != {"totalAmount": 40}
+                    or camel_agg.get("_max") != {"totalAmount": 60}
+                ):
+                    raise AssertionError(f"{label}: camelCase aggregate mismatch got {camel_agg!r}")
+
+                camel_grouped = pg_parents.group_by(
+                    by=["groupTag"],
+                    where={"groupTag": "alpha"},
+                    _count={"_all": True, "note": True},
+                    _sum={"totalAmount": True},
+                    _avg={"totalAmount": True},
+                    having={"_sum": {"totalAmount": {"gte": 100}}},
+                )
+                if (
+                    len(camel_grouped) != 1
+                    or camel_grouped[0].get("groupTag") != "alpha"
+                    or camel_grouped[0].get("_count") != {"_all": 2, "note": 1}
+                    or camel_grouped[0].get("_sum") != {"totalAmount": 100.0}
+                    or camel_grouped[0].get("_avg") != {"totalAmount": 50.0}
+                ):
+                    raise AssertionError(f"{label}: camelCase group_by mismatch got {camel_grouped!r}")
 
                 got_ts = p1["occurred_at"]
                 if isinstance(got_ts, str):

@@ -210,6 +210,8 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
         occurred_at: { ts: 'Date', sql: 'TIMESTAMPTZ' },
         note: { ts: 'string', sql: 'TEXT' },
         meta: { ts: 'any?', sql: 'JSONB' },
+        groupTag: { ts: 'string?', sql: 'TEXT' },
+        totalAmount: { ts: 'number', sql: 'INT' },
       },
       pgChild: {
         id: { ts: 'string', sql: 'TEXT' },
@@ -222,7 +224,7 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
   const children = adapter.table('pgChild');
 
   try {
-    await adapter._executeRaw(`CREATE TABLE ${qParent} ("id" TEXT PRIMARY KEY, "amount" NUMERIC(18, 4) NOT NULL, "occurred_at" TIMESTAMPTZ NOT NULL, "note" TEXT NULL, "meta" JSONB NULL)`);
+    await adapter._executeRaw(`CREATE TABLE ${qParent} ("id" TEXT PRIMARY KEY, "amount" NUMERIC(18, 4) NOT NULL, "occurred_at" TIMESTAMPTZ NOT NULL, "note" TEXT NULL, "meta" JSONB NULL, "groupTag" TEXT NULL, "totalAmount" INT NOT NULL DEFAULT 0)`);
     await adapter._executeRaw(`CREATE TABLE ${qChild} ("id" TEXT PRIMARY KEY, "parent_id" TEXT NOT NULL REFERENCES ${qParent}("id"))`);
 
     const expectedAmount = '1234567890.1234';
@@ -235,6 +237,8 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
         occurred_at: '2026-06-15T14:30:00+07:00',
         note: 'initial',
         meta: { role: 'admin', flags: [1, 2] },
+        groupTag: 'alpha',
+        totalAmount: 40,
       },
     });
     await parents.create({
@@ -244,6 +248,8 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
         occurred_at: '2026-06-15T07:30:00.000Z',
         note: null,
         meta: ['pg', 'tier1'],
+        groupTag: 'alpha',
+        totalAmount: 60,
       },
     });
 
@@ -257,6 +263,36 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
     await parents.update({ where: { id: 'p2' }, data: { meta: { set: true } } });
     const p2Bool = await parents.findUnique({ where: { id: 'p2' } });
     assert.strictEqual(p2Bool.meta, true, 'postgres: JSONB { set } scalar round-trip');
+
+    const camelAgg = await parents.aggregate({
+      where: { groupTag: 'alpha' },
+      _count: { _all: true, note: true },
+      _sum: { totalAmount: true },
+      _avg: { totalAmount: true },
+      _min: { totalAmount: true },
+      _max: { totalAmount: true },
+    });
+    assert.deepStrictEqual(camelAgg._count, { _all: 2, note: 1 }, 'postgres: camelCase aggregate _count');
+    assert.strictEqual(camelAgg._sum.totalAmount, 100, 'postgres: camelCase aggregate _sum.totalAmount');
+    assert.strictEqual(camelAgg._avg.totalAmount, 50, 'postgres: camelCase aggregate _avg.totalAmount');
+    assert.strictEqual(camelAgg._min.totalAmount, 40, 'postgres: camelCase aggregate _min.totalAmount');
+    assert.strictEqual(camelAgg._max.totalAmount, 60, 'postgres: camelCase aggregate _max.totalAmount');
+
+    const camelGrouped = await parents.groupBy({
+      by: ['groupTag'],
+      where: { groupTag: 'alpha' },
+      _count: { _all: true, note: true },
+      _sum: { totalAmount: true },
+      _avg: { totalAmount: true },
+      _min: { totalAmount: true },
+      _max: { totalAmount: true },
+      having: { _sum: { totalAmount: { gte: 100 } } },
+    });
+    assert.strictEqual(camelGrouped.length, 1, 'postgres: camelCase groupBy length');
+    assert.strictEqual(camelGrouped[0].groupTag, 'alpha', 'postgres: camelCase groupBy key');
+    assert.deepStrictEqual(camelGrouped[0]._count, { _all: 2, note: 1 }, 'postgres: camelCase groupBy _count');
+    assert.strictEqual(camelGrouped[0]._sum.totalAmount, 100, 'postgres: camelCase groupBy _sum.totalAmount');
+    assert.strictEqual(camelGrouped[0]._avg.totalAmount, 50, 'postgres: camelCase groupBy _avg.totalAmount');
 
     const nullFiltered = await parents.findMany({ where: { note: null } });
     assert.deepStrictEqual(nullFiltered.map((r) => r.id), ['p2'], 'postgres: where note equals null');

@@ -184,8 +184,9 @@ test('AdapterTableClient update supports field operations', () => {
 test('AdapterTableClient aggregate and groupBy skip false aggregate fields', () => {
   const content = fs.readFileSync(getTsFile('an5Adapter.ts'), 'utf8');
   assertIncludes(content, 'function selectedAggregateFields');
-  assertIncludes(content, 'for (const f of selectedAggregateFields(args._sum))');
-  assertIncludes(content, 'for (const f of selectedAggregateFields(args._avg))');
+  assertIncludes(content, 'function buildAggregateSelectClauses');
+  assertIncludes(content, 'for (const f of selectedAggregateFields(args[key]))');
+  assertIncludes(content, 'for (const f of selectedAggregateFields(spec))');
   assertIncludes(content, "throw new Error('Aggregate requires at least one aggregator field')");
 });
 
