@@ -42,6 +42,31 @@ test('buildPostgresPoolConfig parses unbracketed and bracketed IPv6 ADO hosts cl
   assert.strictEqual(bracketed.port, 5433);
 });
 
+test('buildPostgresPoolConfig parses space-delimited libpq keyword strings and quoted passwords', () => {
+  const libpq = buildPostgresPoolConfig({
+    connectionString: "host=db.internal port=5432 dbname=an5_app user=alice password='p w;1' sslmode=verify-full connect_timeout=7",
+    poolMax: 12,
+  });
+  assert.strictEqual(libpq.host, 'db.internal');
+  assert.strictEqual(libpq.port, 5432);
+  assert.strictEqual(libpq.database, 'an5_app');
+  assert.strictEqual(libpq.user, 'alice');
+  assert.strictEqual(libpq.password, 'p w;1');
+  assert.deepStrictEqual(libpq.ssl, { rejectUnauthorized: true });
+  assert.strictEqual(libpq.connectionTimeoutMillis, 7000);
+  assert.strictEqual(libpq.max, 12);
+
+  const adoQuoted = buildPostgresPoolConfig({
+    connectionString: 'Host=pg.internal;Port=5433;DbName=app;User ID=bob;Password="semi;pass";SSL Mode=Require',
+  });
+  assert.strictEqual(adoQuoted.host, 'pg.internal');
+  assert.strictEqual(adoQuoted.port, 5433);
+  assert.strictEqual(adoQuoted.database, 'app');
+  assert.strictEqual(adoQuoted.user, 'bob');
+  assert.strictEqual(adoQuoted.password, 'semi;pass');
+  assert.deepStrictEqual(adoQuoted.ssl, { rejectUnauthorized: false });
+});
+
 test('beginTransaction releases client when BEGIN fails', async () => {
   const releases = [];
   const engine = createFakeEngine({

@@ -59,6 +59,17 @@ class PostgresDsnNormalizationTest(unittest.TestCase):
                 raw_mode,
             )
 
+    def test_libpq_keyword_strings_and_ado_dbname_alias(self):
+        self.assertEqual(
+            normalize_connection_string("Host=pg.internal;Port=5432;DbName=app_db;User=alice;Password=\"p;s\";"),
+            "postgres://alice:p%3Bs@pg.internal:5432/app_db",
+        )
+        self.assertEqual(
+            normalize_connection_string("host=db.internal port=5433 dbname=an5_app user=alice password='p w;1' sslmode=verify-full connect_timeout=7"),
+            "postgres://alice:p%20w%3B1@db.internal:5433/an5_app?sslmode=verify-full&connect_timeout=7",
+        )
+        self.assertEqual(normalize_connection_string(""), "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,47 +44,162 @@ def _normalize_sslmode(raw_value: str) -> str:
     return mode
 
 
+def _unquote_keyword_value(raw: str) -> str:
+    trimmed = raw.strip()
+    if len(trimmed) >= 2 and trimmed[0] in ("'", '"') and trimmed[-1] == trimmed[0]:
+        q = trimmed[0]
+        inner = re.sub(r"\\(.)", r"\1", trimmed[1:-1])
+        return inner.replace(q + q, q)
+    return trimmed
+
+
+def _has_unquoted_semicolon(raw: str) -> bool:
+    quote_char: Optional[str] = None
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if quote_char:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote_char:
+                quote_char = None
+        else:
+            if ch in ("'", '"'):
+                quote_char = ch
+            elif ch == ";":
+                return True
+        i += 1
+    return False
+
+
+def _split_semicolon_entries(raw: str) -> list:
+    parts = []
+    start = 0
+    quote_char: Optional[str] = None
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if quote_char:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote_char:
+                quote_char = None
+        else:
+            if ch in ("'", '"'):
+                quote_char = ch
+            elif ch == ";":
+                parts.append(raw[start:i])
+                start = i + 1
+        i += 1
+    parts.append(raw[start:])
+    return parts
+
+
+def _parse_keyword_pairs(raw: str) -> list:
+    """Parse semicolon-delimited ADO strings or whitespace-delimited libpq keyword strings."""
+    pairs = []
+    if _has_unquoted_semicolon(raw):
+        for raw_part in _split_semicolon_entries(raw):
+            part = raw_part.strip()
+            if not part or "=" not in part:
+                continue
+            raw_key, _, raw_val = part.partition("=")
+            key = raw_key.strip()
+            val = _unquote_keyword_value(raw_val)
+            if key and val:
+                pairs.append((key, val))
+        return pairs
+
+    i = 0
+    n = len(raw)
+    while i < n:
+        while i < n and raw[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        eq_idx = raw.find("=", i)
+        if eq_idx == -1:
+            break
+        key = raw[i:eq_idx].strip()
+        i = eq_idx + 1
+        if i >= n:
+            break
+        if raw[i] in ("'", '"'):
+            quote_char = raw[i]
+            i += 1
+            buf = []
+            while i < n:
+                ch = raw[i]
+                if ch == "\\" and i + 1 < n:
+                    buf.append(raw[i + 1])
+                    i += 2
+                    continue
+                if ch == quote_char:
+                    if i + 1 < n and raw[i + 1] == quote_char:
+                        buf.append(quote_char)
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                buf.append(ch)
+                i += 1
+            val = "".join(buf)
+        else:
+            start = i
+            while i < n and not raw[i].isspace():
+                i += 1
+            val = raw[start:i]
+        if key and val:
+            pairs.append((key, val))
+    return pairs
+
+
 def normalize_connection_string(url: str) -> str:
-    """Normalize PostgreSQL URIs or ADO-style key-value strings for psycopg2."""
+    """Normalize PostgreSQL URIs, libpq keyword strings, or ADO/ODBC strings for psycopg2."""
     trimmed = (url or "").strip()
+    if not trimmed:
+        return trimmed
     lower = trimmed.lower()
     if lower.startswith("postgres://") or lower.startswith("postgresql://"):
         parsed = urlparse(trimmed)
         if parsed.scheme.lower() == "postgresql":
             return urlunparse(("postgres", parsed.netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
         return trimmed
+    if "=" not in trimmed:
+        return trimmed
 
-    # ADO/keyword-value format (Host=...;Port=5432;Database=...;Username=...;Password=...;SSL Mode=Require)
+    # ADO/ODBC or libpq keyword-value format (Host=...;Port=5432;DbName=...; or host=... dbname=...)
     host = "localhost"
     port = ""
     database = ""
     user = ""
     password = ""
     extra: Dict[str, str] = {}
-    for raw_part in trimmed.split(";"):
-        part = raw_part.strip()
-        if not part or "=" not in part:
-            continue
-        raw_key, _, raw_val = part.partition("=")
+    for raw_key, val in _parse_keyword_pairs(trimmed):
         key = raw_key.strip().lower()
-        val = raw_val.strip()
-        if key in ("host", "server", "data source"):
+        normalized_key = re.sub(r"[\s_-]+", "", key)
+        if normalized_key in ("host", "server", "datasource", "hostaddr"):
             parsed_host, parsed_port = _split_host_and_port(val)
             if parsed_host:
                 host = parsed_host
             if parsed_port:
                 port = parsed_port
-        elif key == "port":
+        elif normalized_key == "port":
             port = val
-        elif key in ("database", "initial catalog"):
+        elif normalized_key in ("database", "initialcatalog", "dbname"):
             database = val
-        elif key in ("username", "user", "user id", "uid"):
+        elif normalized_key in ("username", "user", "userid", "uid"):
             user = val
-        elif key in ("password", "pwd"):
+        elif normalized_key in ("password", "pwd"):
             password = val
-        elif key in ("sslmode", "ssl mode"):
+        elif normalized_key == "sslmode":
             if val:
                 extra["sslmode"] = _normalize_sslmode(val)
+        elif normalized_key in ("connecttimeout", "connectiontimeout", "timeout"):
+            if val.isdigit():
+                extra["connect_timeout"] = val
         elif raw_key.strip() and val:
             extra[raw_key.strip()] = val
 

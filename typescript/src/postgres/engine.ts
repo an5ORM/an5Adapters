@@ -60,6 +60,123 @@ function splitHostAndPort(rawValue: string): { host: string; port?: number } {
   return { host: trimmed };
 }
 
+function unquoteKeywordValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2) {
+    const q = trimmed[0];
+    if ((q === '\'' || q === '"') && trimmed[trimmed.length - 1] === q) {
+      let inner = trimmed.slice(1, -1);
+      inner = inner.replace(/\\(.)/g, '$1');
+      if (q === '\'') inner = inner.replace(/''/g, '\'');
+      else inner = inner.replace(/""/g, '"');
+      return inner;
+    }
+  }
+  return trimmed;
+}
+
+function hasUnquotedSemicolon(raw: string): boolean {
+  let quoteChar: string | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quoteChar) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === quoteChar) quoteChar = null;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') { quoteChar = ch; continue; }
+    if (ch === ';') return true;
+  }
+  return false;
+}
+
+function splitSemicolonEntries(raw: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let quoteChar: string | null = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quoteChar) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === quoteChar) quoteChar = null;
+      continue;
+    }
+    if (ch === '\'' || ch === '"') { quoteChar = ch; continue; }
+    if (ch === ';') {
+      parts.push(raw.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(raw.slice(start));
+  return parts;
+}
+
+/**
+ * Parses either semicolon-delimited ADO/ODBC strings or whitespace-delimited
+ * libpq keyword=value strings (`host=... port=5432 dbname=...`), honoring quoted values.
+ */
+function parsePostgresKeywordPairs(raw: string): Array<[string, string]> {
+  const pairs: Array<[string, string]> = [];
+  if (hasUnquotedSemicolon(raw)) {
+    for (const rawPart of splitSemicolonEntries(raw)) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      const eqIdx = part.indexOf('=');
+      if (eqIdx === -1) continue;
+      const key = part.slice(0, eqIdx).trim();
+      const value = unquoteKeywordValue(part.slice(eqIdx + 1));
+      if (key && value) pairs.push([key, value]);
+    }
+    return pairs;
+  }
+
+  let i = 0;
+  const n = raw.length;
+  while (i < n) {
+    while (i < n && /\s/.test(raw[i]!)) i += 1;
+    if (i >= n) break;
+    const eqIdx = raw.indexOf('=', i);
+    if (eqIdx === -1) break;
+    const key = raw.slice(i, eqIdx).trim();
+    i = eqIdx + 1;
+    if (i >= n) break;
+
+    let value = '';
+    const first = raw[i]!;
+    if (first === '\'' || first === '"') {
+      const quoteChar = first;
+      i += 1;
+      let buf = '';
+      while (i < n) {
+        const ch = raw[i]!;
+        if (ch === '\\' && i + 1 < n) {
+          buf += raw[i + 1]!;
+          i += 2;
+          continue;
+        }
+        if (ch === quoteChar) {
+          if (i + 1 < n && raw[i + 1] === quoteChar) {
+            buf += quoteChar;
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        buf += ch;
+        i += 1;
+      }
+      value = buf;
+    } else {
+      const start = i;
+      while (i < n && !/\s/.test(raw[i]!)) i += 1;
+      value = raw.slice(start, i);
+    }
+    if (key && value) pairs.push([key, value]);
+  }
+  return pairs;
+}
+
 /**
  * Builds a `pg.Pool` configuration from either a URI (`postgres://` /
  * `postgresql://`), libpq keyword string, or an ADO/ODBC semicolon string
@@ -68,7 +185,7 @@ function splitHostAndPort(rawValue: string): { host: string; port?: number } {
 export function buildPostgresPoolConfig(adapterConfig: An5AdapterConfig): PostgresPoolOptions {
   const raw = (adapterConfig.connectionString ?? '').trim();
   const max = adapterConfig.poolMax ?? 10;
-  if (!raw || /^postgres(?:ql)?:\/\//i.test(raw) || !raw.includes(';')) {
+  if (!raw || /^postgres(?:ql)?:\/\//i.test(raw) || !raw.includes('=')) {
     const uriOpts: PostgresPoolOptions = { connectionString: raw, max };
     if (adapterConfig.connectionTimeout !== undefined) {
       uriOpts.connectionTimeoutMillis = adapterConfig.connectionTimeout;
@@ -81,16 +198,9 @@ export function buildPostgresPoolConfig(adapterConfig: An5AdapterConfig): Postgr
     opts.connectionTimeoutMillis = adapterConfig.connectionTimeout;
   }
 
-  for (const rawPart of raw.split(';')) {
-    const part = rawPart.trim();
-    if (!part) continue;
-    const eqIdx = part.indexOf('=');
-    if (eqIdx === -1) continue;
-    const key = part.slice(0, eqIdx).trim().toLowerCase().replace(/[\s_-]+/g, '');
-    const value = part.slice(eqIdx + 1).trim();
-    if (!value) continue;
-
-    if (key === 'host' || key === 'server' || key === 'datasource') {
+  for (const [rawKey, value] of parsePostgresKeywordPairs(raw)) {
+    const key = rawKey.toLowerCase().replace(/[\s_-]+/g, '');
+    if (key === 'host' || key === 'server' || key === 'datasource' || key === 'hostaddr') {
       const parsed = splitHostAndPort(value);
       if (parsed.host) opts.host = parsed.host;
       if (parsed.port !== undefined) opts.port = parsed.port;
