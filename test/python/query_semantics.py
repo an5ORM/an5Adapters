@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional, Union
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
