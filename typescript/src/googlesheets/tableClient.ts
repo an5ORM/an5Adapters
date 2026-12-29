@@ -1,7 +1,20 @@
 import { generateUUID } from '../base/uuid';
-import { getFieldsForModel, resolveIdField } from '../base/metadata';
+import { getFieldsForModel, getRelationsForModel, resolveIdField, resolveRelationKeys } from '../base/metadata';
+import { collectIncludeKeys, hasRelationSelection, joinKeyToken, projectFields, resolveIncludes } from '../base/relations';
 import type { An5SheetsAdapter } from './adapter';
-import { buildOrderBy, coerceCell, computeGroupAggregates, esc, matchHaving, matchWhere, resolveSheetName, sortRows } from './helpers';
+import {
+  applyScalarUpdateOperations,
+  buildOrderBy,
+  coerceCell,
+  computeGroupAggregates,
+  esc,
+  filterRowsWithRelations,
+  hasNonEmptyWhere,
+  isPlainObject,
+  matchHaving,
+  resolveSheetName,
+  sortRows,
+} from './helpers';
 import { withRetry } from './retry';
 
 // ─── Utility ──────────────────────────────────────────────────────────────────
@@ -25,6 +38,91 @@ export class SheetsTableClient<T = any> {
 
   private get fields(): Record<string, { ts: string; sql: string }> {
     return getFieldsForModel(this.modelName);
+  }
+
+  private childClient(modelName: string): SheetsTableClient<any> {
+    if (typeof (this.adapter as any).table === 'function') {
+      return (this.adapter as any).table(modelName);
+    }
+    return new SheetsTableClient(this.adapter, modelName, this.sheetMapping);
+  }
+
+  private get tableProvider() {
+    return {
+      table: (name: string) => this.childClient(name),
+    };
+  }
+
+  private splitRelationWrites(raw: Record<string, any>): { scalarData: Record<string, any>; relationWrites: Record<string, any> } {
+    const modelRelations = getRelationsForModel(this.modelName);
+    const scalarData: Record<string, any> = { ...raw };
+    const relationWrites: Record<string, any> = {};
+    for (const key of Object.keys(scalarData)) {
+      if (modelRelations[key] && isPlainObject(scalarData[key])) {
+        relationWrites[key] = scalarData[key];
+        delete scalarData[key];
+      }
+    }
+    return { scalarData, relationWrites };
+  }
+
+  private async applyNestedRelationWrites(
+    parentRow: Record<string, any>,
+    relationWrites: Record<string, any>,
+  ): Promise<void> {
+    const modelRelations = getRelationsForModel(this.modelName);
+    for (const [relKey, relWrite] of Object.entries(relationWrites)) {
+      const relation = modelRelations[relKey];
+      if (!relation) continue;
+      const child = this.childClient(relation.modelName);
+      const { childKey, parentKey } = resolveRelationKeys(this.modelName, relation, undefined, true);
+      if (relWrite.create !== undefined) {
+        const items = Array.isArray(relWrite.create) ? relWrite.create : [relWrite.create];
+        for (const item of items) {
+          await child.create({
+            data: {
+              ...item,
+              [childKey]: parentRow[parentKey],
+            },
+          });
+        }
+      }
+      if (relWrite.update !== undefined) {
+        const updates = Array.isArray(relWrite.update) ? relWrite.update : [relWrite.update];
+        for (const u of updates) {
+          if (u && isPlainObject(u)) {
+            await child.update({ where: u.where, data: u.data });
+          }
+        }
+      }
+      if (relWrite.disconnect !== undefined && relWrite.disconnect !== null) {
+        const discWhere = relWrite.disconnect === true
+          ? { [childKey]: parentRow[parentKey] }
+          : relWrite.disconnect;
+        await child.updateMany({ where: discWhere, data: { [childKey]: null } as any });
+      }
+    }
+  }
+
+  private async filterRows(rows: Record<string, any>[], where: any): Promise<Record<string, any>[]> {
+    return filterRowsWithRelations(rows, where, this.modelName, async (targetModel) => {
+      const { rows: targetRows } = await this.childClient(targetModel).readAllRows();
+      return targetRows.map(({ __row, ...clean }) => clean);
+    });
+  }
+
+  private async finalizeRows(rows: Record<string, any>[], args?: { include?: any; select?: any }): Promise<T[]> {
+    if (rows.length === 0) return [];
+    if (args?.include) {
+      await resolveIncludes(this.modelName, rows, args.include, this.tableProvider);
+    }
+    if (args?.select && typeof args.select === 'object') {
+      if (hasRelationSelection(this.modelName, args.select)) {
+        await resolveIncludes(this.modelName, rows, args.select, this.tableProvider);
+      }
+      return rows.map(r => projectFields(r, args.select, collectIncludeKeys(args?.include)));
+    }
+    return rows as T[];
   }
 
   private async ensureSheetExists(): Promise<void> {
@@ -124,18 +222,6 @@ export class SheetsTableClient<T = any> {
     );
   }
 
-  private projectRow(row: Record<string, any>, select?: Record<string, any>): T {
-    const { __row, ...rest } = row;
-    if (!select) return rest as T;
-    const selectedKeys = Object.keys(select).filter(k => select[k] === true);
-    if (selectedKeys.length === 0) return rest as T;
-    const out: Record<string, any> = {};
-    for (const k of selectedKeys) {
-      out[k] = rest[k];
-    }
-    return out as T;
-  }
-
   private resolveIdKind(): { idFieldName: string; kind: 'string' | 'numeric' | 'other' } | null {
     const fields = this.fields;
     const idFieldName = resolveIdField(fields);
@@ -206,32 +292,35 @@ export class SheetsTableClient<T = any> {
 
   // ── CRUD ────────────────────────────────────────────────────────────────────
 
-  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; select?: any }): Promise<T[]> {
+  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; include?: any; select?: any }): Promise<T[]> {
     const { headers, rows } = await this.readAllRows();
     if (headers.length === 0) return [];
 
-    let filtered = rows.filter(r => matchWhere(r, args?.where));
+    let filtered = await this.filterRows(rows, args?.where);
     const orderSql = buildOrderBy(args?.orderBy);
     if (orderSql) filtered = sortRows(filtered, orderSql);
 
-    const skip = args?.skip ?? 0;
-    if (args?.take !== undefined) {
-      filtered = filtered.slice(skip, skip + args.take);
+    const skip = typeof args?.skip === 'number' && Number.isFinite(args.skip) && args.skip >= 0
+      ? Math.floor(args.skip)
+      : 0;
+    if (args?.take !== undefined && args?.take !== null) {
+      const take = Math.max(0, Math.floor(Number(args.take)));
+      filtered = filtered.slice(skip, skip + take);
     } else if (skip > 0) {
       filtered = filtered.slice(skip);
     }
 
-    const select = args?.select;
-    return filtered.map(r => this.projectRow(r, select));
+    const cleanRows = filtered.map(({ __row, ...rest }) => rest);
+    return this.finalizeRows(cleanRows, args);
   }
 
-  async findFirst(args?: { where?: any; orderBy?: any; select?: any }): Promise<T | null> {
+  async findFirst(args?: { where?: any; orderBy?: any; include?: any; select?: any }): Promise<T | null> {
     const rows = await this.findMany({ ...args, take: 1 });
     return rows[0] ?? null;
   }
 
-  async findUnique(args: { where: any; select?: any }): Promise<T | null> {
-    return this.findFirst({ where: args.where, select: args.select });
+  async findUnique(args: { where: any; include?: any; select?: any }): Promise<T | null> {
+    return this.findFirst({ where: args.where, include: args.include, select: args.select });
   }
 
   async count(args?: { where?: any }): Promise<number> {
@@ -247,8 +336,8 @@ export class SheetsTableClient<T = any> {
     return merged.size > 0 ? [...merged] : ['id'];
   }
 
-  async create(args: { data: Partial<T>; select?: any }): Promise<T> {
-    const data: Record<string, any> = { ...((args.data || {}) as Record<string, any>) };
+  async create(args: { data: Partial<T>; include?: any; select?: any }): Promise<T> {
+    const { scalarData: data, relationWrites } = this.splitRelationWrites((args.data || {}) as Record<string, any>);
     await this.assignIds([data]);
 
     const definedCols = Object.keys(data).filter(k => data[k] !== undefined);
@@ -262,23 +351,61 @@ export class SheetsTableClient<T = any> {
       this.rowToValues(data, headers),
     ]);
 
-    return this.projectRow(data, args.select);
+    if (Object.keys(relationWrites).length > 0) {
+      await this.applyNestedRelationWrites(data, relationWrites);
+    }
+
+    const [result] = await this.finalizeRows([data], args);
+    return result as T;
   }
 
   async createMany(args: { data: Partial<T>[]; skipDuplicates?: boolean }): Promise<{ count: number }> {
     if (args.data.length === 0) return { count: 0 };
 
-    const prepared: Record<string, any>[] = args.data.map(item => ({ ...((item || {}) as Record<string, any>) }));
+    const splitRows = args.data.map(item => this.splitRelationWrites((item || {}) as Record<string, any>));
+    const prepared: Record<string, any>[] = splitRows.map(entry => entry.scalarData);
     await this.assignIds(prepared);
 
+    let rowsToInsert = prepared;
+    let relationRowsToApply = splitRows.map(entry => entry.relationWrites);
+    if (args.skipDuplicates) {
+      const idInfo = this.resolveIdKind();
+      if (idInfo) {
+        const seenIds = new Set<string>();
+        if (typeof (this.adapter as any).getSheets === 'function') {
+          try {
+            const existing = await this.readAllRows();
+            for (const row of existing.rows) {
+              const token = joinKeyToken(row[idInfo.idFieldName]);
+              if (token !== null) seenIds.add(token);
+            }
+          } catch {
+            // Sheet does not exist yet or is empty; no pre-existing duplicate keys.
+          }
+        }
+        const deduped: Record<string, any>[] = [];
+        const dedupedRelations: Record<string, any>[] = [];
+        prepared.forEach((row, idx) => {
+          const token = joinKeyToken(row[idInfo.idFieldName]);
+          if (token !== null && seenIds.has(token)) return;
+          if (token !== null) seenIds.add(token);
+          deduped.push(row);
+          dedupedRelations.push(relationRowsToApply[idx] ?? {});
+        });
+        rowsToInsert = deduped;
+        relationRowsToApply = dedupedRelations;
+        if (rowsToInsert.length === 0) return { count: 0 };
+      }
+    }
+
     const allKeys = new Set<string>();
-    for (const row of prepared) {
+    for (const row of rowsToInsert) {
       for (const k of Object.keys(row)) {
         if (row[k] !== undefined) allKeys.add(k);
       }
     }
     const headers = await this.getOrCreateHeaders(this.mergeHeaderColumns([...allKeys]));
-    const batchValues = prepared.map(data => {
+    const batchValues = rowsToInsert.map(data => {
       for (const h of headers) { if (data[h] === undefined) data[h] = null; }
       return this.rowToValues(data, headers);
     });
@@ -286,34 +413,51 @@ export class SheetsTableClient<T = any> {
     // Sheets has no unique constraints. An append failure must propagate;
     // retrying individual rows could duplicate a batch the service accepted.
     await this.adapter.appendRange(`${this.escSheetName}!A:A`, batchValues);
+    for (let i = 0; i < rowsToInsert.length; i++) {
+      const relWrites = relationRowsToApply[i];
+      if (relWrites && Object.keys(relWrites).length > 0) {
+        await this.applyNestedRelationWrites(rowsToInsert[i]!, relWrites);
+      }
+    }
     return { count: batchValues.length };
   }
 
-  async update(args: { where: any; data: Partial<T>; select?: any }): Promise<T> {
+  async update(args: { where: any; data: Partial<T>; include?: any; select?: any }): Promise<T> {
+    if (!hasNonEmptyWhere(args?.where)) {
+      throw new Error('update requires a non-empty where filter');
+    }
     const { headers, rows } = await this.readAllRows();
-    const matching = rows.filter(r => matchWhere(r, args.where));
+    const matching = await this.filterRows(rows, args.where);
     if (matching.length === 0) throw new Error('No record found matching where clause');
 
     const target = matching[0];
     if (target === undefined) throw new Error('No record found matching where clause');
-    const updated = { ...target, ...args.data as any, __row: target.__row };
+    const { scalarData, relationWrites } = this.splitRelationWrites((args.data || {}) as Record<string, any>);
+    const updated = { ...applyScalarUpdateOperations(target, scalarData), __row: target.__row };
     await this.adapter.writeRange(`${this.escSheetName}!A${target.__row}`, [
       this.rowToValues(updated, headers),
     ]);
 
-    return this.projectRow(updated, args.select);
+    if (Object.keys(relationWrites).length > 0) {
+      await this.applyNestedRelationWrites(updated, relationWrites);
+    }
+
+    const { __row, ...cleanUpdated } = updated;
+    const [result] = await this.finalizeRows([cleanUpdated], args);
+    return result as T;
   }
 
   async updateMany(args: { where?: any; data: Partial<T> }): Promise<{ count: number }> {
     const { headers, rows } = await this.readAllRows();
-    const matching = rows.filter(r => matchWhere(r, args.where));
+    const matching = await this.filterRows(rows, args.where);
     if (matching.length === 0) return { count: 0 };
 
+    const { scalarData } = this.splitRelationWrites((args.data || {}) as Record<string, any>);
     // Batch all writes into a single batchUpdate call
     const api = await this.adapter.getSheets();
     const spreadsheetId = this.adapter.config.spreadsheetId;
     const valueRanges = matching.map(target => {
-      const updated = { ...target, ...args.data as any };
+      const updated = applyScalarUpdateOperations(target, scalarData);
       return {
         range: `${this.escSheetName}!A${target.__row}`,
         values: [this.rowToValues(updated, headers)],
@@ -329,23 +473,29 @@ export class SheetsTableClient<T = any> {
     return { count: matching.length };
   }
 
-  async delete(args: { where: any; select?: any }): Promise<T> {
+  async delete(args: { where: any; include?: any; select?: any }): Promise<T> {
+    if (!hasNonEmptyWhere(args?.where)) {
+      throw new Error('delete requires a non-empty where filter');
+    }
     const { rows } = await this.readAllRows();
-    const matching = rows.filter(r => matchWhere(r, args.where));
+    const matching = await this.filterRows(rows, args.where);
     if (matching.length === 0) throw new Error('No record found matching where clause');
 
     const target = matching[0];
     if (target === undefined) throw new Error('No record found matching where clause');
+    const { __row, ...cleanTarget } = target;
+    const [projected] = await this.finalizeRows([cleanTarget], args);
+
     const meta = await this.adapter.getSheetMeta(this.sheetName);
     if (!meta) throw new Error(`Sheet "${this.sheetName}" not found`);
     await this.deleteRowByIndex(target.__row, meta.sheetId);
 
-    return this.projectRow(target, args.select);
+    return projected as T;
   }
 
   async deleteMany(args?: { where?: any }): Promise<{ count: number }> {
     const { rows } = await this.readAllRows();
-    const matching = rows.filter(r => matchWhere(r, args?.where));
+    const matching = await this.filterRows(rows, args?.where);
     if (matching.length === 0) return { count: 0 };
 
     const meta = await this.adapter.getSheetMeta(this.sheetName);
@@ -407,12 +557,19 @@ export class SheetsTableClient<T = any> {
     );
   }
 
-  async upsert(args: { where: any; create: Partial<T>; update: Partial<T>; select?: any }): Promise<T> {
+  async upsert(args: { where: any; create: Partial<T>; update: Partial<T>; include?: any; select?: any }): Promise<T> {
+    if (!hasNonEmptyWhere(args?.where)) {
+      throw new Error('upsert requires a non-empty where filter');
+    }
+    const projections = {
+      ...(args.include !== undefined ? { include: args.include } : {}),
+      ...(args.select !== undefined ? { select: args.select } : {}),
+    };
     const existing = await this.findFirst({ where: args.where });
     if (existing) {
-      return this.update({ where: args.where, data: args.update, select: args.select });
+      return this.update({ where: args.where, data: args.update, ...projections });
     }
-    return this.create({ data: args.create, select: args.select });
+    return this.create({ data: args.create, ...projections });
   }
 
   async aggregate(args: any): Promise<any> {
@@ -526,6 +683,13 @@ export class SheetsTableClient<T = any> {
     vectorField?: string;
     distanceMetric?: 'cosine' | 'euclidean' | 'dot';
   }): Promise<(T & { distance: number })[]> {
+    const take = args.take !== undefined && args.take !== null ? Math.max(0, Math.floor(Number(args.take))) : 10;
+    if (take <= 0) return [];
+    for (const item of args.vector) {
+      if (!Number.isFinite(Number(item))) {
+        throw new TypeError('Vector elements must be finite numbers');
+      }
+    }
     const rows = await this.findMany({ where: args.where });
     const vectorField = args.vectorField || 'embedding';
     const metric = args.distanceMetric || 'cosine';
@@ -555,6 +719,6 @@ export class SheetsTableClient<T = any> {
     }
 
     scored.sort((a, b) => a.dist - b.dist);
-    return scored.slice(0, args.take ?? 10).map(s => ({ ...s.row, distance: s.dist }));
+    return scored.slice(0, take).map(s => ({ ...s.row, distance: s.dist }));
   }
 }

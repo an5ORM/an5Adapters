@@ -112,10 +112,13 @@ import {
   getModelToTable,
   getRelationMap,
   getRelationsForModel,
-  resolveModelRelation,
-  resolveRelationKeys,
-  type RelationDef,
 } from './base/metadata';
+import {
+  collectIncludeKeys,
+  hasRelationSelection,
+  projectFields,
+  resolveIncludes,
+} from './base/relations';
 export type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle } from './base/types';
 export {
   setAdapterMetadata,
@@ -203,23 +206,6 @@ function toNonNegativeInt(value: unknown, fallback = 0): number {
   return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
-function joinKeyToken(value: unknown): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value === 'bigint') return `n:${value.toString()}`;
-  if (typeof value === 'number') return Number.isFinite(value) ? `n:${value}` : null;
-  if (typeof value === 'boolean') return `b:${value ? '1' : '0'}`;
-  return `${typeof value}:${String(value)}`;
-}
-
-function parseIncludePageBound(value: unknown, field: 'take' | 'skip', relKey: string): { has: boolean; value: number } {
-  if (value === undefined || value === null) return { has: false, value: 0 };
-  const n = typeof value === 'number' ? value : Number(value);
-  if (!Number.isInteger(n) || n < 0) {
-    throw new Error(`Include.${field} for relation '${relKey}' must be a non-negative integer`);
-  }
-  return { has: true, value: n };
-}
-
 const AUTO_STRING_ID_TYPES = new Set([
   'string',
   'uuid',
@@ -245,205 +231,6 @@ function isAutoStringIdField(fields: Record<string, any>, idFieldName?: string):
     .trim()
     .toLowerCase();
   return AUTO_STRING_ID_TYPES.has(normalized);
-}
-
-function collectIncludeKeys(include: any): string[] {
-  if (!include || typeof include !== 'object' || Array.isArray(include)) return [];
-  return Object.entries(include)
-    .filter(([, val]) => Boolean(val))
-    .map(([key]) => key);
-}
-
-function projectFields(row: any, select: any, extraKeys: string[] = []): any {
-  if (!row || !select || typeof select !== 'object') return row;
-  const projected: any = {};
-  if (Array.isArray(select)) {
-    for (const key of select) {
-      if (typeof key === 'string' && Object.prototype.hasOwnProperty.call(row, key)) {
-        projected[key] = row[key];
-      }
-    }
-  } else {
-    for (const [key, val] of Object.entries(select)) {
-      if (val && Object.prototype.hasOwnProperty.call(row, key)) {
-        projected[key] = row[key];
-      }
-    }
-  }
-  for (const extra of extraKeys) {
-    if (extra && Object.prototype.hasOwnProperty.call(row, extra)) {
-      projected[extra] = row[extra];
-    }
-  }
-  if (row._count !== undefined && !Object.prototype.hasOwnProperty.call(projected, '_count')) {
-    projected._count = row._count;
-  }
-  return projected;
-}
-
-function resolveManyRelationCounts(
-  modelName: string,
-  modelRelations: Record<string, RelationDef>,
-  countSpec: any
-): Array<{ relKey: string; relation: RelationDef; where?: any }> {
-  if (!countSpec) return [];
-  if (countSpec === true) {
-    return Object.entries(modelRelations)
-      .filter(([, rel]) => rel.relationType === 'many')
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([relKey, relation]) => ({ relKey, relation }));
-  }
-  if (typeof countSpec !== 'object') {
-    throw new Error(`Invalid _count payload for model '${modelName}'`);
-  }
-  const selection = 'select' in countSpec ? countSpec.select : countSpec;
-  if (!selection) return [];
-  if (typeof selection !== 'object' || Array.isArray(selection)) {
-    throw new Error(`_count.select for model '${modelName}' must be an object`);
-  }
-  const targets: Array<{ relKey: string; relation: RelationDef; where?: any }> = [];
-  for (const [relKey, relSpec] of Object.entries(selection)) {
-    if (!relSpec) continue;
-    const match = resolveModelRelation(modelName, relKey);
-    if (!match || match.relation.relationType !== 'many') {
-      throw new Error(`Unknown or non-list relation '${relKey}' in _count for model '${modelName}'`);
-    }
-    const where = typeof relSpec === 'object' && relSpec !== null && 'where' in relSpec
-      ? (relSpec as any).where
-      : undefined;
-    targets.push({ relKey: match.name || relKey, relation: match.relation, where });
-  }
-  return targets;
-}
-
-async function resolveIncludes(
-  modelName: string,
-  rows: any[],
-  include: any,
-  adapter: An5Adapter | An5AdapterTx
-): Promise<void> {
-  if (!rows || rows.length === 0 || !include || typeof include !== 'object') return;
-  const modelRelations = getRelationsForModel(modelName);
-
-  for (const [key, value] of Object.entries(include)) {
-    if (!value) continue;
-
-    if (key === '_count') {
-      for (const row of rows) {
-        if (!row._count || typeof row._count !== 'object') row._count = {};
-      }
-      const targets = resolveManyRelationCounts(modelName, modelRelations, value);
-      for (const target of targets) {
-        const { childKey, parentKey } = resolveRelationKeys(modelName, target.relation, undefined, true);
-        const uniqueKeys = Array.from(new Set(rows.map(r => r[parentKey]).filter(k => k !== undefined && k !== null)));
-        if (uniqueKeys.length > 0) {
-          const baseWhere = { [childKey]: { in: uniqueKeys } };
-          const countWhere = target.where && typeof target.where === 'object' && Object.keys(target.where).length > 0
-            ? { AND: [baseWhere, target.where] }
-            : baseWhere;
-          const relClient = adapter.table(target.relation.modelName);
-          const relatedRows = await relClient.findMany({ where: countWhere });
-          const countMap = new Map<string, number>();
-          relatedRows.forEach((r: any) => {
-            const token = joinKeyToken(r[childKey]);
-            if (token !== null) countMap.set(token, (countMap.get(token) || 0) + 1);
-          });
-          rows.forEach(r => {
-            const token = joinKeyToken(r[parentKey]);
-            r._count[target.relKey] = token !== null ? (countMap.get(token) || 0) : 0;
-          });
-        } else {
-          rows.forEach(r => { r._count[target.relKey] = 0; });
-        }
-      }
-      continue;
-    }
-
-    const relMatch = resolveModelRelation(modelName, key);
-    if (!relMatch) continue;
-    const relation = relMatch.relation;
-
-    const isMany = relation.relationType === 'many';
-    const { childKey: matchKey, parentKey: joinKey } = resolveRelationKeys(modelName, relation, undefined, true);
-    const subArgs: any = typeof value === 'object' ? { ...value } : {};
-    const takeSpec = parseIncludePageBound(subArgs.take, 'take', key);
-    const skipSpec = parseIncludePageBound(subArgs.skip, 'skip', key);
-    const uniqueKeys = Array.from(new Set(rows.map(r => r[joinKey]).filter(k => k !== undefined && k !== null)));
-
-    if (uniqueKeys.length === 0 || (isMany && takeSpec.has && takeSpec.value === 0)) {
-      rows.forEach(r => { r[key] = isMany ? [] : null; });
-      continue;
-    }
-
-    const nestedInclude = subArgs.include;
-    const nestedSelect = subArgs.select;
-    const baseWhere = { [matchKey]: { in: uniqueKeys } };
-    const subWhere: any = subArgs.where && typeof subArgs.where === 'object' && Object.keys(subArgs.where).length > 0
-      ? { AND: [baseWhere, subArgs.where] }
-      : baseWhere;
-
-    const relClient = adapter.table(relation.modelName);
-    const relatedRows = await relClient.findMany({
-      where: subWhere,
-      orderBy: subArgs.orderBy,
-    });
-
-    const groupMap = new Map<string, any[]>();
-    relatedRows.forEach((r: any) => {
-      const token = joinKeyToken(r[matchKey]);
-      if (token === null) return;
-      if (!groupMap.has(token)) groupMap.set(token, []);
-      groupMap.get(token)!.push(r);
-    });
-
-    const slicedByToken = new Map<string, any[]>();
-    const survivingRows: any[] = [];
-    const seenSurviving = new Set<any>();
-    for (const [token, bucket] of groupMap.entries()) {
-      const picked = isMany
-        ? bucket.slice(skipSpec.value, takeSpec.has ? skipSpec.value + takeSpec.value : undefined)
-        : bucket.slice(0, 1);
-      slicedByToken.set(token, picked);
-      for (const item of picked) {
-        if (!seenSurviving.has(item)) {
-          seenSurviving.add(item);
-          survivingRows.push(item);
-        }
-      }
-    }
-
-    if (nestedInclude && survivingRows.length > 0) {
-      await resolveIncludes(relation.modelName, survivingRows, nestedInclude, adapter);
-    }
-    if (nestedSelect && typeof nestedSelect === 'object' && survivingRows.length > 0) {
-      const childRelations = getRelationsForModel(relation.modelName);
-      const hasNestedRelationSelect = Object.keys(nestedSelect).some(k => k === '_count' || Boolean(childRelations[k]));
-      if (hasNestedRelationSelect) {
-        await resolveIncludes(relation.modelName, survivingRows, nestedSelect, adapter);
-      }
-    }
-
-    const preserveKeys = collectIncludeKeys(nestedInclude);
-    const projectedMap = new Map<any, any>();
-    if (nestedSelect && typeof nestedSelect === 'object') {
-      for (const item of survivingRows) {
-        projectedMap.set(item, projectFields(item, nestedSelect, preserveKeys));
-      }
-    }
-
-    rows.forEach(r => {
-      const token = joinKeyToken(r[joinKey]);
-      const rawMatches = token !== null ? (slicedByToken.get(token) || []) : [];
-      const finalMatches = nestedSelect && typeof nestedSelect === 'object'
-        ? rawMatches.map(item => projectedMap.get(item))
-        : rawMatches;
-      if (isMany) {
-        r[key] = finalMatches;
-      } else {
-        r[key] = finalMatches[0] || null;
-      }
-    });
-  }
 }
 
 // ─── An5Adapter ────────────────────────────────────────────────────────────────────
@@ -1206,9 +993,7 @@ export class AdapterTableClient<T = any> {
       await resolveIncludes(this.modelName, rows, args.include, this.adapter);
     }
     if (args?.select && typeof args.select === 'object') {
-      const relationKeys = getRelationsForModel(this.modelName);
-      const hasRelationSelect = !Array.isArray(args.select) && Object.keys(args.select).some(k => k === '_count' || relationKeys[k]);
-      if (hasRelationSelect) {
+      if (hasRelationSelection(this.modelName, args.select)) {
         await resolveIncludes(this.modelName, rows, args.select, this.adapter);
       }
       return rows.map((r: any) => projectFields(r, args.select, collectIncludeKeys(args?.include)));

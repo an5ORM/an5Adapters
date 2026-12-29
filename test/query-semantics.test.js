@@ -1209,3 +1209,298 @@ test('SQLite AdapterTableClient handles parameterized string PKs, upsert/delete 
     setAdapterMetadata({});
   }
 });
+
+nodeTest('SheetsTableClient supports relations (filters, include, _count, nested create), update ops, skipDuplicates, and non-empty where guards', async () => {
+  const { setAdapterMetadata } = require('../dist/base/metadata.js');
+  const { SheetsTableClient } = require('../dist/googlesheets/tableClient.js');
+
+  function sheetNameFromRange(range) {
+    const raw = String(range).split('!')[0] || '';
+    return raw.startsWith("'") && raw.endsWith("'") ? raw.slice(1, -1).replace(/''/g, "'") : raw;
+  }
+
+  function makeMultiSheetAdapter() {
+    const sheets = new Map([
+      ['Users', []],
+      ['Posts', []],
+      ['Profiles', []],
+    ]);
+    let nextId = 1;
+    const sheetIds = new Map([['Users', 1], ['Posts', 2], ['Profiles', 3]]);
+    const api = {
+      spreadsheets: {
+        get: async () => ({
+          data: {
+            sheets: [...sheetIds.entries()].map(([title, sheetId]) => ({ properties: { title, sheetId } })),
+          },
+        }),
+        batchUpdate: async ({ requestBody }) => {
+          for (const req of requestBody.requests) {
+            if (req.addSheet) {
+              const title = req.addSheet.properties.title;
+              if (!sheets.has(title)) {
+                sheets.set(title, []);
+                sheetIds.set(title, ++nextId + 10);
+              }
+            }
+            if (req.deleteDimension) {
+              const targetTitle = [...sheetIds.entries()].find(([, id]) => id === req.deleteDimension.range.sheetId)?.[0];
+              if (targetTitle) {
+                const rows = sheets.get(targetTitle) || [];
+                const { startIndex, endIndex } = req.deleteDimension.range;
+                rows.splice(startIndex, endIndex - startIndex);
+              }
+            }
+          }
+          return { data: {} };
+        },
+        values: {
+          get: async ({ range }) => {
+            const title = sheetNameFromRange(range);
+            const rows = sheets.get(title) || [];
+            if (String(range).endsWith('!A1:ZZ1')) {
+              return { data: { values: rows.length > 0 ? [rows[0]] : [] } };
+            }
+            return { data: { values: rows } };
+          },
+          update: async ({ range, requestBody }) => {
+            const title = sheetNameFromRange(range);
+            const rows = sheets.get(title) || [];
+            if (rows.length === 0) rows.push(requestBody.values[0]);
+            else rows[0] = requestBody.values[0];
+            sheets.set(title, rows);
+          },
+          batchUpdate: async ({ requestBody }) => {
+            for (const entry of requestBody.data) {
+              const title = sheetNameFromRange(entry.range);
+              const idx = Number(String(entry.range).split('!A')[1]) - 1;
+              const rows = sheets.get(title) || [];
+              rows[idx] = entry.values[0];
+            }
+          },
+        },
+      },
+    };
+    return {
+      config: { spreadsheetId: 'multi-sheet' },
+      invalidateCache: () => {},
+      getSheetMeta: async (name) => (sheetIds.has(name) ? { sheetId: sheetIds.get(name), title: name } : null),
+      getSheets: async () => api,
+      appendRange: async (range, values) => {
+        const title = sheetNameFromRange(range);
+        const rows = sheets.get(title) || [];
+        for (const v of values) rows.push(v);
+        sheets.set(title, rows);
+      },
+      writeRange: async (range, values) => {
+        const title = sheetNameFromRange(range);
+        const idx = Number(String(range).split('!A')[1]) - 1;
+        const rows = sheets.get(title) || [];
+        rows[idx] = values[0];
+      },
+      table(modelName) {
+        return new SheetsTableClient(this, modelName);
+      },
+    };
+  }
+
+  setAdapterMetadata({
+    modelToTable: { User: 'Users', Post: 'Posts', Profile: 'Profiles' },
+    modelFields: {
+      User: {
+        id: { ts: 'string', sql: 'TEXT', isId: true },
+        name: { ts: 'string', sql: 'TEXT' },
+        score: { ts: 'number', sql: 'INTEGER' },
+      },
+      Post: {
+        id: { ts: 'string', sql: 'TEXT', isId: true },
+        title: { ts: 'string', sql: 'TEXT' },
+        published: { ts: 'boolean', sql: 'BOOLEAN' },
+        authorId: { ts: 'string', sql: 'TEXT' },
+      },
+      Profile: {
+        id: { ts: 'string', sql: 'TEXT', isId: true },
+        bio: { ts: 'string', sql: 'TEXT' },
+        userId: { ts: 'string', sql: 'TEXT' },
+      },
+    },
+    relationMap: {
+      User: {
+        posts: { modelName: 'Post', relationType: 'many', foreignKey: 'authorId', localKey: 'id' },
+        profile: { modelName: 'Profile', relationType: 'one', foreignKey: 'userId', localKey: 'id' },
+      },
+      Post: {
+        author: { modelName: 'User', relationType: 'one', foreignKey: 'authorId', localKey: 'id' },
+      },
+      Profile: {
+        user: { modelName: 'User', relationType: 'one', foreignKey: 'userId', localKey: 'id' },
+      },
+    },
+  });
+
+  try {
+    const adapter = makeMultiSheetAdapter();
+    const users = adapter.table('User');
+    const posts = adapter.table('Post');
+    const profiles = adapter.table('Profile');
+
+    // Nested create + include + select projection
+    const alice = await users.create({
+      data: {
+        id: 'u1',
+        name: 'Alice',
+        score: 10,
+        posts: {
+          create: [
+            { id: 'p1', title: 'Draft One', published: false },
+            { id: 'p2', title: 'Published A', published: true },
+            { id: 'p3', title: 'Published B', published: true },
+          ],
+        },
+      },
+      include: {
+        posts: { orderBy: { title: 'asc' } },
+        _count: { select: { posts: { where: { published: true } } } },
+      },
+    });
+    assert.equal(alice.posts.length, 3);
+    assert.equal(alice.posts[0].__row, undefined);
+    assert.deepEqual(alice._count, { posts: 2 });
+
+    await users.create({ data: { id: 'u2', name: 'Bob', score: 20 } });
+    await users.create({ data: { id: 'u3', name: 'Cara', score: 30 } });
+    await profiles.create({ data: { id: 'pr1', bio: 'Systems architect', userId: 'u1' } });
+    await posts.createMany({
+      data: [
+        { id: 'p2', title: 'Duplicate should skip', published: false, authorId: 'u1' },
+        { id: 'p4', title: 'Bob Post', published: true, authorId: 'u2' },
+        { id: 'p4', title: 'Intra-batch dup', published: false, authorId: 'u2' },
+        { id: 'p5', title: 'Orphan Post', published: true, authorId: null },
+      ],
+      skipDuplicates: true,
+    });
+    assert.equal(await posts.count(), 5);
+    assert.deepEqual(
+      await posts.createMany({ data: [{ id: 'p1', title: 'Again' }], skipDuplicates: true }),
+      { count: 0 },
+    );
+
+    // Relation filters: some / every / none / to-one is / multi-hop / strict validation
+    const somePublished = await users.findMany({
+      where: { posts: { some: { published: true } } },
+      orderBy: { name: 'asc' },
+    });
+    assert.deepEqual(somePublished.map(u => u.name), ['Alice', 'Bob']);
+
+    const everyPublished = await users.findMany({
+      where: { posts: { every: { published: true } } },
+      orderBy: { name: 'asc' },
+    });
+    assert.deepEqual(everyPublished.map(u => u.name), ['Bob', 'Cara']);
+
+    const noneDraft = await users.findMany({
+      where: { posts: { none: { published: false } } },
+      orderBy: { name: 'asc' },
+    });
+    assert.deepEqual(noneDraft.map(u => u.name), ['Bob', 'Cara']);
+
+    const sysUsers = await users.findMany({
+      where: { profile: { is: { bio: { contains: 'systems', mode: 'insensitive' } } } },
+    });
+    assert.deepEqual(sysUsers.map(u => u.id), ['u1']);
+
+    const multiHop = await users.findMany({
+      where: {
+        posts: { some: { author: { is: { profile: { is: { bio: { startsWith: 'Systems' } } } } } } },
+      },
+    });
+    assert.deepEqual(multiHop.map(u => u.id), ['u1']);
+
+    const orphanPosts = await posts.findMany({
+      where: { author: { is: null } },
+    });
+    assert.deepEqual(orphanPosts.map(p => p.id), ['p5']);
+
+    await assert.rejects(
+      users.findMany({ where: { posts: { is: { published: true } } } }),
+      /Unsupported to-many relation operator/,
+    );
+    await assert.rejects(
+      posts.findMany({ where: { author: { some: { name: 'Alice' } } } }),
+      /Unsupported to-one relation operator/,
+    );
+
+    // Relation select + paginated nested include + zero/negative take safety
+    const projectedUsers = await users.findMany({
+      where: { id: 'u1' },
+      select: {
+        name: true,
+        posts: {
+          where: { published: true },
+          orderBy: { id: 'desc' },
+          skip: 1,
+          take: 1,
+          select: { title: true },
+        },
+        _count: true,
+      },
+    });
+    assert.deepEqual(projectedUsers, [
+      {
+        name: 'Alice',
+        posts: [{ title: 'Published A' }],
+        _count: { posts: 3 },
+      },
+    ]);
+    assert.deepEqual(await users.findMany({ take: 0 }), []);
+    assert.deepEqual(await users.findMany({ take: -3 }), []);
+
+    // Atomic scalar update operations + non-empty where guards
+    await assert.rejects(users.update({ where: {}, data: { name: 'x' } }), /update requires a non-empty where filter/);
+    await assert.rejects(users.delete({ where: { AND: [] } }), /delete requires a non-empty where filter/);
+    await assert.rejects(
+      users.upsert({ where: { id: undefined }, create: { id: 'x', name: 'X' }, update: { name: 'Y' } }),
+      /upsert requires a non-empty where filter/,
+    );
+    await assert.rejects(users.update({ where: { id: 'u1' }, data: { score: { divide: 0 } } }), /Division by zero/);
+
+    const updatedAlice = await users.update({
+      where: { id: 'u1' },
+      data: { score: { increment: 5 }, name: undefined },
+      include: { profile: { select: { bio: true } } },
+    });
+    assert.equal(updatedAlice.name, 'Alice');
+    assert.equal(updatedAlice.score, 15);
+    assert.deepEqual(updatedAlice.profile, { bio: 'Systems architect' });
+
+    await users.updateMany({ where: { id: { in: ['u2', 'u3'] } }, data: { score: { multiply: 2 } } });
+    assert.equal((await users.findUnique({ where: { id: 'u2' } })).score, 40);
+    assert.equal((await users.findUnique({ where: { id: 'u3' } })).score, 60);
+
+    // Upsert + delete with include & select + vectorSearch validation
+    const upsertedUser = await users.upsert({
+      where: { id: 'u2' },
+      create: { id: 'u2', name: 'Bob', score: 0 },
+      update: { score: { decrement: 10 } },
+      include: { posts: { select: { id: true } } },
+    });
+    assert.equal(upsertedUser.score, 30);
+    assert.deepEqual(upsertedUser.posts, [{ id: 'p4' }]);
+
+    const deletedCara = await users.delete({
+      where: { id: 'u3' },
+      include: { _count: true },
+    });
+    assert.equal(deletedCara.name, 'Cara');
+    assert.deepEqual(deletedCara._count, { posts: 0 });
+    assert.equal(await users.findUnique({ where: { id: 'u3' } }), null);
+
+    assert.deepEqual(await users.vectorSearch({ vector: [1, 0], take: 0 }), []);
+    await assert.rejects(
+      users.vectorSearch({ vector: [1, Number.NaN], take: 1 }),
+      /finite numbers/,
+    );
+  } finally {
+    setAdapterMetadata({});
+  }
+});
