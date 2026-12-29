@@ -1,7 +1,7 @@
 import { generateUUID } from '../base/uuid';
 import { getFieldsForModel, getRelationsForModel, resolveIdField, resolveRelationKeys } from '../base/metadata';
-import { collectIncludeKeys, hasRelationSelection, joinKeyToken, projectFields, resolveIncludes } from '../base/relations';
-import { normalizeAggregateFields, normalizeDistinctFields, resolveCountFieldTargets } from '../base/sql';
+import { collectIncludeKeys, hasRelationSelection, joinKeyToken, omitFields, projectFields, resolveIncludes } from '../base/relations';
+import { normalizeAggregateFields, normalizeDistinctFields, normalizeOmitFields, resolveCountFieldTargets } from '../base/sql';
 import { normalizeMaxDistance } from '../sqlite/vector';
 import type { An5SheetsAdapter } from './adapter';
 import {
@@ -113,7 +113,8 @@ export class SheetsTableClient<T = any> {
     });
   }
 
-  private async finalizeRows(rows: Record<string, any>[], args?: { include?: any; select?: any }): Promise<T[]> {
+  private async finalizeRows(rows: Record<string, any>[], args?: { include?: any; select?: any; omit?: any }): Promise<T[]> {
+    const omittedCols = normalizeOmitFields(args?.omit, this.modelName, this.fields, args?.select);
     if (rows.length === 0) return [];
     if (args?.include) {
       await resolveIncludes(this.modelName, rows, args.include, this.tableProvider);
@@ -123,6 +124,9 @@ export class SheetsTableClient<T = any> {
         await resolveIncludes(this.modelName, rows, args.select, this.tableProvider);
       }
       return rows.map(r => projectFields(r, args.select, collectIncludeKeys(args?.include)));
+    }
+    if (omittedCols.length > 0) {
+      return rows.map(r => omitFields(r, omittedCols));
     }
     return rows as T[];
   }
@@ -310,8 +314,9 @@ export class SheetsTableClient<T = any> {
 
   // ── CRUD ────────────────────────────────────────────────────────────────────
 
-  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; include?: any; select?: any; distinct?: string | string[] }): Promise<T[]> {
+  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; include?: any; select?: any; omit?: any; distinct?: string | string[] }): Promise<T[]> {
     const distinctCols = normalizeDistinctFields(args?.distinct, this.modelName, this.fields);
+    normalizeOmitFields(args?.omit, this.modelName, this.fields, args?.select);
     const { headers, rows } = await this.readAllRows();
     if (headers.length === 0) return [];
 
@@ -343,13 +348,13 @@ export class SheetsTableClient<T = any> {
     return this.finalizeRows(cleanRows, args);
   }
 
-  async findFirst(args?: { where?: any; orderBy?: any; include?: any; select?: any; distinct?: string | string[] }): Promise<T | null> {
+  async findFirst(args?: { where?: any; orderBy?: any; include?: any; select?: any; omit?: any; distinct?: string | string[] }): Promise<T | null> {
     const rows = await this.findMany({ ...args, take: 1 });
     return rows[0] ?? null;
   }
 
-  async findUnique(args: { where: any; include?: any; select?: any }): Promise<T | null> {
-    return this.findFirst({ where: args.where, include: args.include, select: args.select });
+  async findUnique(args: { where: any; include?: any; select?: any; omit?: any }): Promise<T | null> {
+    return this.findFirst({ where: args.where, include: args.include, select: args.select, omit: args.omit });
   }
 
   async count(args?: { where?: any }): Promise<number> {
@@ -365,7 +370,8 @@ export class SheetsTableClient<T = any> {
     return merged.size > 0 ? [...merged] : ['id'];
   }
 
-  async create(args: { data: Partial<T>; include?: any; select?: any }): Promise<T> {
+  async create(args: { data: Partial<T>; include?: any; select?: any; omit?: any }): Promise<T> {
+    normalizeOmitFields(args.omit, this.modelName, this.fields, args.select);
     const { scalarData: data, relationWrites } = this.splitRelationWrites((args.data || {}) as Record<string, any>);
     await this.assignIds([data]);
 
@@ -451,7 +457,8 @@ export class SheetsTableClient<T = any> {
     return { count: batchValues.length };
   }
 
-  async update(args: { where: any; data: Partial<T>; include?: any; select?: any }): Promise<T> {
+  async update(args: { where: any; data: Partial<T>; include?: any; select?: any; omit?: any }): Promise<T> {
+    normalizeOmitFields(args.omit, this.modelName, this.fields, args.select);
     if (!hasNonEmptyWhere(args?.where)) {
       throw new Error('update requires a non-empty where filter');
     }
@@ -502,7 +509,8 @@ export class SheetsTableClient<T = any> {
     return { count: matching.length };
   }
 
-  async delete(args: { where: any; include?: any; select?: any }): Promise<T> {
+  async delete(args: { where: any; include?: any; select?: any; omit?: any }): Promise<T> {
+    normalizeOmitFields(args.omit, this.modelName, this.fields, args.select);
     if (!hasNonEmptyWhere(args?.where)) {
       throw new Error('delete requires a non-empty where filter');
     }
@@ -594,13 +602,15 @@ export class SheetsTableClient<T = any> {
     );
   }
 
-  async upsert(args: { where: any; create: Partial<T>; update: Partial<T>; include?: any; select?: any }): Promise<T> {
+  async upsert(args: { where: any; create: Partial<T>; update: Partial<T>; include?: any; select?: any; omit?: any }): Promise<T> {
+    normalizeOmitFields(args.omit, this.modelName, this.fields, args.select);
     if (!hasNonEmptyWhere(args?.where)) {
       throw new Error('upsert requires a non-empty where filter');
     }
     const projections = {
       ...(args.include !== undefined ? { include: args.include } : {}),
       ...(args.select !== undefined ? { select: args.select } : {}),
+      ...(args.omit !== undefined ? { omit: args.omit } : {}),
     };
     const existing = await this.findFirst({ where: args.where });
     if (existing) {

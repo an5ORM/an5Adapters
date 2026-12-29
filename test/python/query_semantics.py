@@ -101,6 +101,15 @@ class UserUpdateInput:
 
 
 @dataclass
+class UserOmit:
+    id: Optional[bool] = None
+    email: Optional[bool] = None
+    is_active: Optional[bool] = None
+    score: Optional[bool] = None
+    created_at: Optional[bool] = None
+
+
+@dataclass
 class UserFindManyArgs:
     where: Optional[UserWhereInput] = None
     order_by: Optional[UserOrderByInput] = None
@@ -108,6 +117,7 @@ class UserFindManyArgs:
     skip: int = 0
     distinct: Optional[Any] = None
     select: Optional[Any] = None
+    omit: Optional[Union[UserOmit, Dict[str, Any]]] = None
     include: Optional[Any] = None
 
 
@@ -117,6 +127,7 @@ class UserFindFirstArgs:
     order_by: Optional[UserOrderByInput] = None
     distinct: Optional[Any] = None
     select: Optional[Any] = None
+    omit: Optional[Union[UserOmit, Dict[str, Any]]] = None
     include: Optional[Any] = None
 
 
@@ -812,6 +823,33 @@ class QuerySemantics(unittest.TestCase):
             self.assertEqual([r["id"] for r in paginated_distinct], ["u3"])
             with self.assertRaises(ValueError):
                 db.user.find_many(distinct="does_not_exist")
+
+            # Omit queries (dataclass, snake_case, SQL column pruning, writes, validation)
+            omitted_users = db.user.find_many(
+                UserFindManyArgs(
+                    order_by=UserOrderByInput(id="asc"),
+                    omit=UserOmit(is_active=True, created_at=True),
+                )
+            )
+            self.assertEqual(
+                omitted_users,
+                [
+                    {"id": "u1", "email": "dup@example.com", "score": 10},
+                    {"id": "u2", "email": "dup@example.com", "score": 40},
+                    {"id": "u3", "email": "solo@example.com", "score": 25},
+                ],
+            )
+            created_omitted = db.user.create(
+                {"id": "u4", "email": "new@example.com", "is_active": False, "score": 99},
+                omit={"is_active": True, "score": True},
+            )
+            self.assertEqual(created_omitted, {"id": "u4", "email": "new@example.com", "createdAt": None})
+            with self.assertRaises(ValueError):
+                db.user.find_many(select={"id": True}, omit={"email": True})
+            with self.assertRaises(ValueError):
+                db.user.find_many(omit={"does_not_exist": True})
+            with self.assertRaises(TypeError):
+                db.user.find_many(omit={"email": "yes"})
         finally:
             db.close()
             set_adapter_metadata({})

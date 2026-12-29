@@ -159,6 +159,10 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
         if "__an5_rn" in distinct_posts[0]:
             raise AssertionError(f"{label}: internal __an5_rn leaked in distinct result")
 
+        omitted_user = users.find_first(where={"id": "u1"}, omit={"score": True})
+        if omitted_user is None or omitted_user.get("id") != "u1" or "score" in omitted_user:
+            raise AssertionError(f"{label}: unexpected omit result {omitted_user!r}")
+
         # 4b. Portable raw SQL placeholders across live SQLite, PostgreSQL, MySQL, and MSSQL.
         raw_q = adapter.query_raw(
             f"SELECT {q('id')}, {q('name')} FROM {q_users} WHERE {q('score')} >= ? AND {q('name')} LIKE '%i%' ORDER BY {q('name')} ASC",

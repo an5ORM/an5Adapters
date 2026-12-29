@@ -1,9 +1,11 @@
 import {
   getRelationsForModel,
+  getFieldsForModel,
   resolveModelRelation,
   resolveRelationKeys,
   type RelationDef,
 } from './metadata';
+import { normalizeOmitFields } from './sql';
 
 export interface TableReaderProvider {
   table(modelName: string): {
@@ -61,6 +63,52 @@ export function projectFields(row: any, select: any, extraKeys: string[] = []): 
     projected._count = row._count;
   }
   return projected;
+}
+
+/** Return a shallow copy of `row` with omitted scalar keys removed while preserving relations and `_count`. */
+export function omitFields(row: any, omittedKeys: string[]): any {
+  if (!row || typeof row !== 'object' || omittedKeys.length === 0) return row;
+  const omittedSet = new Set(omittedKeys);
+  const out: any = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (!omittedSet.has(key)) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/** Collect parent join keys needed to resolve `include` / `_count` so SQL `omit` pruning preserves them until hydration completes. */
+export function collectIncludeJoinKeys(modelName: string, include: any): Set<string> {
+  const keys = new Set<string>();
+  if (!include || typeof include !== 'object' || Array.isArray(include)) return keys;
+  const modelRelations = getRelationsForModel(modelName);
+  for (const [key, value] of Object.entries(include)) {
+    if (!value) continue;
+    if (key === '_count') {
+      const selection = typeof value === 'object' && value !== null && 'select' in (value as any)
+        ? (value as any).select
+        : value;
+      const entries = selection === true
+        ? Object.values(modelRelations).filter(rel => rel.relationType === 'many')
+        : (selection && typeof selection === 'object'
+          ? Object.entries(selection)
+            .filter(([, spec]) => Boolean(spec))
+            .map(([relKey]) => resolveModelRelation(modelName, relKey)?.relation)
+            .filter((rel): rel is RelationDef => Boolean(rel))
+          : []);
+      for (const rel of entries) {
+        const { parentKey } = resolveRelationKeys(modelName, rel, undefined, true);
+        if (parentKey) keys.add(parentKey);
+      }
+      continue;
+    }
+    const relMatch = resolveModelRelation(modelName, key);
+    if (!relMatch) continue;
+    const { parentKey } = resolveRelationKeys(modelName, relMatch.relation, undefined, true);
+    if (parentKey) keys.add(parentKey);
+  }
+  return keys;
 }
 
 export function hasRelationSelection(modelName: string, select: any): boolean {
@@ -169,6 +217,12 @@ export async function resolveIncludes(
 
     const nestedInclude = subArgs.include;
     const nestedSelect = subArgs.select;
+    const nestedOmitCols = normalizeOmitFields(
+      subArgs.omit,
+      relation.modelName,
+      getFieldsForModel(relation.modelName),
+      nestedSelect,
+    );
     const baseWhere = { [matchKey]: { in: uniqueKeys } };
     const subWhere: any = subArgs.where && typeof subArgs.where === 'object' && Object.keys(subArgs.where).length > 0
       ? { AND: [baseWhere, subArgs.where] }
@@ -219,12 +273,16 @@ export async function resolveIncludes(
       for (const item of survivingRows) {
         projectedMap.set(item, projectFields(item, nestedSelect, preserveKeys));
       }
+    } else if (nestedOmitCols.length > 0) {
+      for (const item of survivingRows) {
+        projectedMap.set(item, omitFields(item, nestedOmitCols));
+      }
     }
 
     rows.forEach(r => {
       const token = joinKeyToken(r[joinKey]);
       const rawMatches = token !== null ? (slicedByToken.get(token) || []) : [];
-      const finalMatches = nestedSelect && typeof nestedSelect === 'object'
+      const finalMatches = projectedMap.size > 0
         ? rawMatches.map(item => projectedMap.get(item))
         : rawMatches;
       if (isMany) {

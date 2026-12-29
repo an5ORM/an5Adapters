@@ -88,6 +88,7 @@ import {
   buildOrderBy,
   normalizeAggregateFields,
   normalizeDistinctFields,
+  normalizeOmitFields,
   parseWhere,
   preparePositionalRawQuery,
   quote,
@@ -118,8 +119,10 @@ import {
   getRelationsForModel,
 } from './base/metadata';
 import {
+  collectIncludeJoinKeys,
   collectIncludeKeys,
   hasRelationSelection,
+  omitFields,
   projectFields,
   resolveIncludes,
 } from './base/relations';
@@ -827,15 +830,15 @@ export class ViewClient<T = any> {
   public get dialect(): Dialect { return this.tableClient.dialect; }
   public get tableName(): string { return this.tableClient.tableName; }
 
-  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; select?: any; include?: any; distinct?: string | string[] }): Promise<T[]> {
+  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T[]> {
     return this.tableClient.findMany(args);
   }
 
-  async findFirst(args?: { where?: any; orderBy?: any; select?: any; include?: any; distinct?: string | string[] }): Promise<T | null> {
+  async findFirst(args?: { where?: any; orderBy?: any; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T | null> {
     return this.tableClient.findFirst(args);
   }
 
-  async findUnique(args: { where: any; select?: any; include?: any }): Promise<T | null> {
+  async findUnique(args: { where: any; select?: any; omit?: any; include?: any }): Promise<T | null> {
     return this.tableClient.findUnique(args);
   }
 
@@ -1166,10 +1169,11 @@ export class AdapterTableClient<T = any> {
     return query;
   }
 
-  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; select?: any; include?: any; distinct?: string | string[] }): Promise<T[]> {
+  async findMany(args?: { where?: any; orderBy?: any; skip?: number; take?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T[]> {
     const params: Record<string, any> = {};
     const fields = getFieldsForModel(this.modelName);
     const distinctCols = normalizeDistinctFields(args?.distinct, this.modelName, fields);
+    const omittedCols = normalizeOmitFields(args?.omit, this.modelName, fields, args?.select);
     const whereCtx = this.whereContext();
     const whereSql = parseWhere(this.modelName, args?.where, params, this.dialect, '', whereCtx);
     const orderSql = buildOrderBy(args?.orderBy, this.dialect);
@@ -1185,6 +1189,13 @@ export class AdapterTableClient<T = any> {
       const selectedKeys = selectKeys.filter(k => typeof k === 'string' && (Object.keys(fields).length === 0 || fields[k]));
       if (selectedKeys.length > 0 && !hasRelationSelect && !hasInclude) {
         cols = selectedKeys.map(k => quote(k, this.dialect)).join(", ");
+      }
+    } else if (omittedCols.length > 0 && Object.keys(fields).length > 0) {
+      const omittedSet = new Set(omittedCols);
+      const requiredJoinKeys = hasInclude ? collectIncludeJoinKeys(this.modelName, args?.include) : new Set<string>();
+      const keepKeys = Object.keys(fields).filter(k => !omittedSet.has(k) || requiredJoinKeys.has(k));
+      if (keepKeys.length > 0) {
+        cols = keepKeys.map(k => quote(k, this.dialect)).join(", ");
       }
     }
 
@@ -1219,17 +1230,20 @@ export class AdapterTableClient<T = any> {
       }
       return rows.map((r: any) => projectFields(r, args.select, collectIncludeKeys(args?.include)));
     }
+    if (omittedCols.length > 0) {
+      return rows.map((r: any) => omitFields(r, omittedCols));
+    }
 
     return rows;
   }
 
-  async findFirst(args?: { where?: any; orderBy?: any; select?: any; include?: any; distinct?: string | string[] }): Promise<T | null> {
+  async findFirst(args?: { where?: any; orderBy?: any; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T | null> {
     const rows = await this.findMany({ ...args, take: 1 });
     return rows[0] ?? null;
   }
 
-  async findUnique(args: { where: any; select?: any; include?: any }): Promise<T | null> {
-    return this.findFirst({ where: args.where, select: args.select, include: args.include });
+  async findUnique(args: { where: any; select?: any; omit?: any; include?: any }): Promise<T | null> {
+    return this.findFirst({ where: args.where, select: args.select, omit: args.omit, include: args.include });
   }
 
   async count(args?: { where?: any }): Promise<number> {
@@ -1241,7 +1255,9 @@ export class AdapterTableClient<T = any> {
     return Number(rows[0]?.cnt ?? rows[0]?.CNT ?? 0);
   }
 
-  async create(args: { data: Partial<T> | any; include?: any; select?: any }): Promise<T> {
+  async create(args: { data: Partial<T> | any; include?: any; select?: any; omit?: any }): Promise<T> {
+    const fields = getFieldsForModel(this.modelName);
+    const omittedCols = normalizeOmitFields(args.omit, this.modelName, fields, args.select);
     const modelRelations = getRelationsForModel(this.modelName);
     const rawData = { ...args.data };
     const relationWrites: Record<string, any> = {};
@@ -1253,7 +1269,6 @@ export class AdapterTableClient<T = any> {
       }
     }
 
-    const fields = getFieldsForModel(this.modelName);
     const idFieldName = resolveIdField(fields);
 
     const data: any = this.encodeVectorFields(rawData);
@@ -1356,6 +1371,9 @@ export class AdapterTableClient<T = any> {
       }
       return projectFields(createdRecord, args.select, collectIncludeKeys(args.include));
     }
+    if (omittedCols.length > 0) {
+      return omitFields(createdRecord, omittedCols) as T;
+    }
 
     return createdRecord as T;
   }
@@ -1452,7 +1470,9 @@ export class AdapterTableClient<T = any> {
     return { count };
   }
 
-  async update(args: { where: any; data: Partial<T> | any; include?: any; select?: any }): Promise<T> {
+  async update(args: { where: any; data: Partial<T> | any; include?: any; select?: any; omit?: any }): Promise<T> {
+    const fields = getFieldsForModel(this.modelName);
+    const omittedCols = normalizeOmitFields(args.omit, this.modelName, fields, args.select);
     const params: Record<string, any> = {};
     const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, 'w_', this.whereContext());
     if (!whereSql) {
@@ -1498,7 +1518,6 @@ export class AdapterTableClient<T = any> {
 
     let refetchWhere = args.where;
     if (whereOverlapsUpdate && existingBefore) {
-      const fields = getFieldsForModel(this.modelName);
       const idFieldName = resolveIdField(fields);
       const hasPrimaryId = Boolean(
         idFieldName
@@ -1585,6 +1604,9 @@ export class AdapterTableClient<T = any> {
       }
       return projectFields(updatedRecord, args.select, collectIncludeKeys(args.include));
     }
+    if (omittedCols.length > 0) {
+      return omitFields(updatedRecord, omittedCols) as T;
+    }
 
     return updatedRecord as T;
   }
@@ -1607,7 +1629,7 @@ export class AdapterTableClient<T = any> {
     return { count };
   }
 
-  async delete(args: { where: any; include?: any; select?: any }): Promise<T> {
+  async delete(args: { where: any; include?: any; select?: any; omit?: any }): Promise<T> {
     const params: Record<string, any> = {};
     const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, '', this.whereContext());
     if (!whereSql) {
@@ -1617,6 +1639,7 @@ export class AdapterTableClient<T = any> {
       where: args.where,
       ...(args.include ? { include: args.include } : {}),
       ...(args.select ? { select: args.select } : {}),
+      ...(args.omit ? { omit: args.omit } : {}),
     });
     await this.doExecuteRaw(`DELETE FROM ${this.tableName} WHERE ${whereSql}`, params);
     return existing as T;
@@ -1630,7 +1653,8 @@ export class AdapterTableClient<T = any> {
     return { count };
   }
 
-  async upsert(args: { where: any; create: Partial<T> | any; update: Partial<T> | any; include?: any; select?: any }): Promise<T> {
+  async upsert(args: { where: any; create: Partial<T> | any; update: Partial<T> | any; include?: any; select?: any; omit?: any }): Promise<T> {
+    normalizeOmitFields(args.omit, this.modelName, getFieldsForModel(this.modelName), args.select);
     const checkParams: Record<string, any> = {};
     if (!parseWhere(this.modelName, args.where, checkParams, this.dialect, '', this.whereContext())) {
       throw new Error('upsert requires a non-empty where filter');
@@ -1638,6 +1662,7 @@ export class AdapterTableClient<T = any> {
     const projections = {
       ...(args.include ? { include: args.include } : {}),
       ...(args.select ? { select: args.select } : {}),
+      ...(args.omit ? { omit: args.omit } : {}),
     };
     const existing = await this.findFirst({ where: args.where });
     if (existing) {

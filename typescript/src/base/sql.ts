@@ -920,3 +920,40 @@ export function normalizeDistinctFields(
   }
   return out;
 }
+
+/** Validates and normalizes `omit` field-exclusion maps (`{ field: boolean }`), enforcing mutual exclusion with `select`. */
+export function normalizeOmitFields(
+  omit: unknown,
+  modelName?: string,
+  knownFields?: Record<string, unknown>,
+  select?: unknown,
+): string[] {
+  if (omit === undefined || omit === null) return [];
+  if (select !== undefined && select !== null) {
+    throw new Error(`Cannot use both select and omit on '${modelName ?? 'model'}'`);
+  }
+  if (typeof omit !== 'object' || Array.isArray(omit)) {
+    throw new TypeError('omit must be an object mapping field names to booleans');
+  }
+
+  const fieldKeys = knownFields ? Object.keys(knownFields) : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const [rawKey, flag] of Object.entries(omit as Record<string, unknown>)) {
+    const trimmed = rawKey.trim();
+    if (!trimmed) {
+      throw new TypeError('omit must contain only non-empty field name strings');
+    }
+    if (flag !== undefined && flag !== null && typeof flag !== 'boolean') {
+      throw new TypeError(`omit value for '${trimmed}' must be a boolean`);
+    }
+    if (fieldKeys.length > 0 && !Object.prototype.hasOwnProperty.call(knownFields, trimmed)) {
+      throw new Error(`Unknown omit field '${trimmed}' on '${modelName ?? 'model'}'`);
+    }
+    if (flag === true && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}

@@ -964,3 +964,100 @@ test('AdapterTableClient.findMany and findFirst support distinct with ROW_NUMBER
     setAdapterMetadata({});
   }
 });
+
+test('AdapterTableClient supports omit projection with SQL pruning, join-key preservation, writes, and validation', async () => {
+  const { An5Adapter, setAdapterMetadata } = require('../dist/index.js');
+  const pgQueries = [];
+
+  setAdapterMetadata({
+    modelToTable: { Account: 'accounts', Post: 'posts' },
+    modelFields: {
+      Account: {
+        id: { ts: 'string', sql: 'VARCHAR(64)', isId: true },
+        email: { ts: 'string', sql: 'TEXT' },
+        secretHash: { ts: 'string', sql: 'TEXT' },
+      },
+      Post: {
+        id: { ts: 'string', sql: 'VARCHAR(64)', isId: true },
+        authorId: { ts: 'string', sql: 'VARCHAR(64)' },
+        title: { ts: 'string', sql: 'TEXT' },
+        internalNote: { ts: 'string', sql: 'TEXT' },
+      },
+    },
+    relationMap: {
+      Account: {
+        posts: { modelName: 'Post', relationType: 'many', foreignKey: 'authorId', localKey: 'id' },
+      },
+    },
+  });
+
+  try {
+    const pg = Object.create(An5Adapter.prototype);
+    pg.dialect = 'postgres';
+    pg._engine = {
+      dialect: 'postgres',
+      vectorSupport: null,
+      exec: async (sql, params) => {
+        pgQueries.push({ sql, params });
+        if (sql.includes('FROM "posts"')) {
+          return [{ id: 'p1', authorId: 'a1', title: 'Hello', internalNote: 'private' }];
+        }
+        if (sql.startsWith('INSERT INTO "accounts"')) {
+          return [{ id: 'a2', email: 'b@example.com', secretHash: 'h2' }];
+        }
+        return [{ id: 'a1', email: 'a@example.com' }];
+      },
+      executeRaw: async (sql, params) => {
+        pgQueries.push({ sql, params });
+        return 1;
+      },
+    };
+
+    const accounts = pg.table('Account');
+    const safeRows = await accounts.findMany({ omit: { secretHash: true } });
+    assert.deepStrictEqual(safeRows, [{ id: 'a1', email: 'a@example.com' }]);
+    assert.match(pgQueries[0].sql, /^SELECT "id", "email" FROM "accounts"$/);
+
+    // Join key (`id`) stays in SQL when omitted so `include` resolves, then gets stripped from final row.
+    const withIncludedPosts = await accounts.findMany({
+      omit: { id: true, secretHash: true },
+      include: { posts: { omit: { internalNote: true } } },
+    });
+    assert.match(pgQueries[1].sql, /^SELECT "id", "email" FROM "accounts"$/);
+    assert.deepStrictEqual(withIncludedPosts, [{
+      email: 'a@example.com',
+      posts: [{ id: 'p1', authorId: 'a1', title: 'Hello' }],
+    }]);
+
+    const created = await accounts.create({
+      data: { id: 'a2', email: 'b@example.com', secretHash: 'h2' },
+      omit: { secretHash: true },
+    });
+    assert.deepStrictEqual(created, { id: 'a1', email: 'a@example.com' });
+
+    const deleted = await accounts.delete({
+      where: { id: 'a1' },
+      omit: { secretHash: true },
+    });
+    assert.deepStrictEqual(deleted, { id: 'a1', email: 'a@example.com' });
+
+    await assert.rejects(
+      () => accounts.findMany({ select: { id: true }, omit: { secretHash: true } }),
+      /Cannot use both select and omit/,
+    );
+    await assert.rejects(
+      () => accounts.create({ data: { id: 'a3' }, select: { id: true }, omit: { secretHash: true } }),
+      /Cannot use both select and omit/,
+    );
+    await assert.rejects(
+      () => accounts.findMany({ omit: { missingField: true } }),
+      /Unknown omit field/,
+    );
+    await assert.rejects(
+      () => accounts.findMany({ omit: { secretHash: 'yes' } }),
+      /must be a boolean/,
+    );
+  } finally {
+    setAdapterMetadata({});
+  }
+});

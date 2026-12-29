@@ -149,6 +149,15 @@ async function runDialect(target) {
     assert.deepStrictEqual(distinctByCategory.map((row) => row.id), ['i2', 'i3'], `${dialect}: distinct by category`);
     assert.strictEqual('__an5_rn' in distinctByCategory[0], false, `${dialect}: __an5_rn stripped`);
 
+    const omittedItem = await table.findFirst({
+      where: { id: 'i2' },
+      omit: { score: true, embedding: true },
+    });
+    assert.strictEqual(omittedItem?.id, 'i2', `${dialect}: omit keeps non-omitted id`);
+    assert.strictEqual(omittedItem?.name, 'Beta', `${dialect}: omit keeps name`);
+    assert.strictEqual('score' in (omittedItem || {}), false, `${dialect}: omit strips score`);
+    assert.strictEqual('embedding' in (omittedItem || {}), false, `${dialect}: omit strips embedding`);
+
     await assert.rejects(
       () => adapter.$transaction(async (tx) => {
         await tx.table('liveItem').updateMany({ where: { id: 'i1' }, data: { score: { set: 999 } } });

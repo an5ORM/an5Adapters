@@ -20,6 +20,7 @@ from .sql import (
     _resolve_table,
     _quote_table,
     normalize_distinct_fields,
+    normalize_omit_fields,
     prepare_raw_query,
     resolve_relation_keys,
 )

@@ -7,12 +7,12 @@ import re
 import uuid
 from typing import Any, Dict, Generic, List, Optional, TypeVar
 try:
-    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_distinct_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from .base.sql import _normalize_dataclass_dict, _sanitize_param_name
     from .base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from .base.vector_providers import VectorProviderError
 except ImportError:
-    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_distinct_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, get_relations_for_model, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from base.sql import _normalize_dataclass_dict, _sanitize_param_name
     from base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from base.vector_providers import VectorProviderError
@@ -62,6 +62,50 @@ def _project_fields(row: Dict, select: Any, extra_keys: Optional[List[str]] = No
     return projected
 
 
+def _omit_fields(row: Dict, omitted_keys: List[str]) -> Dict:
+    """Return a shallow copy of row with omitted scalar keys removed."""
+    if not row or not omitted_keys:
+        return row
+    omitted_set = set(omitted_keys)
+    return {k: v for k, v in row.items() if k not in omitted_set}
+
+
+def _collect_include_join_keys(model_name: str, include: Any) -> set:
+    keys = set()
+    if not isinstance(include, dict):
+        return keys
+    model_relations = get_relations_for_model(model_name)
+    for k, val in include.items():
+        if not val:
+            continue
+        if k == "_count":
+            selection = val.get("select", val) if isinstance(val, dict) else val
+            if selection is True:
+                rels = [rel for rel in model_relations.values() if rel.get("relationType") == "many"]
+            elif isinstance(selection, dict):
+                rels = []
+                for rel_k, rel_spec in selection.items():
+                    if not rel_spec:
+                        continue
+                    rk = resolve_relation_key(model_name, str(rel_k)) or str(rel_k)
+                    if rk in model_relations:
+                        rels.append(model_relations[rk])
+            else:
+                rels = []
+            for rel in rels:
+                _, parent_key = resolve_relation_keys(model_name, rel, for_include=True)
+                if parent_key:
+                    keys.add(parent_key)
+            continue
+        rk = resolve_relation_key(model_name, str(k)) or str(k)
+        rel = model_relations.get(rk)
+        if rel:
+            _, parent_key = resolve_relation_keys(model_name, rel, for_include=True)
+            if parent_key:
+                keys.add(parent_key)
+    return keys
+
+
 def _to_list(value: Any) -> List:
     if value is None:
         return []
@@ -76,7 +120,7 @@ def _is_find_args_dataclass(obj: Any) -> bool:
     if not is_dataclass(obj) or isinstance(obj, type):
         return False
     names = {f.name for f in dc_fields(obj)}
-    return "where" in names and names.issubset({"where", "order_by", "take", "skip", "distinct", "select", "include"})
+    return "where" in names and names.issubset({"where", "order_by", "take", "skip", "distinct", "select", "omit", "include"})
 
 
 def _is_group_by_args_dataclass(obj: Any) -> bool:
@@ -374,6 +418,7 @@ def _resolve_includes(model_name: str, rows: List[Dict], include: Any, adapter: 
 
         nested_select_raw = sub_args.get("select")
         nested_select = _resolve_select(relation["modelName"], nested_select_raw) if nested_select_raw else None
+        nested_omit_cols = normalize_omit_fields(sub_args.get("omit"), relation["modelName"], nested_select)
         if nested_select and surviving:
             child_rels = get_relations_for_model(relation["modelName"])
             if _has_relation_select(nested_select, child_rels):
@@ -384,11 +429,14 @@ def _resolve_includes(model_name: str, rows: List[Dict], include: Any, adapter: 
         if nested_select:
             for item in surviving:
                 projected_by_id[id(item)] = _project_fields(item, nested_select, preserve_keys)
+        elif nested_omit_cols:
+            for item in surviving:
+                projected_by_id[id(item)] = _omit_fields(item, nested_omit_cols)
 
         for row in rows:
             tok = _join_key_token(row.get(join_key))
             raw_matches = sliced_map.get(tok, []) if tok is not None else []
-            if nested_select:
+            if projected_by_id:
                 final_matches = [projected_by_id[id(item)] for item in raw_matches]
             else:
                 final_matches = raw_matches
@@ -800,7 +848,7 @@ class AdapterTableClient(Generic[T]):
             }
         return fields
 
-    def find_many(self, where=None, order_by=None, skip: int = 0, take: Optional[int] = None, select=None, include=None, distinct=None) -> List[T]:
+    def find_many(self, where=None, order_by=None, skip: int = 0, take: Optional[int] = None, select=None, include=None, distinct=None, omit=None) -> List[T]:
         if _is_find_args_dataclass(where):
             args = where
             where = args.where
@@ -816,9 +864,12 @@ class AdapterTableClient(Generic[T]):
                 include = getattr(args, "include", None)
             if distinct is None:
                 distinct = getattr(args, "distinct", None)
+            if omit is None:
+                omit = getattr(args, "omit", None)
 
         distinct_cols = normalize_distinct_fields(distinct, self._model)
         select = _resolve_select(self._model, select)
+        omitted_cols = normalize_omit_fields(omit, self._model, select)
         include = _resolve_include(self._model, include)
 
         params: Dict = {}
@@ -830,6 +881,16 @@ class AdapterTableClient(Generic[T]):
         col_expr = "*"
         if select and len(_selected_fields(select)) > 0 and not _has_relation_select(select, relations) and not has_include:
             col_expr = ", ".join(_quote(c, self._dialect) for c in _selected_fields(select))
+        elif omitted_cols and self._fields:
+            omitted_set = set(omitted_cols)
+            join_keys = _collect_include_join_keys(self._model, include) if has_include else set()
+            keep_cols = [
+                f["name"]
+                for f in self._fields
+                if isinstance(f, dict) and f.get("name") and (f["name"] not in omitted_set or f["name"] in join_keys)
+            ]
+            if keep_cols:
+                col_expr = ", ".join(_quote(c, self._dialect) for c in keep_cols)
 
         if distinct_cols:
             rn_col = _quote("__an5_rn", self._dialect)
@@ -864,9 +925,11 @@ class AdapterTableClient(Generic[T]):
             if _has_relation_select(select, relations):
                 _resolve_includes(self._model, rows, select, self._adapter)
             rows = [_project_fields(r, select, _collect_include_keys(include)) for r in rows]
+        elif omitted_cols:
+            rows = [_omit_fields(r, omitted_cols) for r in rows]
         return rows
 
-    def find_first(self, where=None, order_by=None, select=None, include=None, distinct=None) -> Optional[T]:
+    def find_first(self, where=None, order_by=None, select=None, include=None, distinct=None, omit=None) -> Optional[T]:
         if _is_find_args_dataclass(where):
             args = where
             where = args.where
@@ -878,11 +941,13 @@ class AdapterTableClient(Generic[T]):
                 include = getattr(args, "include", None)
             if distinct is None:
                 distinct = getattr(args, "distinct", None)
-        rows = self.find_many(where=where, order_by=order_by, take=1, select=select, include=include, distinct=distinct)
+            if omit is None:
+                omit = getattr(args, "omit", None)
+        rows = self.find_many(where=where, order_by=order_by, take=1, select=select, include=include, distinct=distinct, omit=omit)
         return rows[0] if rows else None
 
-    def find_unique(self, where: Any, select=None, include=None) -> Optional[T]:
-        return self.find_first(where=where, select=select, include=include)
+    def find_unique(self, where: Any, select=None, include=None, omit=None) -> Optional[T]:
+        return self.find_first(where=where, select=select, include=include, omit=omit)
 
     def count(self, where=None) -> int:
         params: Dict = {}
@@ -925,7 +990,10 @@ class AdapterTableClient(Generic[T]):
         base = re.sub(r"\(.*\)$", "", raw_type.rstrip("?").strip()).strip()
         return base in _AUTO_STRING_ID_TYPES
 
-    def create(self, data: Any, include=None, select=None) -> T:
+    def create(self, data: Any, include=None, select=None, omit=None) -> T:
+        select = _resolve_select(self._model, select)
+        omitted_cols = normalize_omit_fields(omit, self._model, select)
+        include = _resolve_include(self._model, include)
         id_field = self._resolve_id_field()
         id_name = id_field["name"] if id_field else None
         data = _normalize_write_data(self._model, data)
@@ -933,8 +1001,6 @@ class AdapterTableClient(Generic[T]):
             data = {**data, id_name: str(uuid.uuid4())}
         has_explicit_or_generated_id = bool(id_name and data.get(id_name) is not None)
 
-        select = _resolve_select(self._model, select)
-        include = _resolve_include(self._model, include)
         data, relation_writes = _split_relation_writes(self._model, data)
         data = self._encode_vector_fields(data, unwrap_set=True)
 
@@ -1012,6 +1078,8 @@ class AdapterTableClient(Generic[T]):
             if _has_relation_select(select, relations):
                 _resolve_includes(self._model, [created], select, self._adapter)
             return _project_fields(created, select, _collect_include_keys(include))
+        if omitted_cols:
+            return _omit_fields(created, omitted_cols)
         return created
 
     def create_many(self, data: List[Any], skip_duplicates: bool = False) -> Dict:
@@ -1100,14 +1168,15 @@ class AdapterTableClient(Generic[T]):
                         raise
         return {"count": count}
 
-    def update(self, where: Any, data: Any, include=None, select=None) -> Optional[T]:
+    def update(self, where: Any, data: Any, include=None, select=None, omit=None) -> Optional[T]:
+        select = _resolve_select(self._model, select)
+        omitted_cols = normalize_omit_fields(omit, self._model, select)
+        include = _resolve_include(self._model, include)
         params: Dict = {}
         where_sql = _parse_where(self._model, where, params, self._dialect, "w_")
         if not where_sql:
             raise ValueError("update requires a non-empty where filter")
         data = _normalize_write_data(self._model, data)
-        select = _resolve_select(self._model, select)
-        include = _resolve_include(self._model, include)
         data, relation_writes = _split_relation_writes(self._model, data)
         raw_scalar_data = dict(data)
         data = self._encode_vector_fields(data, unwrap_set=True)
@@ -1191,6 +1260,8 @@ class AdapterTableClient(Generic[T]):
             if _has_relation_select(select, relations):
                 _resolve_includes(self._model, [updated], select, self._adapter)
             return _project_fields(updated, select, _collect_include_keys(include))
+        if omitted_cols:
+            return _omit_fields(updated, omitted_cols)
         return updated
 
     def update_many(self, where: Optional[Any], data: Any) -> Dict:
@@ -1213,12 +1284,12 @@ class AdapterTableClient(Generic[T]):
         count = self._adapter.execute(query, all_values)
         return {"count": count}
 
-    def delete(self, where: Dict, include=None, select=None) -> Optional[T]:
+    def delete(self, where: Dict, include=None, select=None, omit=None) -> Optional[T]:
         params: Dict = {}
         where_sql = _parse_where(self._model, where, params, self._dialect)
         if not where_sql:
             raise ValueError("delete requires a non-empty where filter")
-        existing = self.find_first(where=where, include=include, select=select)
+        existing = self.find_first(where=where, include=include, select=select, omit=omit)
         query = f"DELETE FROM {self._table_sql} WHERE {where_sql}"
         self._adapter.execute(query, list(params.values()))
         return existing
@@ -1232,13 +1303,15 @@ class AdapterTableClient(Generic[T]):
         count = self._adapter.execute(query, list(params.values()))
         return {"count": count}
 
-    def upsert(self, where: Dict, create: Dict, update: Dict, include=None, select=None) -> T:
+    def upsert(self, where: Dict, create: Dict, update: Dict, include=None, select=None, omit=None) -> T:
+        select = _resolve_select(self._model, select)
+        normalize_omit_fields(omit, self._model, select)
         check_params: Dict = {}
         if not _parse_where(self._model, where, check_params, self._dialect):
             raise ValueError("upsert requires a non-empty where filter")
         existing = self.find_first(where=where)
         if existing:
-            updated = self.update(where=where, data=update, include=include, select=select)
+            updated = self.update(where=where, data=update, include=include, select=select, omit=omit)
             if updated is not None:
                 return updated
 
@@ -1246,7 +1319,7 @@ class AdapterTableClient(Generic[T]):
         if use_pg_savepoint:
             self._adapter.execute("SAVEPOINT an5_upsert")
         try:
-            created = self.create(data=create, include=include, select=select)
+            created = self.create(data=create, include=include, select=select, omit=omit)
             if use_pg_savepoint:
                 self._adapter.execute("RELEASE SAVEPOINT an5_upsert")
             return created
@@ -1262,7 +1335,7 @@ class AdapterTableClient(Generic[T]):
                     except Exception:
                         pass
             if _is_duplicate_key_error(err, self._dialect):
-                raced = self.update(where=where, data=update, include=include, select=select)
+                raced = self.update(where=where, data=update, include=include, select=select, omit=omit)
                 if raced is not None:
                     return raced
             raise

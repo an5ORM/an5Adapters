@@ -1714,6 +1714,44 @@ nodeTest('SheetsTableClient expands headers, computes typed aggregate(), bounds 
     });
     assert.deepEqual(sqlDistinct.map((r) => r.id), ['5', '3']);
     assert.equal('__an5_rn' in sqlDistinct[0], false);
+
+    // 7. omit across SQLite and Google Sheets (with distinct, create/update/upsert/delete, and strict validation)
+    const sqliteOmit = await sqliteDb.table('items').findMany({
+      distinct: 'grp',
+      orderBy: { rank: 'desc' },
+      omit: { tag: true },
+    });
+    assert.deepEqual(sqliteOmit, [
+      { id: '2', grp: 'a', rank: 30 },
+      { id: '5', grp: null, rank: 25 },
+      { id: '3', grp: 'b', rank: 20 },
+    ]);
+    await assert.rejects(
+      () => sqliteDb.table('items').findMany({ select: { id: true }, omit: { tag: true } }),
+      /Cannot use both select and omit/,
+    );
+
+    const sheetOmitRows = [
+      ['id', 'email', 'secret'],
+      ['u1', 'alice@example.com', 's1'],
+      ['u2', 'bob@example.com', 's2'],
+    ];
+    const sheetOmitClient = new SheetsTableClient({
+      config: { spreadsheetId: 'omit-sheet' },
+      getSheets: async () => ({
+        spreadsheets: {
+          values: {
+            get: async () => ({ data: { values: sheetOmitRows } }),
+          },
+        },
+      }),
+    }, 'OmitSheet');
+    const sheetOmitRes = await sheetOmitClient.findFirst({ where: { id: 'u2' }, omit: { secret: true } });
+    assert.deepEqual(sheetOmitRes, { id: 'u2', email: 'bob@example.com' });
+    await assert.rejects(
+      () => sheetOmitClient.update({ where: { id: 'u1' }, data: { email: 'x' }, select: { id: true }, omit: { secret: true } }),
+      /Cannot use both select and omit/,
+    );
   } finally {
     await sqliteDb.$disconnect();
   }

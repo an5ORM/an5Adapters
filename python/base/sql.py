@@ -557,6 +557,34 @@ def normalize_distinct_fields(distinct: Any, model_name: Optional[str] = None) -
     return out
 
 
+def normalize_omit_fields(omit: Any, model_name: Optional[str] = None, select: Any = None) -> List[str]:
+    """Validates and normalizes `omit` field-exclusion dicts or dataclasses, enforcing mutual exclusion with `select`."""
+    if omit is None:
+        return []
+    if select is not None:
+        raise ValueError(f"Cannot use both select and omit on '{model_name or 'model'}'")
+    if is_dataclass(omit) and not isinstance(omit, type):
+        raw_items = [(f.name, getattr(omit, f.name)) for f in dc_fields(omit)]
+    elif isinstance(omit, dict):
+        raw_items = [(str(k), v) for k, v in omit.items()]
+    else:
+        raise TypeError("omit must be a dict or dataclass mapping field names to booleans")
+
+    seen = set()
+    out: List[str] = []
+    for raw_key, flag in raw_items:
+        trimmed = raw_key.strip()
+        if not trimmed:
+            raise TypeError("omit must contain only non-empty field name strings")
+        if flag is not None and not isinstance(flag, bool):
+            raise TypeError(f"omit value for '{trimmed}' must be a boolean")
+        resolved = resolve_field_name(model_name, trimmed, strict=True) if model_name else trimmed
+        if flag is True and resolved not in seen:
+            seen.add(resolved)
+            out.append(resolved)
+    return out
+
+
 # ─── Table name resolution ─────────────────────────────────────────────────────────
 
 def _resolve_table(model_name: str) -> str:
