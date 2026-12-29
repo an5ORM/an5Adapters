@@ -266,7 +266,8 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                     f"{q('amount')} NUMERIC(18, 4) NOT NULL, "
                     f"{q('occurred_at')} TIMESTAMPTZ NOT NULL, "
                     f"{q('note')} TEXT NULL, "
-                    f"{q('embedding')} TEXT NULL)"
+                    f"{q('embedding')} TEXT NULL, "
+                    f"{q('meta')} JSONB NULL)"
                 )
                 adapter.execute_raw(
                     f"CREATE TABLE {q_t1_child} ("
@@ -283,6 +284,7 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                                 {"name": "occurred_at"},
                                 {"name": "note"},
                                 {"name": "embedding"},
+                                {"name": "meta", "sql": "JSONB"},
                             ],
                             "PgChild": [
                                 {"name": "id", "isId": True},
@@ -303,6 +305,7 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                         "amount": expected_amount,
                         "occurred_at": "2026-06-15T14:30:00+07:00",
                         "note": "initial",
+                        "meta": {"role": "admin", "flags": [1, 2]},
                     }
                 )
                 pg_parents.create(
@@ -311,6 +314,7 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                         "amount": Decimal("0.0001"),
                         "occurred_at": expected_utc,
                         "note": None,
+                        "meta": ["pg", "tier1"],
                     }
                 )
 
@@ -318,6 +322,15 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                 got_amount = Decimal(str(p1["amount"]))
                 if got_amount != expected_amount:
                     raise AssertionError(f"{label}: NUMERIC(18,4) round-trip got {got_amount!r}, want {expected_amount!r}")
+                if p1.get("meta") != {"role": "admin", "flags": [1, 2]}:
+                    raise AssertionError(f"{label}: JSONB dict round-trip got {p1.get('meta')!r}")
+                p2 = pg_parents.find_unique(where={"id": "p2"})
+                if not p2 or p2.get("meta") != ["pg", "tier1"]:
+                    raise AssertionError(f"{label}: JSONB list round-trip got {p2!r}")
+                pg_parents.update(where={"id": "p2"}, data={"meta": {"set": True}})
+                p2_bool = pg_parents.find_unique(where={"id": "p2"})
+                if not p2_bool or p2_bool.get("meta") is not True:
+                    raise AssertionError(f"{label}: JSONB set scalar round-trip got {p2_bool!r}")
 
                 got_ts = p1["occurred_at"]
                 if isinstance(got_ts, str):
@@ -456,6 +469,31 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                 pooled_rows = pg_parents.find_many(where={"id": {"in": [f"pool_{i}" for i in range(4)]}})
                 if len(pooled_rows) != 4:
                     raise AssertionError(f"{label}: expected 4 concurrent pooled tx rows, got {len(pooled_rows)}")
+
+                if conn_str.lower().startswith(("postgres://", "postgresql://")):
+                    from urllib.parse import parse_qs, unquote, urlparse
+
+                    parsed_pg = urlparse(conn_str)
+                    def _q_libpq(v: str) -> str:
+                        escaped = v.replace("\\", "\\\\").replace("'", "\\'")
+                        return f"'{escaped}'"
+
+                    libpq_parts = [
+                        f"host={_q_libpq(parsed_pg.hostname or 'localhost')}",
+                        f"port={parsed_pg.port or 5432}",
+                        f"dbname={_q_libpq(unquote(parsed_pg.path.lstrip('/')) or 'postgres')}",
+                    ]
+                    if parsed_pg.username is not None:
+                        libpq_parts.append(f"user={_q_libpq(unquote(parsed_pg.username))}")
+                    if parsed_pg.password is not None:
+                        libpq_parts.append(f"password={_q_libpq(unquote(parsed_pg.password))}")
+                    qs_pg = parse_qs(parsed_pg.query, keep_blank_values=False)
+                    if "sslmode" in qs_pg and qs_pg["sslmode"]:
+                        libpq_parts.append(f"sslmode={_q_libpq(qs_pg['sslmode'][0])}")
+                    with create_an5_adapter(" ".join(libpq_parts)) as libpq_db:
+                        ping_rows = libpq_db.query_raw("SELECT 1 AS ok")
+                        if not ping_rows or int(ping_rows[0].get("ok", 0)) != 1:
+                            raise AssertionError(f"{label}: libpq DSN ping failed: {ping_rows!r}")
             finally:
                 for drop_t1 in (f"DROP TABLE IF EXISTS {q_t1_child}", f"DROP TABLE IF EXISTS {q_t1_parent}"):
                     try:

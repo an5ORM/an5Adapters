@@ -209,6 +209,7 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
         amount: { ts: 'string', sql: 'NUMERIC(18, 4)' },
         occurred_at: { ts: 'Date', sql: 'TIMESTAMPTZ' },
         note: { ts: 'string', sql: 'TEXT' },
+        meta: { ts: 'any?', sql: 'JSONB' },
       },
       pgChild: {
         id: { ts: 'string', sql: 'TEXT' },
@@ -221,7 +222,7 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
   const children = adapter.table('pgChild');
 
   try {
-    await adapter._executeRaw(`CREATE TABLE ${qParent} ("id" TEXT PRIMARY KEY, "amount" NUMERIC(18, 4) NOT NULL, "occurred_at" TIMESTAMPTZ NOT NULL, "note" TEXT NULL)`);
+    await adapter._executeRaw(`CREATE TABLE ${qParent} ("id" TEXT PRIMARY KEY, "amount" NUMERIC(18, 4) NOT NULL, "occurred_at" TIMESTAMPTZ NOT NULL, "note" TEXT NULL, "meta" JSONB NULL)`);
     await adapter._executeRaw(`CREATE TABLE ${qChild} ("id" TEXT PRIMARY KEY, "parent_id" TEXT NOT NULL REFERENCES ${qParent}("id"))`);
 
     const expectedAmount = '1234567890.1234';
@@ -233,6 +234,7 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
         amount: expectedAmount,
         occurred_at: '2026-06-15T14:30:00+07:00',
         note: 'initial',
+        meta: { role: 'admin', flags: [1, 2] },
       },
     });
     await parents.create({
@@ -241,6 +243,7 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
         amount: '0.0001',
         occurred_at: '2026-06-15T07:30:00.000Z',
         note: null,
+        meta: ['pg', 'tier1'],
       },
     });
 
@@ -248,6 +251,12 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
     assert.strictEqual(String(p1.amount), expectedAmount, 'postgres: NUMERIC(18,4) precision round-trip');
     assert.strictEqual(new Date(p1.occurred_at).getTime(), expectedInstant, 'postgres: TIMESTAMPTZ UTC instant preserved from +07:00');
     assert.strictEqual(p1.note, 'initial', 'postgres: non-null TEXT round-trip');
+    assert.deepStrictEqual(p1.meta, { role: 'admin', flags: [1, 2] }, 'postgres: JSONB object round-trip');
+    const p2 = await parents.findUnique({ where: { id: 'p2' } });
+    assert.deepStrictEqual(p2.meta, ['pg', 'tier1'], 'postgres: JSONB array round-trip');
+    await parents.update({ where: { id: 'p2' }, data: { meta: { set: true } } });
+    const p2Bool = await parents.findUnique({ where: { id: 'p2' } });
+    assert.strictEqual(p2Bool.meta, true, 'postgres: JSONB { set } scalar round-trip');
 
     const nullFiltered = await parents.findMany({ where: { note: null } });
     assert.deepStrictEqual(nullFiltered.map((r) => r.id), ['p2'], 'postgres: where note equals null');
@@ -348,6 +357,28 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
     })));
     const concurrentRows = await parents.findMany({ where: { id: { in: concurrentIds } }, orderBy: { id: 'asc' } });
     assert.deepStrictEqual(concurrentRows.map((r) => r.id), concurrentIds, 'postgres: concurrent pooled transactions committed cleanly');
+
+    if (POSTGRES_URL && /^postgres(?:ql)?:\/\//i.test(POSTGRES_URL)) {
+      const parsedPg = new URL(POSTGRES_URL);
+      const qVal = (v) => `'${String(v).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+      const libpqParts = [
+        `host=${qVal(parsedPg.hostname || 'localhost')}`,
+        `port=${parsedPg.port || '5432'}`,
+        `dbname=${qVal(decodeURIComponent(parsedPg.pathname.replace(/^\//, '')) || 'postgres')}`,
+      ];
+      if (parsedPg.username) libpqParts.push(`user=${qVal(decodeURIComponent(parsedPg.username))}`);
+      if (parsedPg.password) libpqParts.push(`password=${qVal(decodeURIComponent(parsedPg.password))}`);
+      const sslmode = parsedPg.searchParams.get('sslmode');
+      if (sslmode) libpqParts.push(`sslmode=${qVal(sslmode)}`);
+      const libpqAdapter = createAn5Adapter({ connectionString: libpqParts.join(' ') });
+      try {
+        await libpqAdapter.$connect();
+        const ping = await libpqAdapter.$queryRawUnsafe('SELECT 1 AS ok');
+        assert.strictEqual(Number(ping[0]?.ok), 1, 'postgres: space-delimited libpq DSN connects cleanly');
+      } finally {
+        await libpqAdapter.$disconnect();
+      }
+    }
   } finally {
     try { await adapter._executeRaw(`DROP TABLE IF EXISTS ${qChild}`); } catch { }
     try { await adapter._executeRaw(`DROP TABLE IF EXISTS ${qParent}`); } catch { }
