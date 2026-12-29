@@ -396,6 +396,33 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
     assert.deepStrictEqual(clearedMany, { count: 1 }, 'postgres: updateMany to null count');
     assert.strictEqual((await parents.findUnique({ where: { id: 'p1' } })).note, null, 'postgres: updateMany set note to null');
 
+    const batchCreated = await parents.createManyAndReturn({
+      data: [
+        { id: 'p1', amount: '1.0000', occurred_at: '2026-06-15T07:30:00.000Z', note: 'dup', meta: { ok: false }, groupTag: 'batch', totalAmount: 5 },
+        { id: 'p_ret_1', amount: '7.2500', occurred_at: '2026-06-15T07:30:00.000Z', note: 'ret-1', meta: { ok: true }, groupTag: 'ret-grp', totalAmount: 15 },
+        { id: 'p_ret_2', amount: '8.7500', occurred_at: '2026-06-15T07:30:00.000Z', note: 'ret-2', meta: { ok: true }, groupTag: 'ret-grp', totalAmount: 25 },
+      ],
+      skipDuplicates: true,
+      omit: { groupTag: true },
+    });
+    assert.deepStrictEqual(batchCreated.map((r) => r.id).sort(), ['p_ret_1', 'p_ret_2'], 'postgres: createManyAndReturn skipDuplicates returned inserted rows');
+    assert.strictEqual('groupTag' in batchCreated[0], false, 'postgres: createManyAndReturn omit respected');
+    assert.deepStrictEqual(batchCreated[0].meta, { ok: true }, 'postgres: createManyAndReturn decoded JSONB');
+
+    const batchUpdated = await parents.updateManyAndReturn({
+      where: { groupTag: 'ret-grp' },
+      data: { groupTag: 'ret-done', totalAmount: 99 },
+      select: { id: true, groupTag: true, totalAmount: true },
+    });
+    assert.deepStrictEqual(
+      batchUpdated.sort((a, b) => a.id.localeCompare(b.id)),
+      [
+        { id: 'p_ret_1', groupTag: 'ret-done', totalAmount: 99 },
+        { id: 'p_ret_2', groupTag: 'ret-done', totalAmount: 99 },
+      ],
+      'postgres: updateManyAndReturn returned updated rows',
+    );
+
     // skipDuplicates: ignores unique violation (23505), propagates NOT NULL (23502)
     const dedup = await parents.createMany({
       data: [

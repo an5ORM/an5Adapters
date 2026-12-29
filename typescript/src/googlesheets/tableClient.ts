@@ -454,8 +454,11 @@ export class SheetsTableClient<T = any> {
     return result as T;
   }
 
-  async createMany(args: { data: Partial<T>[]; skipDuplicates?: boolean }): Promise<{ count: number }> {
-    if (args.data.length === 0) return { count: 0 };
+  private async executeCreateMany(args: {
+    data: Partial<T>[];
+    skipDuplicates?: boolean;
+  }): Promise<{ count: number; rows: Record<string, any>[] }> {
+    if (args.data.length === 0) return { count: 0, rows: [] };
 
     const splitRows = args.data.map(item => this.splitRelationWrites((item || {}) as Record<string, any>));
     const prepared: Record<string, any>[] = splitRows.map(entry => entry.scalarData);
@@ -489,7 +492,7 @@ export class SheetsTableClient<T = any> {
         });
         rowsToInsert = deduped;
         relationRowsToApply = dedupedRelations;
-        if (rowsToInsert.length === 0) return { count: 0 };
+        if (rowsToInsert.length === 0) return { count: 0, rows: [] };
       }
     }
 
@@ -514,7 +517,28 @@ export class SheetsTableClient<T = any> {
         await this.applyNestedRelationWrites(rowsToInsert[i]!, relWrites);
       }
     }
-    return { count: batchValues.length };
+    return {
+      count: batchValues.length,
+      rows: rowsToInsert.map(row => ({ ...row })),
+    };
+  }
+
+  async createMany(args: { data: Partial<T>[]; skipDuplicates?: boolean }): Promise<{ count: number }> {
+    const { count } = await this.executeCreateMany(args);
+    return { count };
+  }
+
+  async createManyAndReturn(args: {
+    data: Partial<T>[];
+    skipDuplicates?: boolean;
+    include?: any;
+    select?: any;
+    omit?: any;
+  }): Promise<T[]> {
+    normalizeOmitFields(args.omit, this.modelName, this.fields, args.select);
+    const { rows } = await this.executeCreateMany(args);
+    if (rows.length === 0) return [];
+    return (await this.finalizeRows(rows, args)) as T[];
   }
 
   async update(args: { where: any; data: Partial<T>; include?: any; select?: any; omit?: any }): Promise<T> {
@@ -543,17 +567,23 @@ export class SheetsTableClient<T = any> {
     return result as T;
   }
 
-  async updateMany(args: { where?: any; data: Partial<T> }): Promise<{ count: number }> {
+  private async executeUpdateMany(args: {
+    where?: any;
+    data: Partial<T>;
+  }): Promise<{ count: number; rows: Record<string, any>[] }> {
     const { headers, rows } = await this.readAllRows();
     const matching = await this.filterRows(rows, args.where);
-    if (matching.length === 0) return { count: 0 };
+    if (matching.length === 0) return { count: 0, rows: [] };
 
     const { scalarData } = this.splitRelationWrites((args.data || {}) as Record<string, any>);
     // Batch all writes into a single batchUpdate call
     const api = await this.adapter.getSheets();
     const spreadsheetId = this.adapter.config.spreadsheetId;
+    const cleanUpdatedRows: Record<string, any>[] = [];
     const valueRanges = matching.map(target => {
       const updated = applyScalarUpdateOperations(target, scalarData);
+      const { __row, ...cleanUpdated } = updated;
+      cleanUpdatedRows.push(cleanUpdated);
       return {
         range: `${this.escSheetName}!A${target.__row}`,
         values: [this.rowToValues(updated, headers)],
@@ -566,7 +596,30 @@ export class SheetsTableClient<T = any> {
         requestBody: { valueInputOption: 'RAW', data: valueRanges },
       })
     );
-    return { count: matching.length };
+    return { count: matching.length, rows: cleanUpdatedRows };
+  }
+
+  async updateMany(args: { where?: any; data: Partial<T> }): Promise<{ count: number }> {
+    const { count } = await this.executeUpdateMany(args);
+    return { count };
+  }
+
+  async updateManyAndReturn(args: {
+    where?: any;
+    data: Partial<T>;
+    include?: any;
+    select?: any;
+    omit?: any;
+  }): Promise<T[]> {
+    normalizeOmitFields(args.omit, this.modelName, this.fields, args.select);
+    const { scalarData, relationWrites } = this.splitRelationWrites((args.data || {}) as Record<string, any>);
+    if (Object.keys(relationWrites).length > 0) {
+      throw new Error('updateManyAndReturn does not support nested relation writes');
+    }
+    if (Object.keys(scalarData).length === 0) return [];
+    const { rows } = await this.executeUpdateMany(args);
+    if (rows.length === 0) return [];
+    return (await this.finalizeRows(rows, args)) as T[];
   }
 
   async delete(args: { where: any; include?: any; select?: any; omit?: any }): Promise<T> {

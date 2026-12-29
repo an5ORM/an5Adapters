@@ -123,6 +123,20 @@ def _is_find_args_dataclass(obj: Any) -> bool:
     return "where" in names and names.issubset({"where", "order_by", "cursor", "take", "skip", "distinct", "select", "omit", "include"})
 
 
+def _is_create_many_args_dataclass(obj: Any) -> bool:
+    if not is_dataclass(obj) or isinstance(obj, type):
+        return False
+    names = {f.name for f in dc_fields(obj)}
+    return "data" in names and names.issubset({"data", "skip_duplicates", "include", "select", "omit"})
+
+
+def _is_update_many_args_dataclass(obj: Any) -> bool:
+    if not is_dataclass(obj) or isinstance(obj, type):
+        return False
+    names = {f.name for f in dc_fields(obj)}
+    return "data" in names and "where" in names and names.issubset({"where", "data", "include", "select", "omit"})
+
+
 def _is_group_by_args_dataclass(obj: Any) -> bool:
     if not is_dataclass(obj) or isinstance(obj, type):
         return False
@@ -1148,10 +1162,28 @@ class AdapterTableClient(Generic[T]):
             return _omit_fields(created, omitted_cols)
         return created
 
-    def create_many(self, data: List[Any], skip_duplicates: bool = False) -> Dict:
-        if not data:
-            return {"count": 0}
+    def _finalize_rows(
+        self,
+        rows: List[Dict],
+        select=None,
+        include=None,
+        omitted_cols: Optional[List[str]] = None,
+    ) -> List[T]:
+        if not rows:
+            return []
+        relations = get_relations_for_model(self._model)
+        if include:
+            _resolve_includes(self._model, rows, include, self._adapter)
+        if select:
+            if _has_relation_select(select, relations):
+                _resolve_includes(self._model, rows, select, self._adapter)
+            preserve_keys = _collect_include_keys(include)
+            return [_project_fields(r, select, preserve_keys) for r in rows]
+        if omitted_cols:
+            return [_omit_fields(r, omitted_cols) for r in rows]
+        return rows
 
+    def _prepare_create_many_batch(self, data: List[Any]) -> Tuple[bool, List[Dict[str, Any]], List[str], bool]:
         id_field = self._resolve_id_field()
         id_name = id_field["name"] if id_field else None
         generates_id = bool(id_field and id_name and self._is_string_id_field(id_field))
@@ -1167,6 +1199,9 @@ class AdapterTableClient(Generic[T]):
                 row_data = {**row_data, id_name: str(uuid.uuid4())}
             prepared.append(row_data)
 
+        if not prepared:
+            return has_relation_writes, [], [], False
+
         first_cols = [k for k, v in prepared[0].items() if v is not None]
         first_col_set = set(first_cols)
         same_columns = all(
@@ -1174,6 +1209,20 @@ class AdapterTableClient(Generic[T]):
             and all(k in first_col_set for k, v in r.items() if v is not None)
             for r in prepared
         )
+        return has_relation_writes, prepared, first_cols, same_columns
+
+    def create_many(self, data: Any, skip_duplicates: bool = False) -> Dict:
+        if _is_create_many_args_dataclass(data):
+            args = data
+            data = args.data
+            if not skip_duplicates:
+                skip_duplicates = bool(getattr(args, "skip_duplicates", False))
+        if not data:
+            return {"count": 0}
+
+        has_relation_writes, prepared, first_cols, same_columns = self._prepare_create_many_batch(data)
+        if not prepared:
+            return {"count": 0}
 
         # Batch homogeneous inserts (including PG/SQLite `ON CONFLICT DO NOTHING`
         # so skipped duplicates inside a PostgreSQL transaction never cause 25P02).
@@ -1233,6 +1282,118 @@ class AdapterTableClient(Generic[T]):
                     if not skip_duplicates or not _is_duplicate_key_error(err, self._dialect):
                         raise
         return {"count": count}
+
+    def create_many_and_return(
+        self,
+        data: Any,
+        skip_duplicates: bool = False,
+        include=None,
+        select=None,
+        omit=None,
+    ) -> List[T]:
+        if _is_create_many_args_dataclass(data):
+            args = data
+            data = args.data
+            if not skip_duplicates:
+                skip_duplicates = bool(getattr(args, "skip_duplicates", False))
+            if include is None:
+                include = getattr(args, "include", None)
+            if select is None:
+                select = getattr(args, "select", None)
+            if omit is None:
+                omit = getattr(args, "omit", None)
+
+        select = _resolve_select(self._model, select)
+        omitted_cols = normalize_omit_fields(omit, self._model, select)
+        include = _resolve_include(self._model, include)
+        if not data:
+            return []
+
+        has_relation_writes, prepared, first_cols, same_columns = self._prepare_create_many_batch(data)
+        if not prepared:
+            return []
+
+        supports_batch_returning = (
+            not has_relation_writes
+            and bool(first_cols)
+            and same_columns
+            and (
+                self._dialect in (DIALECT_POSTGRES, DIALECT_SQLITE)
+                or (self._dialect == DIALECT_MSSQL and not skip_duplicates)
+            )
+        )
+
+        created_rows: List[Dict[str, Any]] = []
+        fallback_offset = 0
+
+        if supports_batch_returning:
+            max_batch_rows = max(1, min(1000, 900 // len(first_cols)))
+            ph = "%s" if self._dialect == DIALECT_POSTGRES else "?"
+            single_row_ph = "(" + ", ".join([ph] * len(first_cols)) + ")"
+            col_list = ", ".join(_quote(c, self._dialect) for c in first_cols)
+            output_prefix = " OUTPUT INSERTED.*" if self._dialect == DIALECT_MSSQL else ""
+            returning_suffix = (
+                (" ON CONFLICT DO NOTHING" if skip_duplicates else "") + " RETURNING *"
+                if self._dialect in (DIALECT_POSTGRES, DIALECT_SQLITE)
+                else ""
+            )
+
+            for offset in range(0, len(prepared), max_batch_rows):
+                chunk = prepared[offset : offset + max_batch_rows]
+                values: List[Any] = []
+                for row in chunk:
+                    encoded = self._encode_vector_fields(row)
+                    for col in first_cols:
+                        values.append(encoded[col])
+                sql = (
+                    f"INSERT INTO {self._table_sql} ({col_list}){output_prefix} VALUES "
+                    + ", ".join([single_row_ph] * len(chunk))
+                    + returning_suffix
+                )
+                try:
+                    raw_rows = self._decode_vector_fields(self._adapter.exec(sql, values))
+                    created_rows.extend(raw_rows)
+                    fallback_offset = offset + len(chunk)
+                except Exception as err:
+                    if self._dialect == DIALECT_MSSQL and "output clause without an into clause" in str(err).lower():
+                        fallback_offset = offset
+                        break
+                    raise
+
+        if fallback_offset < len(prepared):
+            use_pg_savepoint = (
+                self._dialect == DIALECT_POSTGRES
+                and bool(skip_duplicates)
+                and _in_transaction(self._adapter)
+            )
+            for raw_row, prepared_row in zip(data[fallback_offset:], prepared[fallback_offset:]):
+                target = raw_row if has_relation_writes else prepared_row
+                if use_pg_savepoint:
+                    self._adapter.execute("SAVEPOINT an5_skip_dup")
+                    try:
+                        created = self.create(target)
+                        self._adapter.execute("RELEASE SAVEPOINT an5_skip_dup")
+                        if created is not None:
+                            created_rows.append(created)
+                    except Exception as err:
+                        if not _is_duplicate_key_error(err, self._dialect):
+                            try:
+                                self._adapter.execute("ROLLBACK TO SAVEPOINT an5_skip_dup")
+                            except Exception:
+                                pass
+                            raise
+                        self._adapter.execute("ROLLBACK TO SAVEPOINT an5_skip_dup")
+                        self._adapter.execute("RELEASE SAVEPOINT an5_skip_dup")
+                else:
+                    try:
+                        created = self.create(target)
+                        if created is not None:
+                            created_rows.append(created)
+                    except Exception as err:
+                        if not skip_duplicates or not _is_duplicate_key_error(err, self._dialect):
+                            raise
+
+        return self._finalize_rows(created_rows, select=select, include=include, omitted_cols=omitted_cols)
 
     def update(self, where: Any, data: Any, include=None, select=None, omit=None) -> Optional[T]:
         select = _resolve_select(self._model, select)
@@ -1330,7 +1491,66 @@ class AdapterTableClient(Generic[T]):
             return _omit_fields(updated, omitted_cols)
         return updated
 
-    def update_many(self, where: Optional[Any], data: Any) -> Dict:
+    def _refetch_rows_after_update_many(
+        self,
+        existing_rows: List[Dict[str, Any]],
+        raw_scalar_data: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        id_field = self._resolve_id_field()
+        id_name = id_field.get("name") if id_field else None
+        has_primary_id = bool(
+            id_name
+            and (id_field.get("isId") is True or id_name == "id")
+            and all(r.get(id_name) is not None for r in existing_rows)
+        )
+        if has_primary_id and id_name:
+            post_ids: List[Any] = []
+            for row in existing_rows:
+                if id_name in raw_scalar_data:
+                    resolved, next_id = _resolve_post_update_scalar(row.get(id_name), raw_scalar_data[id_name])
+                    if resolved:
+                        post_ids.append(next_id)
+                else:
+                    post_ids.append(row[id_name])
+            if len(post_ids) == len(existing_rows) and post_ids:
+                fetched_by_id: Dict[Any, Dict[str, Any]] = {}
+                for idx in range(0, len(post_ids), 500):
+                    chunk = post_ids[idx : idx + 500]
+                    for row in self.find_many(where={id_name: {"in": chunk}}):
+                        fetched_by_id[row[id_name]] = row
+                return [fetched_by_id[pk] for pk in post_ids if pk in fetched_by_id]
+
+        relations = get_relations_for_model(self._model)
+        skip_cols = set(self._json_fields) | set(self._vector_fields) | set(relations.keys())
+        row_filters: List[Dict[str, Any]] = []
+        for row in existing_rows:
+            fallback_where: Dict[str, Any] = {}
+            for col, prev_val in row.items():
+                if col in skip_cols or isinstance(prev_val, (list, dict, bytes, bytearray, memoryview)):
+                    continue
+                if col in raw_scalar_data:
+                    resolved, post_val = _resolve_post_update_scalar(prev_val, raw_scalar_data[col])
+                    if resolved and not isinstance(post_val, (list, dict, bytes, bytearray, memoryview)):
+                        fallback_where[col] = post_val
+                else:
+                    fallback_where[col] = prev_val
+            if fallback_where:
+                row_filters.append(fallback_where)
+        if not row_filters:
+            return []
+        results: List[Dict[str, Any]] = []
+        for idx in range(0, len(row_filters), 50):
+            chunk = row_filters[idx : idx + 50]
+            where_chunk = chunk[0] if len(chunk) == 1 else {"OR": chunk}
+            results.extend(self.find_many(where=where_chunk))
+        return results
+
+    def update_many(self, where: Optional[Any] = None, data: Any = None) -> Dict:
+        if _is_update_many_args_dataclass(where):
+            args = where
+            where = args.where
+            if data is None:
+                data = args.data
         params: Dict = {}
         where_sql = _parse_where(self._model, where, params, self._dialect, "w_")
         data = _normalize_write_data(self._model, data)
@@ -1349,6 +1569,71 @@ class AdapterTableClient(Generic[T]):
             query += f" WHERE {where_sql}"
         count = self._adapter.execute(query, all_values)
         return {"count": count}
+
+    def update_many_and_return(
+        self,
+        where: Optional[Any] = None,
+        data: Any = None,
+        include=None,
+        select=None,
+        omit=None,
+    ) -> List[T]:
+        if _is_update_many_args_dataclass(where):
+            args = where
+            where = args.where
+            if data is None:
+                data = args.data
+            if include is None:
+                include = getattr(args, "include", None)
+            if select is None:
+                select = getattr(args, "select", None)
+            if omit is None:
+                omit = getattr(args, "omit", None)
+
+        select = _resolve_select(self._model, select)
+        omitted_cols = normalize_omit_fields(omit, self._model, select)
+        include = _resolve_include(self._model, include)
+
+        norm_data = _normalize_write_data(self._model, data or {})
+        scalar_data, rel_writes = _split_relation_writes(self._model, norm_data)
+        if rel_writes:
+            raise ValueError("update_many_and_return does not support nested relation writes")
+
+        raw_scalar_data = dict(scalar_data)
+        encoded = self._encode_vector_fields(scalar_data, unwrap_set=True)
+        params: Dict = {}
+        where_sql = _parse_where(self._model, where, params, self._dialect, "w_")
+        set_parts: List[str] = []
+        set_values: List = []
+        for col, val in encoded.items():
+            _append_update_set(set_parts, set_values, col, val, self._dialect)
+        if not set_parts:
+            return []
+
+        all_values = set_values + list(params.values())
+        set_clause = ", ".join(set_parts)
+        where_clause = f" WHERE {where_sql}" if where_sql else ""
+
+        if self._dialect in (DIALECT_POSTGRES, DIALECT_SQLITE):
+            query = f"UPDATE {self._table_sql} SET {set_clause}{where_clause} RETURNING *"
+            rows = self._decode_vector_fields(self._adapter.exec(query, all_values))
+            return self._finalize_rows(rows, select=select, include=include, omitted_cols=omitted_cols)
+
+        if self._dialect == DIALECT_MSSQL:
+            mssql_query = f"UPDATE {self._table_sql} SET {set_clause} OUTPUT INSERTED.*{where_clause}"
+            try:
+                rows = self._decode_vector_fields(self._adapter.exec(mssql_query, all_values))
+                return self._finalize_rows(rows, select=select, include=include, omitted_cols=omitted_cols)
+            except Exception as err:
+                if "output clause without an into clause" not in str(err).lower():
+                    raise
+
+        existing_rows = self.find_many(where=where)
+        if not existing_rows:
+            return []
+        self._adapter.execute(f"UPDATE {self._table_sql} SET {set_clause}{where_clause}", all_values)
+        updated_rows = self._refetch_rows_after_update_many(existing_rows, raw_scalar_data)
+        return self._finalize_rows(updated_rows, select=select, include=include, omitted_cols=omitted_cols)
 
     def delete(self, where: Dict, include=None, select=None, omit=None) -> Optional[T]:
         params: Dict = {}
@@ -1929,11 +2214,17 @@ class ViewClient:
     def create_many(self, *args, **kwargs):
         raise PermissionError(f"View '{self.view_name}' is read-only. Mutation operations (create_many) are not allowed.")
 
+    def create_many_and_return(self, *args, **kwargs):
+        raise PermissionError(f"View '{self.view_name}' is read-only. Mutation operations (create_many_and_return) are not allowed.")
+
     def update(self, *args, **kwargs):
         raise PermissionError(f"View '{self.view_name}' is read-only. Mutation operations (update) are not allowed.")
 
     def update_many(self, *args, **kwargs):
         raise PermissionError(f"View '{self.view_name}' is read-only. Mutation operations (update_many) are not allowed.")
+
+    def update_many_and_return(self, *args, **kwargs):
+        raise PermissionError(f"View '{self.view_name}' is read-only. Mutation operations (update_many_and_return) are not allowed.")
 
     def delete(self, *args, **kwargs):
         raise PermissionError(f"View '{self.view_name}' is read-only. Mutation operations (delete) are not allowed.")

@@ -1821,6 +1821,111 @@ nodeTest('SheetsTableClient expands headers, computes typed aggregate(), bounds 
     assert.deepEqual(sheetBwd.map((r) => r.id), ['b', 'c']);
     assert.deepEqual(await sheetCursorClient.findMany({ cursor: { id: 'nope' }, take: 2 }), []);
     await assert.rejects(() => sheetCursorClient.findMany({ cursor: {} }), /non-empty filter/);
+
+    // 10. createManyAndReturn & updateManyAndReturn across SQLite & Google Sheets
+    const createdBatch = await sqliteDb.table('items').createManyAndReturn({
+      data: [
+        { id: '1', grp: 'dup', rank: 99, tag: 'skip' },
+        { id: '6', grp: 'c', rank: 40, tag: 'created6' },
+        { id: '7', grp: 'c', rank: 50, tag: 'created7' },
+      ],
+      skipDuplicates: true,
+      omit: { tag: true },
+    });
+    assert.deepEqual(createdBatch, [
+      { id: '6', grp: 'c', rank: 40 },
+      { id: '7', grp: 'c', rank: 50 },
+    ]);
+
+    const updatedBatch = await sqliteDb.table('items').updateManyAndReturn({
+      where: { grp: 'c' },
+      data: { grp: 'c-updated' },
+      select: { id: true, grp: true, rank: true },
+    });
+    assert.deepEqual(updatedBatch, [
+      { id: '6', grp: 'c-updated', rank: 40 },
+      { id: '7', grp: 'c-updated', rank: 50 },
+    ]);
+    assert.deepEqual(await sqliteDb.table('items').createManyAndReturn({ data: [] }), []);
+    assert.deepEqual(
+      await sqliteDb.table('items').updateManyAndReturn({ where: { id: 'missing' }, data: { rank: 1 } }),
+      [],
+    );
+    await assert.rejects(
+      () => sqliteDb.table('items').createManyAndReturn({ data: [{ id: '8' }], select: { id: true }, omit: { tag: true } }),
+      /Cannot use both select and omit/,
+    );
+
+    const sheetBatchRows = [
+      ['id', 'email', 'secret'],
+    ];
+    let sheetBatchUpdateCalls = 0;
+    const sheetBatchClient = new SheetsTableClient({
+      config: { spreadsheetId: 'batch-sheet' },
+      invalidateCache: () => {},
+      getSheetMeta: async (name) => (name === 'BatchSheet' ? { sheetId: 1, title: 'BatchSheet', rowCount: sheetBatchRows.length } : null),
+      getSheets: async () => ({
+        spreadsheets: {
+          values: {
+            get: async () => ({ data: { values: sheetBatchRows } }),
+            update: async () => ({}),
+            batchUpdate: async ({ requestBody }) => {
+              sheetBatchUpdateCalls++;
+              for (const entry of requestBody.data) {
+                const match = /!A(\d+)$/.exec(entry.range);
+                if (match) {
+                  sheetBatchRows[Number(match[1]) - 1] = entry.values[0];
+                }
+              }
+              return {};
+            },
+          },
+        },
+      }),
+      readRange: async () => sheetBatchRows,
+      appendRange: async (_range, values) => {
+        for (const v of values) sheetBatchRows.push(v);
+      },
+      writeRange: async (_range, values) => {
+        if (sheetBatchRows.length === 0) sheetBatchRows.push(values[0]);
+      },
+    }, 'BatchSheet');
+
+    const { setAdapterMetadata } = require('../dist/index.js');
+    setAdapterMetadata({
+      modelFields: {
+        BatchSheet: {
+          id: { ts: 'string', sql: 'TEXT', isId: true },
+          email: { ts: 'string', sql: 'TEXT' },
+          secret: { ts: 'string', sql: 'TEXT' },
+        },
+      },
+    });
+    try {
+      const sheetCreated = await sheetBatchClient.createManyAndReturn({
+        data: [
+          { id: 's1', email: 'a@example.com', secret: 'sa' },
+          { id: 's2', email: 'b@example.com', secret: 'sb' },
+          { id: 's1', email: 'dup@example.com', secret: 'dup' },
+        ],
+        skipDuplicates: true,
+        omit: { secret: true },
+      });
+      assert.deepEqual(sheetCreated, [
+        { id: 's1', email: 'a@example.com' },
+        { id: 's2', email: 'b@example.com' },
+      ]);
+
+      const sheetUpdated = await sheetBatchClient.updateManyAndReturn({
+        where: { id: 's2' },
+        data: { email: 'b2@example.com' },
+        select: ['id', 'email'],
+      });
+      assert.equal(sheetBatchUpdateCalls, 1);
+      assert.deepEqual(sheetUpdated, [{ id: 's2', email: 'b2@example.com' }]);
+    } finally {
+      setAdapterMetadata({});
+    }
   } finally {
     await sqliteDb.$disconnect();
   }

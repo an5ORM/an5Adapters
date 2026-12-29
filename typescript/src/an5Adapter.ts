@@ -876,12 +876,20 @@ export class ViewClient<T = any> {
     throw new Error(`View '${this.viewName}' is read-only. Mutation operations (createMany) are not allowed.`);
   }
 
+  async createManyAndReturn(): Promise<never> {
+    throw new Error(`View '${this.viewName}' is read-only. Mutation operations (createManyAndReturn) are not allowed.`);
+  }
+
   async update(): Promise<never> {
     throw new Error(`View '${this.viewName}' is read-only. Mutation operations (update) are not allowed.`);
   }
 
   async updateMany(): Promise<never> {
     throw new Error(`View '${this.viewName}' is read-only. Mutation operations (updateMany) are not allowed.`);
+  }
+
+  async updateManyAndReturn(): Promise<never> {
+    throw new Error(`View '${this.viewName}' is read-only. Mutation operations (updateManyAndReturn) are not allowed.`);
   }
 
   async delete(): Promise<never> {
@@ -1337,6 +1345,67 @@ export class AdapterTableClient<T = any> {
     return Number(rows[0]?.cnt ?? rows[0]?.CNT ?? 0);
   }
 
+  private async finalizeMutationRows(
+    rows: any[],
+    args: { include?: any; select?: any },
+    omittedCols: string[],
+  ): Promise<T[]> {
+    if (rows.length === 0) return [];
+    if (args.include) {
+      await resolveIncludes(this.modelName, rows, args.include, this.adapter);
+    }
+    if (args.select) {
+      if (!Array.isArray(args.select)) {
+        await resolveIncludes(this.modelName, rows, args.select, this.adapter);
+      }
+      const preserveKeys = collectIncludeKeys(args.include);
+      return rows.map((row) => projectFields(row, args.select, preserveKeys)) as T[];
+    }
+    if (omittedCols.length > 0) {
+      return rows.map((row) => omitFields(row, omittedCols)) as T[];
+    }
+    return rows as T[];
+  }
+
+  private prepareCreateManyBatch(data: Partial<T>[]): {
+    hasRelationWrites: boolean;
+    preparedRows: Record<string, any>[];
+    firstCols: string[];
+    sameColumns: boolean;
+  } {
+    const modelRelations = getRelationsForModel(this.modelName);
+    const fields = getFieldsForModel(this.modelName);
+    const idFieldName = resolveIdField(fields);
+    const generatesId = isAutoStringIdField(fields, idFieldName);
+
+    let hasRelationWrites = false;
+    const preparedRows = data.map((row) => {
+      const copy: Record<string, any> = { ...(row as any) };
+      for (const key of Object.keys(copy)) {
+        const val = copy[key];
+        if (modelRelations[key] && typeof val === 'object' && val !== null && !(val instanceof Date)) {
+          hasRelationWrites = true;
+          break;
+        }
+      }
+      if (!hasRelationWrites && idFieldName && generatesId && !copy[idFieldName]) {
+        copy[idFieldName] = generateUUID();
+      }
+      return copy;
+    });
+
+    const firstRow = preparedRows[0];
+    if (firstRow === undefined) {
+      return { hasRelationWrites, preparedRows, firstCols: [], sameColumns: false };
+    }
+    const firstCols = Object.keys(firstRow).filter(k => firstRow[k] !== undefined);
+    const sameColumns = preparedRows.every(row => {
+      const cols = Object.keys(row).filter(k => row[k] !== undefined);
+      return cols.length === firstCols.length && firstCols.every(col => cols.includes(col));
+    });
+    return { hasRelationWrites, preparedRows, firstCols, sameColumns };
+  }
+
   async create(args: { data: Partial<T> | any; include?: any; select?: any; omit?: any }): Promise<T> {
     const fields = getFieldsForModel(this.modelName);
     const omittedCols = normalizeOmitFields(args.omit, this.modelName, fields, args.select);
@@ -1444,53 +1513,15 @@ export class AdapterTableClient<T = any> {
       }
     }
 
-    if (args.include) {
-      await resolveIncludes(this.modelName, [createdRecord], args.include, this.adapter);
-    }
-    if (args.select) {
-      if (!Array.isArray(args.select)) {
-        await resolveIncludes(this.modelName, [createdRecord], args.select, this.adapter);
-      }
-      return projectFields(createdRecord, args.select, collectIncludeKeys(args.include));
-    }
-    if (omittedCols.length > 0) {
-      return omitFields(createdRecord, omittedCols) as T;
-    }
-
-    return createdRecord as T;
+    const [finalized] = await this.finalizeMutationRows([createdRecord], args, omittedCols);
+    return finalized as T;
   }
 
   async createMany(args: { data: Partial<T>[]; skipDuplicates?: boolean }): Promise<{ count: number }> {
     if (args.data.length === 0) return { count: 0 };
 
-    const modelRelations = getRelationsForModel(this.modelName);
-    const fields = getFieldsForModel(this.modelName);
-    const idFieldName = resolveIdField(fields);
-    const generatesId = isAutoStringIdField(fields, idFieldName);
-
-    let hasRelationWrites = false;
-    const preparedRows = args.data.map((row) => {
-      const copy: Record<string, any> = { ...(row as any) };
-      for (const key of Object.keys(copy)) {
-        const val = copy[key];
-        if (modelRelations[key] && typeof val === 'object' && val !== null && !(val instanceof Date)) {
-          hasRelationWrites = true;
-          break;
-        }
-      }
-      if (!hasRelationWrites && idFieldName && generatesId && !copy[idFieldName]) {
-        copy[idFieldName] = generateUUID();
-      }
-      return copy;
-    });
-
-    const firstRow = preparedRows[0];
-    if (firstRow === undefined) return { count: 0 };
-    const firstCols = Object.keys(firstRow).filter(k => firstRow[k] !== undefined);
-    const sameColumns = preparedRows.every(row => {
-      const cols = Object.keys(row).filter(k => row[k] !== undefined);
-      return cols.length === firstCols.length && firstCols.every(col => cols.includes(col));
-    });
+    const { hasRelationWrites, preparedRows, firstCols, sameColumns } = this.prepareCreateManyBatch(args.data);
+    if (preparedRows.length === 0) return { count: 0 };
 
     const hasExecuteRaw = typeof (this.adapter as any)._executeRaw === 'function';
     const supportsConflictDoNothing = hasExecuteRaw && (this.dialect === 'postgres' || this.dialect === 'sqlite');
@@ -1550,6 +1581,105 @@ export class AdapterTableClient<T = any> {
       }
     }
     return { count };
+  }
+
+  async createManyAndReturn(args: {
+    data: Partial<T>[];
+    skipDuplicates?: boolean;
+    include?: any;
+    select?: any;
+    omit?: any;
+  }): Promise<T[]> {
+    const fields = getFieldsForModel(this.modelName);
+    const omittedCols = normalizeOmitFields(args.omit, this.modelName, fields, args.select);
+    if (args.data.length === 0) return [];
+
+    const { hasRelationWrites, preparedRows, firstCols, sameColumns } = this.prepareCreateManyBatch(args.data);
+    if (preparedRows.length === 0) return [];
+
+    const hasExecuteRaw = typeof (this.adapter as any)._executeRaw === 'function';
+    const supportsBatchReturning =
+      !hasRelationWrites
+      && firstCols.length > 0
+      && sameColumns
+      && hasExecuteRaw
+      && (
+        this.dialect === 'postgres'
+        || this.dialect === 'sqlite'
+        || (this.dialect === 'mssql' && !args.skipDuplicates)
+      );
+
+    let createdRows: any[] = [];
+    let fallbackOffset = 0;
+
+    if (supportsBatchReturning) {
+      const maxBatchRows = Math.max(1, Math.floor(900 / firstCols.length));
+      const quotedCols = firstCols.map(c => quote(c, this.dialect)).join(', ');
+      const outputPrefix = this.dialect === 'mssql' ? ' OUTPUT INSERTED.*' : '';
+      const returningSuffix = (this.dialect === 'postgres' || this.dialect === 'sqlite')
+        ? `${args.skipDuplicates ? ' ON CONFLICT DO NOTHING' : ''} RETURNING *`
+        : '';
+
+      for (let offset = 0; offset < preparedRows.length; offset += maxBatchRows) {
+        const chunk = preparedRows.slice(offset, offset + maxBatchRows);
+        const params: Record<string, any> = {};
+        const rowPlaceholders: string[] = [];
+
+        for (let r = 0; r < chunk.length; r++) {
+          const encoded = this.encodeVectorFields(chunk[r]!);
+          const vals = firstCols.map(col => {
+            const p = bindParam(params, `r${r}_${sanitizeParamName(col)}`, encoded[col] ?? null);
+            return `@${p}`;
+          });
+          rowPlaceholders.push(`(${vals.join(', ')})`);
+        }
+
+        const query = `INSERT INTO ${this.tableName} (${quotedCols})${outputPrefix} VALUES ${rowPlaceholders.join(', ')}${returningSuffix}`;
+        try {
+          const rows = this.decodeVectorFields(await this.doExec<any>(query, params));
+          createdRows.push(...rows);
+          fallbackOffset = offset + chunk.length;
+        } catch (err: any) {
+          if (this.dialect === 'mssql' && /OUTPUT clause without an INTO clause/i.test(String(err?.message || ''))) {
+            fallbackOffset = offset;
+            break;
+          }
+          throw err;
+        }
+      }
+    }
+
+    if (fallbackOffset < preparedRows.length) {
+      const usePostgresSavepoint =
+        this.dialect === 'postgres' && args.skipDuplicates === true && this.adapter instanceof An5AdapterTx;
+      for (let i = fallbackOffset; i < preparedRows.length; i++) {
+        const row = preparedRows[i]!;
+        if (usePostgresSavepoint) {
+          await this.doExecuteRaw('SAVEPOINT an5_skip_dup');
+          try {
+            const created = await this.create({ data: row });
+            await this.doExecuteRaw('RELEASE SAVEPOINT an5_skip_dup');
+            if (created) createdRows.push(created);
+          } catch (e) {
+            if (!isDuplicateKeyError(e, this.dialect)) {
+              await this.doExecuteRaw('ROLLBACK TO SAVEPOINT an5_skip_dup').catch(() => undefined);
+              throw e;
+            }
+            await this.doExecuteRaw('ROLLBACK TO SAVEPOINT an5_skip_dup');
+            await this.doExecuteRaw('RELEASE SAVEPOINT an5_skip_dup');
+          }
+        } else {
+          try {
+            const created = await this.create({ data: row });
+            if (created) createdRows.push(created);
+          } catch (e) {
+            if (!args.skipDuplicates || !isDuplicateKeyError(e, this.dialect)) throw e;
+          }
+        }
+      }
+    }
+
+    return this.finalizeMutationRows(createdRows, args, omittedCols);
   }
 
   async update(args: { where: any; data: Partial<T> | any; include?: any; select?: any; omit?: any }): Promise<T> {
@@ -1677,20 +1807,82 @@ export class AdapterTableClient<T = any> {
       }
     }
 
-    if (args.include) {
-      await resolveIncludes(this.modelName, [updatedRecord], args.include, this.adapter);
-    }
-    if (args.select) {
-      if (!Array.isArray(args.select)) {
-        await resolveIncludes(this.modelName, [updatedRecord], args.select, this.adapter);
+    const [finalized] = await this.finalizeMutationRows([updatedRecord], args, omittedCols);
+    return finalized as T;
+  }
+
+  private buildPostUpdateRowFilter(
+    row: Record<string, any>,
+    rawData: Record<string, any>,
+    fields: Record<string, any>,
+    modelRelations: Record<string, any>,
+  ): Record<string, any> {
+    const filter: Record<string, any> = {};
+    for (const [col, prevVal] of Object.entries(row)) {
+      if (prevVal === undefined || modelRelations[col]) continue;
+      if (isJsonFieldDef(fields[col]) || isVectorField(fields[col])) continue;
+      if (Buffer.isBuffer(prevVal) || prevVal instanceof Uint8Array || Array.isArray(prevVal)) continue;
+      if (typeof prevVal === 'object' && prevVal !== null && !(prevVal instanceof Date)) continue;
+      if (rawData[col] !== undefined) {
+        const postVal = resolvePostUpdateScalar(prevVal, rawData[col]);
+        if (postVal.resolved && postVal.value !== undefined && !Array.isArray(postVal.value)
+          && !Buffer.isBuffer(postVal.value) && !(postVal.value instanceof Uint8Array)
+          && !(typeof postVal.value === 'object' && postVal.value !== null && !(postVal.value instanceof Date))) {
+          filter[col] = postVal.value;
+        }
+      } else {
+        filter[col] = prevVal;
       }
-      return projectFields(updatedRecord, args.select, collectIncludeKeys(args.include));
     }
-    if (omittedCols.length > 0) {
-      return omitFields(updatedRecord, omittedCols) as T;
+    return filter;
+  }
+
+  private async refetchRowsAfterUpdateMany(
+    existingRows: Record<string, any>[],
+    rawData: Record<string, any>,
+    fields: Record<string, any>,
+    modelRelations: Record<string, any>,
+  ): Promise<any[]> {
+    const idFieldName = resolveIdField(fields);
+    const hasPrimaryId = Boolean(
+      idFieldName
+      && (fields[idFieldName]?.isId === true || idFieldName === 'id')
+      && existingRows.every(r => r[idFieldName] !== undefined && r[idFieldName] !== null),
+    );
+    if (hasPrimaryId && idFieldName) {
+      const postIds: any[] = [];
+      for (const row of existingRows) {
+        if (rawData[idFieldName] !== undefined) {
+          const postId = resolvePostUpdateScalar(row[idFieldName], rawData[idFieldName]);
+          if (postId.resolved && postId.value !== undefined) postIds.push(postId.value);
+        } else {
+          postIds.push(row[idFieldName]);
+        }
+      }
+      if (postIds.length === existingRows.length && postIds.length > 0) {
+        const fetchedById = new Map<any, any>();
+        for (let i = 0; i < postIds.length; i += 500) {
+          const chunk = postIds.slice(i, i + 500);
+          const batch = await this.findMany({ where: { [idFieldName]: { in: chunk } } });
+          for (const row of batch as Record<string, any>[]) {
+            fetchedById.set(row[idFieldName], row);
+          }
+        }
+        return postIds.map(id => fetchedById.get(id)).filter((r): r is any => Boolean(r));
+      }
     }
 
-    return updatedRecord as T;
+    const rowFilters = existingRows
+      .map(row => this.buildPostUpdateRowFilter(row, rawData, fields, modelRelations))
+      .filter(f => Object.keys(f).length > 0);
+    if (rowFilters.length === 0) return [];
+    const results: any[] = [];
+    for (let i = 0; i < rowFilters.length; i += 50) {
+      const chunk = rowFilters.slice(i, i + 50);
+      const batch = await this.findMany({ where: chunk.length === 1 ? chunk[0] : { OR: chunk } });
+      results.push(...batch);
+    }
+    return results;
   }
 
   async updateMany(args: { where?: any; data: Partial<T> }): Promise<{ count: number }> {
@@ -1709,6 +1901,59 @@ export class AdapterTableClient<T = any> {
     const query = `UPDATE ${this.tableName} SET ${sets.join(', ')}${whereSql ? ` WHERE ${whereSql}` : ''}`;
     const count = await this.doExecuteRaw(query, params);
     return { count };
+  }
+
+  async updateManyAndReturn(args: {
+    where?: any;
+    data: Partial<T> | any;
+    include?: any;
+    select?: any;
+    omit?: any;
+  }): Promise<T[]> {
+    const fields = getFieldsForModel(this.modelName);
+    const omittedCols = normalizeOmitFields(args.omit, this.modelName, fields, args.select);
+    const modelRelations = getRelationsForModel(this.modelName);
+    const rawData: Record<string, any> = { ...(args.data || {}) };
+    for (const key of Object.keys(rawData)) {
+      if (modelRelations[key] && typeof rawData[key] === 'object' && rawData[key] !== null && !(rawData[key] instanceof Date)) {
+        throw new Error('updateManyAndReturn does not support nested relation writes');
+      }
+    }
+
+    const params: Record<string, any> = {};
+    const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, 'w_', this.whereContext());
+    const data = this.encodeVectorFields(rawData, true);
+    const setCols = Object.keys(rawData).filter(k => rawData[k] !== undefined);
+    const sets: string[] = [];
+    for (const col of setCols) {
+      appendUpdateSet(sets, params, col, data[col], this.dialect);
+    }
+    if (sets.length === 0) return [];
+
+    if (this.dialect === 'postgres' || this.dialect === 'sqlite') {
+      const query = `UPDATE ${this.tableName} SET ${sets.join(', ')}${whereSql ? ` WHERE ${whereSql}` : ''} RETURNING *`;
+      const rows = this.decodeVectorFields(await this.doExec<any>(query, params));
+      return this.finalizeMutationRows(rows, args, omittedCols);
+    }
+
+    if (this.dialect === 'mssql') {
+      const mssqlQuery = `UPDATE ${this.tableName} SET ${sets.join(', ')} OUTPUT INSERTED.*${whereSql ? ` WHERE ${whereSql}` : ''}`;
+      try {
+        const rows = this.decodeVectorFields(await this.doExec<any>(mssqlQuery, params));
+        return this.finalizeMutationRows(rows, args, omittedCols);
+      } catch (err: any) {
+        if (!/OUTPUT clause without an INTO clause/i.test(String(err?.message || ''))) {
+          throw err;
+        }
+      }
+    }
+
+    const existingRows = (await this.findMany({ where: args.where })) as Record<string, any>[];
+    if (existingRows.length === 0) return [];
+    const execQuery = `UPDATE ${this.tableName} SET ${sets.join(', ')}${whereSql ? ` WHERE ${whereSql}` : ''}`;
+    await this.doExecuteRaw(execQuery, params);
+    const updatedRows = await this.refetchRowsAfterUpdateMany(existingRows, rawData, fields, modelRelations);
+    return this.finalizeMutationRows(updatedRows, args, omittedCols);
   }
 
   async delete(args: { where: any; include?: any; select?: any; omit?: any }): Promise<T> {

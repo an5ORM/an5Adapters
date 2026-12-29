@@ -1,5 +1,5 @@
 """Execute the shared query contract against SQLite through the SQL builder."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import sqlite3
@@ -138,6 +138,24 @@ class UserFindFirstArgs:
 class UserFindUniqueArgs:
     where: Optional[UserWhereInput] = None
     select: Optional[Any] = None
+    include: Optional[Any] = None
+
+
+@dataclass
+class UserCreateManyAndReturnArgs:
+    data: List[Any] = field(default_factory=list)
+    skip_duplicates: bool = False
+    select: Optional[Any] = None
+    omit: Optional[Union[UserOmit, Dict[str, Any]]] = None
+    include: Optional[Any] = None
+
+
+@dataclass
+class UserUpdateManyAndReturnArgs:
+    where: Optional[UserWhereInput] = None
+    data: Optional[Any] = None
+    select: Optional[Any] = None
+    omit: Optional[Union[UserOmit, Dict[str, Any]]] = None
     include: Optional[Any] = None
 
 
@@ -897,6 +915,47 @@ class QuerySemantics(unittest.TestCase):
                 db.user.find_many(cursor={"bogus_col": "x"})
             with self.assertRaises(ValueError):
                 db.user.find_many(cursor={"id": "u1"}, skip=-1)
+
+            # create_many_and_return & update_many_and_return (dataclass, skip_duplicates, omit/select, view guard)
+            created_many = db.user.create_many_and_return(
+                UserCreateManyAndReturnArgs(
+                    data=[
+                        {"id": "u1", "email": "dup@example.com", "is_active": True, "score": 10},
+                        UserCreateInput(id="u5", email="eve@example.com", is_active=False, score=55, created_at="2026-01-05"),
+                        UserCreateInput(id="u6", email="frank@example.com", is_active=False, score=65, created_at="2026-01-06"),
+                    ],
+                    skip_duplicates=True,
+                    omit=UserOmit(is_active=True),
+                )
+            )
+            self.assertEqual([r["id"] for r in created_many], ["u5", "u6"])
+            self.assertNotIn("isActive", created_many[0])
+
+            updated_many = db.user.update_many_and_return(
+                UserUpdateManyAndReturnArgs(
+                    where=UserWhereInput(is_active=False),
+                    data=UserUpdateInput(is_active=True, score=77),
+                    select=["id", "is_active", "score"],
+                )
+            )
+            self.assertEqual(
+                sorted(updated_many, key=lambda r: r["id"]),
+                [
+                    {"id": "u4", "isActive": True, "score": 77},
+                    {"id": "u5", "isActive": True, "score": 77},
+                    {"id": "u6", "isActive": True, "score": 77},
+                ],
+            )
+            self.assertEqual(db.user.create_many_and_return([]), [])
+            self.assertEqual(db.user.update_many_and_return(where={"id": "missing"}, data={"score": 1}), [])
+            with self.assertRaises(PermissionError):
+                db.view("user").create_many_and_return([])
+            with self.assertRaises(PermissionError):
+                db.view("user").update_many_and_return(data={"score": 1})
+            with self.assertRaises(ValueError):
+                db.user.update_many_and_return(data={"orders": {"create": {"id": "o_bad"}}})
+            with self.assertRaises(ValueError):
+                db.user.create_many_and_return([{"id": "u7"}], select=["id"], omit={"email": True})
         finally:
             db.close()
             set_adapter_metadata({})

@@ -180,6 +180,26 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
         if [r["id"] for r in cursor_bwd] != ["u2"]:
             raise AssertionError(f"{label}: unexpected backward cursor rows {cursor_bwd!r}")
 
+        created_ret = users.create_many_and_return(
+            data=[
+                {"id": "u1", "name": "Dup", "score": 0},
+                {"id": "u_ret1", "name": "Ret1", "score": 15},
+                {"id": "u_ret2", "name": "Ret2", "score": 25},
+            ],
+            skip_duplicates=True,
+            omit={"score": True},
+        )
+        if sorted(r["id"] for r in created_ret) != ["u_ret1", "u_ret2"] or "score" in created_ret[0]:
+            raise AssertionError(f"{label}: unexpected create_many_and_return {created_ret!r}")
+        updated_ret = users.update_many_and_return(
+            where={"id": {"in": ["u_ret1", "u_ret2"]}},
+            data={"score": 88},
+            select=["id", "score"],
+        )
+        if sorted((r["id"], int(r["score"])) for r in updated_ret) != [("u_ret1", 88), ("u_ret2", 88)]:
+            raise AssertionError(f"{label}: unexpected update_many_and_return {updated_ret!r}")
+        users.delete_many(where={"id": {"in": ["u_ret1", "u_ret2"]}})
+
         # 4b. Portable raw SQL placeholders across live SQLite, PostgreSQL, MySQL, and MSSQL.
         raw_q = adapter.query_raw(
             f"SELECT {q('id')}, {q('name')} FROM {q_users} WHERE {q('score')} >= ? AND {q('name')} LIKE '%i%' ORDER BY {q('name')} ASC",

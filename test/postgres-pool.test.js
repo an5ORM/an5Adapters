@@ -1183,3 +1183,111 @@ test('AdapterTableClient builds cross-dialect cursor window SQL cleanly for forw
     setAdapterMetadata({});
   }
 });
+
+test('AdapterTableClient builds createManyAndReturn and updateManyAndReturn queries across PostgreSQL, MSSQL, MySQL, and ViewClient', async () => {
+  const { An5Adapter, setAdapterMetadata } = require('../dist/index.js');
+  const events = [];
+
+  setAdapterMetadata({
+    modelToTable: { Account: 'accounts' },
+    modelFields: {
+      Account: {
+        id: { ts: 'string', sql: 'VARCHAR(64)', isId: true },
+        tier: { ts: 'string', sql: 'TEXT' },
+        secret: { ts: 'string', sql: 'TEXT' },
+      },
+    },
+  });
+
+  try {
+    const pg = Object.create(An5Adapter.prototype);
+    pg.dialect = 'postgres';
+    pg._engine = {
+      dialect: 'postgres',
+      vectorSupport: null,
+      exec: async (sql, params) => {
+        events.push({ dialect: 'postgres', op: 'exec', sql, params });
+        if (sql.startsWith('INSERT')) {
+          return [{ id: 'a1', tier: 'pro', secret: 's1' }];
+        }
+        return [{ id: 'a1', tier: 'vip', secret: 's1' }];
+      },
+      executeRaw: async () => 1,
+    };
+
+    const pgAccounts = pg.table('Account');
+    const pgCreated = await pgAccounts.createManyAndReturn({
+      data: [
+        { id: 'a1', tier: 'pro', secret: 's1' },
+        { id: 'a1', tier: 'pro', secret: 's2' },
+      ],
+      skipDuplicates: true,
+      omit: { secret: true },
+    });
+    assert.deepStrictEqual(pgCreated, [{ id: 'a1', tier: 'pro' }]);
+    assert.match(events[0].sql, /^INSERT INTO "accounts" \("id", "tier", "secret"\) VALUES \(@r0_id, @r0_tier, @r0_secret\), \(@r1_id, @r1_tier, @r1_secret\) ON CONFLICT DO NOTHING RETURNING \*$/);
+
+    const pgUpdated = await pgAccounts.updateManyAndReturn({
+      where: { tier: 'pro' },
+      data: { tier: 'vip' },
+      select: { id: true, tier: true },
+    });
+    assert.deepStrictEqual(pgUpdated, [{ id: 'a1', tier: 'vip' }]);
+    assert.match(events[1].sql, /^UPDATE "accounts" SET "tier" = @s_tier WHERE "tier" = @w_tier RETURNING \*$/);
+
+    let msTier = 'starter';
+    const ms = Object.create(An5Adapter.prototype);
+    ms.dialect = 'mssql';
+    ms._engine = {
+      dialect: 'mssql',
+      vectorSupport: null,
+      exec: async (sql) => {
+        events.push({ dialect: 'mssql', op: 'exec', sql });
+        if (sql.includes('OUTPUT INSERTED.*')) {
+          throw new Error("The target table 'accounts' of the DML statement cannot have any enabled triggers if the statement contains an OUTPUT clause without an INTO clause.");
+        }
+        return [{ id: 'a2', tier: msTier, secret: 'sec2' }];
+      },
+      executeRaw: async (sql) => {
+        events.push({ dialect: 'mssql', op: 'execRaw', sql });
+        msTier = 'pro';
+        return 1;
+      },
+    };
+    const msUpdated = await ms.table('Account').updateManyAndReturn({
+      where: { id: 'a2' },
+      data: { tier: 'pro' },
+      omit: { secret: true },
+    });
+    assert.deepStrictEqual(msUpdated, [{ id: 'a2', tier: 'pro' }]);
+    assert.ok(events.some((e) => e.dialect === 'mssql' && e.op === 'exec' && e.sql.includes('OUTPUT INSERTED.*')));
+    assert.ok(events.some((e) => e.dialect === 'mssql' && e.op === 'execRaw' && e.sql.startsWith('UPDATE [accounts] SET [tier] =')));
+
+    const my = Object.create(An5Adapter.prototype);
+    my.dialect = 'mysql';
+    my._engine = {
+      dialect: 'mysql',
+      vectorSupport: null,
+      exec: async (sql) => {
+        events.push({ dialect: 'mysql', op: 'exec', sql });
+        return [{ id: 'm1', tier: 'vip', secret: 'sec' }];
+      },
+      executeRaw: async (sql) => {
+        events.push({ dialect: 'mysql', op: 'execRaw', sql });
+        return 1;
+      },
+    };
+    const myUpdated = await my.table('Account').updateManyAndReturn({
+      where: { tier: 'pro' },
+      data: { tier: 'vip' },
+      omit: { secret: true },
+    });
+    assert.deepStrictEqual(myUpdated, [{ id: 'm1', tier: 'vip' }]);
+    assert.ok(events.some((e) => e.dialect === 'mysql' && e.op === 'execRaw' && e.sql.startsWith('UPDATE `accounts` SET `tier` =')));
+
+    await assert.rejects(() => pg.view('Account').createManyAndReturn({ data: [] }), /read-only/);
+    await assert.rejects(() => pg.view('Account').updateManyAndReturn({ data: { tier: 'x' } }), /read-only/);
+  } finally {
+    setAdapterMetadata({});
+  }
+});
