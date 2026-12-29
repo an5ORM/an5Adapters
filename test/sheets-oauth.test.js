@@ -31,3 +31,32 @@ test('browser connections accept user tokens and reject desktop or service accou
   for(const credentials of [{refreshToken:'offline',oauthClientId:'client'},{oauthClientSecret:'desktop-secret',accessToken:'token'},{clientEmail:'fixture@example.test',privateKey:'private-fixture'}]) assert.throws(()=>new An5SheetsAdapter({spreadsheetId:'fixture',...credentials}),/user access token/);
  }finally{if(previous===undefined)delete global.window;else global.window=previous}
 });
+test('fetch mode uses /values/ REST v4 endpoints, encodes fields, and supports values.batchUpdate / batchClear',async()=>{
+ const previous=global.fetch;
+ const calls=[];
+ global.fetch=async(url,options)=>{
+  calls.push({url:String(url),method:options.method,body:options.body?JSON.parse(options.body):undefined});
+  return Response.json({sheets:[{properties:{sheetId:7,title:'Users',gridProperties:{rowCount:12}}}],values:[['id','name'],['1','Alice']]});
+ };
+ try{
+  const adapter=new An5SheetsAdapter({spreadsheetId:'sheet123',accessToken:'tok'});
+  const api=await adapter.getSheets();
+  await api.spreadsheets.get({fields:'sheets.properties(sheetId,title)'});
+  await api.spreadsheets.values.get({range:"'My Sheet'!A:ZZ"});
+  await api.spreadsheets.values.update({range:'Users!A1',valueInputOption:'RAW',requestBody:{values:[['id']]}});
+  await api.spreadsheets.values.append({range:'Users!A:A',valueInputOption:'RAW',requestBody:{values:[['2','Bob']]}});
+  await api.spreadsheets.values.clear({range:'Users!A2:ZZ'});
+  await api.spreadsheets.values.batchUpdate({requestBody:{valueInputOption:'RAW',data:[{range:'Users!A2',values:[['1','Updated']]}]}});
+  await api.spreadsheets.values.batchClear({requestBody:{ranges:['Users!A2:ZZ']}});
+  const meta=await adapter.getSheetMeta('Users');
+  assert.equal(meta.rowCount,12);
+  assert.equal(calls[0].url,'https://sheets.googleapis.com/v4/spreadsheets/sheet123?fields=sheets.properties(sheetId%2Ctitle)');
+  assert.equal(calls[1].url,"https://sheets.googleapis.com/v4/spreadsheets/sheet123/values/'My%20Sheet'!A%3AZZ");
+  assert.equal(calls[2].url,'https://sheets.googleapis.com/v4/spreadsheets/sheet123/values/Users!A1?valueInputOption=RAW');
+  assert.equal(calls[3].url,'https://sheets.googleapis.com/v4/spreadsheets/sheet123/values/Users!A%3AA:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS');
+  assert.equal(calls[4].url,'https://sheets.googleapis.com/v4/spreadsheets/sheet123/values/Users!A2%3AZZ:clear');
+  assert.equal(calls[5].url,'https://sheets.googleapis.com/v4/spreadsheets/sheet123/values:batchUpdate');
+  assert.equal(calls[5].method,'POST');
+  assert.equal(calls[6].url,'https://sheets.googleapis.com/v4/spreadsheets/sheet123/values:batchClear');
+ }finally{global.fetch=previous}
+});

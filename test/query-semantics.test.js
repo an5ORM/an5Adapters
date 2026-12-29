@@ -1504,3 +1504,101 @@ nodeTest('SheetsTableClient supports relations (filters, include, _count, nested
     setAdapterMetadata({});
   }
 });
+
+nodeTest('SheetsTableClient expands headers, computes typed aggregate(), bounds deleteAll(), and sqlExecutor batches UPDATE/DELETE', async () => {
+  const { SheetsTableClient } = require('../dist/googlesheets/tableClient.js');
+  const { execQuery } = require('../dist/googlesheets/sqlExecutor.js');
+
+  const rows = [
+    ['id', 'name', 'score'],
+    ['1', 'Alpha', '10'],
+    ['2', 'Beta', '30'],
+    ['3', 'Gamma', ''],
+  ];
+  const calls = { valuesUpdate: 0, valuesBatchUpdate: 0, sheetBatchUpdate: 0, deleteEndIndex: null, deleteReqCount: 0 };
+  const fakeApi = {
+    spreadsheets: {
+      values: {
+        get: async ({ range }) => ({
+          data: { values: String(range).endsWith('!A1:ZZ1') ? [rows[0]] : rows },
+        }),
+        update: async ({ requestBody }) => {
+          calls.valuesUpdate++;
+          rows[0] = requestBody.values[0];
+        },
+        batchUpdate: async ({ requestBody }) => {
+          calls.valuesBatchUpdate++;
+          for (const entry of requestBody.data) {
+            const idx = Number(String(entry.range).split('!A')[1]) - 1;
+            rows[idx] = entry.values[0];
+          }
+        },
+      },
+      batchUpdate: async ({ requestBody }) => {
+        calls.sheetBatchUpdate++;
+        calls.deleteReqCount = requestBody.requests.length;
+        const first = requestBody.requests[0]?.deleteDimension?.range;
+        if (first) calls.deleteEndIndex = first.endIndex;
+        for (const req of requestBody.requests) {
+          if (req.deleteDimension) {
+            const { startIndex, endIndex } = req.deleteDimension.range;
+            rows.splice(startIndex, Math.max(0, endIndex - startIndex));
+          }
+        }
+      },
+    },
+  };
+  const fakeAdapter = {
+    config: { spreadsheetId: 'ops-sheet' },
+    invalidateCache: () => {},
+    getSheetMeta: async (name) => (name === 'Ops' ? { sheetId: 42, title: 'Ops', rowCount: 4 } : null),
+    getSheets: async () => fakeApi,
+    readRange: async () => rows,
+    appendRange: async (_range, values) => {
+      for (const v of values) rows.push(v);
+    },
+    writeRange: async () => {
+      throw new Error('execUpdate must batch via values.batchUpdate instead of row-by-row writeRange');
+    },
+  };
+
+  const client = new SheetsTableClient(fakeAdapter, 'Ops');
+
+  // 1. Header evolution appends missing 'email' column without dropping existing columns
+  await client.create({ data: { id: '4', name: 'Delta', score: 20, email: 'd@example.com' } });
+  assert.deepEqual(rows[0], ['id', 'name', 'score', 'email']);
+  assert.equal(calls.valuesUpdate, 1);
+  assert.equal(rows[4][3], 'd@example.com');
+
+  // 2. aggregate() supports _count objects, ignores false keys, and computes string _min/_max
+  const agg = await client.aggregate({
+    _count: { _all: true, score: true },
+    _sum: { score: true, ignored: false },
+    _avg: { score: true },
+    _min: { name: true },
+    _max: { name: true },
+  });
+  assert.deepEqual(agg, {
+    _count: { _all: 4, score: 3 },
+    _sum_score: 60,
+    _avg_score: 20,
+    _min_name: 'Alpha',
+    _max_name: 'Gamma',
+  });
+
+  // 3. sqlExecutor batches UPDATE and DELETE into single API requests
+  const updatedCount = await execQuery(fakeAdapter, "UPDATE Ops SET name = 'Updated' WHERE score >= 20");
+  assert.equal(updatedCount, 2);
+  assert.equal(calls.valuesBatchUpdate, 1);
+
+  const deletedCount = await execQuery(fakeAdapter, "DELETE FROM Ops WHERE name = 'Updated'");
+  assert.equal(deletedCount, 2);
+  assert.equal(calls.sheetBatchUpdate, 1);
+  assert.equal(calls.deleteReqCount, 2);
+
+  // 4. deleteAll() uses actual rowCount (never hardcoded 999999)
+  calls.deleteEndIndex = null;
+  await client.deleteAll();
+  assert.equal(calls.deleteEndIndex, 4);
+  assert.equal(rows.length, 1);
+});

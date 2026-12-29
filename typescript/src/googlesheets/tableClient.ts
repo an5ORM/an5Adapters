@@ -177,7 +177,23 @@ export class SheetsTableClient<T = any> {
       })
     );
     const existing = (res.data.values || [])[0] || [];
-    if (existing.length > 0) return existing as string[];
+    if (existing.length > 0) {
+      const existingCols = existing as string[];
+      const missing = cols.filter(col => !existingCols.includes(col));
+      if (missing.length > 0) {
+        const merged = [...existingCols, ...missing];
+        await withRetry(() =>
+          api.spreadsheets.values.update({
+            spreadsheetId: this.adapter.config.spreadsheetId,
+            range: `${this.escSheetName}!A1`,
+            valueInputOption: 'RAW',
+            requestBody: { values: [merged] },
+          })
+        );
+        return merged;
+      }
+      return existingCols;
+    }
 
     await withRetry(() =>
       api.spreadsheets.values.update({
@@ -527,6 +543,14 @@ export class SheetsTableClient<T = any> {
   async deleteAll(): Promise<void> {
     const meta = await this.adapter.getSheetMeta(this.sheetName);
     if (!meta) return;
+    let endIndex = typeof meta.rowCount === 'number' && meta.rowCount > 0
+      ? meta.rowCount
+      : undefined;
+    if (endIndex === undefined) {
+      const { rows } = await this.readAllRows();
+      endIndex = rows.length + 1;
+    }
+    if (endIndex <= 1) return;
     const api = await this.adapter.getSheets();
     await withRetry(() =>
       api.spreadsheets.batchUpdate({
@@ -538,7 +562,7 @@ export class SheetsTableClient<T = any> {
                 sheetId: meta.sheetId,
                 dimension: 'ROWS',
                 startIndex: 1,
-                endIndex: 999999,
+                endIndex,
               },
             },
           }],
@@ -574,31 +598,28 @@ export class SheetsTableClient<T = any> {
 
   async aggregate(args: any): Promise<any> {
     const rows = await this.findMany({ where: args?.where });
+    const rawRows = rows as Record<string, any>[];
+    const selected = (map: any): string[] =>
+      map && typeof map === 'object' ? Object.keys(map).filter(k => Boolean(map[k])) : [];
 
     const result: any = {};
-    if (args._count !== undefined) result._count = rows.length;
-    if (args._sum) {
-      for (const f of Object.keys(args._sum)) {
-        const nums = rows.map((r: any) => Number(r[f])).filter(n => !isNaN(n));
-        result[`_sum_${f}`] = nums.length > 0 ? nums.reduce((s, n) => s + n, 0) : null;
+    if (args?._count) {
+      if (typeof args._count === 'object') {
+        const countResult: Record<string, number> = { _all: rawRows.length };
+        for (const f of selected(args._count)) {
+          if (f === '_all') continue;
+          countResult[f] = computeGroupAggregates(rawRows, '_count', f);
+        }
+        result._count = countResult;
+      } else {
+        result._count = rawRows.length;
       }
     }
-    if (args._avg) {
-      for (const f of Object.keys(args._avg)) {
-        const nums = rows.map((r: any) => Number(r[f])).filter(n => !isNaN(n));
-        result[`_avg_${f}`] = nums.length > 0 ? nums.reduce((s, n) => s + n, 0) / nums.length : null;
-      }
-    }
-    if (args._min) {
-      for (const f of Object.keys(args._min)) {
-        const nums = rows.map((r: any) => Number(r[f])).filter(n => !isNaN(n));
-        result[`_min_${f}`] = nums.length > 0 ? Math.min(...nums) : null;
-      }
-    }
-    if (args._max) {
-      for (const f of Object.keys(args._max)) {
-        const nums = rows.map((r: any) => Number(r[f])).filter(n => !isNaN(n));
-        result[`_max_${f}`] = nums.length > 0 ? Math.max(...nums) : null;
+    for (const aggKey of ['_sum', '_avg', '_min', '_max'] as const) {
+      if (args?.[aggKey]) {
+        for (const f of selected(args[aggKey])) {
+          result[`${aggKey}_${f}`] = computeGroupAggregates(rawRows, aggKey, f);
+        }
       }
     }
     return result;

@@ -43,7 +43,7 @@ export function matchRowSQL(row: Record<string, any>, whereText: string, values:
   // Handle simple AND conditions: field = ?0 AND field2 = ?1
   const parts = trimmed.split(/\s+AND\s+/i);
   for (const part of parts) {
-    const m = part.match(/^(.+?)\s*(=|!=|<>|>|<|>=|<=|LIKE|CONTAINS)\s*(.+)$/i);
+    const m = part.match(/^(.+?)\s*(>=|<=|!=|<>|=|>|<|LIKE|CONTAINS)\s*(.+)$/i);
     if (!m) continue;
     const field = (m[1] ?? '').trim().replace(/[[\]]/g, '');
     const op = (m[2] ?? '').toUpperCase();
@@ -215,9 +215,9 @@ async function execUpdate(adapter: An5SheetsAdapter, query: string, params?: Rec
   const headers = raw[0] as string[];
   const rows = raw.slice(1);
 
-  // Determine which rows to update
+  // Determine which rows to update and batch writes into a single values.batchUpdate call.
   const { text: whereSubst, values: whereVals } = substParams(whereClause || '', params);
-  let count = 0;
+  const valueRanges: Array<{ range: string; values: any[][] }> = [];
   for (let i = 0; i < rows.length; i++) {
     const row: any = {};
     headers.forEach((h, j) => { row[h] = rows[i]?.[j] ?? null; });
@@ -234,10 +234,21 @@ async function execUpdate(adapter: An5SheetsAdapter, query: string, params?: Rec
       return String(v);
     });
 
-    await adapter.writeRange(esc(sheetName) + `!A${row.__row}`, [updated]);
-    count++;
+    valueRanges.push({
+      range: esc(sheetName) + `!A${row.__row}`,
+      values: [updated],
+    });
   }
-  return count;
+  if (valueRanges.length === 0) return 0;
+
+  const api = await adapter.getSheets();
+  await withRetry(() =>
+    api.spreadsheets.values.batchUpdate({
+      spreadsheetId: adapter.config.spreadsheetId,
+      requestBody: { valueInputOption: 'RAW', data: valueRanges },
+    })
+  );
+  return valueRanges.length;
 }
 
 async function execDelete(adapter: An5SheetsAdapter, query: string, params?: Record<string, any>): Promise<number> {
@@ -251,7 +262,13 @@ async function execDelete(adapter: An5SheetsAdapter, query: string, params?: Rec
   if (!meta) return 0;
 
   if (!whereClause) {
-    // Delete all rows (keep headers)
+    // Delete all data rows (keep headers) using actual row count instead of 999999.
+    let endIndex = typeof meta.rowCount === 'number' && meta.rowCount > 0 ? meta.rowCount : undefined;
+    if (endIndex === undefined) {
+      const all = await adapter.readRange(esc(sheetName) + '!A:ZZ');
+      endIndex = all.length;
+    }
+    if (endIndex <= 1) return 0;
     const api = await adapter.getSheets();
     await withRetry(() =>
       api.spreadsheets.batchUpdate({
@@ -259,13 +276,13 @@ async function execDelete(adapter: An5SheetsAdapter, query: string, params?: Rec
         requestBody: {
           requests: [{
             deleteDimension: {
-              range: { sheetId: meta.sheetId, dimension: 'ROWS', startIndex: 1, endIndex: 999999 },
+              range: { sheetId: meta.sheetId, dimension: 'ROWS', startIndex: 1, endIndex },
             },
           }],
         },
       })
     );
-    return -1; // unknown count
+    return endIndex - 1;
   }
 
   // Read and find matching rows
@@ -283,23 +300,21 @@ async function execDelete(adapter: An5SheetsAdapter, query: string, params?: Rec
       toDelete.push(i + 1);
     }
   }
+  if (toDelete.length === 0) return 0;
 
-  // Delete from bottom to top
+  // Delete from bottom to top in a single batchUpdate request.
   toDelete.sort((a, b) => b - a);
-  for (const rowIdx of toDelete) {
-    const api = await adapter.getSheets();
-    await withRetry(() =>
-      api.spreadsheets.batchUpdate({
-        spreadsheetId: adapter.config.spreadsheetId,
-        requestBody: {
-          requests: [{
-            deleteDimension: {
-              range: { sheetId: meta.sheetId, dimension: 'ROWS', startIndex: rowIdx - 1, endIndex: rowIdx },
-            },
-          }],
-        },
-      })
-    );
-  }
+  const requests = toDelete.map(rowIdx => ({
+    deleteDimension: {
+      range: { sheetId: meta.sheetId, dimension: 'ROWS', startIndex: rowIdx - 1, endIndex: rowIdx },
+    },
+  }));
+  const api = await adapter.getSheets();
+  await withRetry(() =>
+    api.spreadsheets.batchUpdate({
+      spreadsheetId: adapter.config.spreadsheetId,
+      requestBody: { requests },
+    })
+  );
   return toDelete.length;
 }

@@ -42,13 +42,14 @@ function createFetchApi(spreadsheetId: string, accessToken?: string, apiKey?: st
   }
 
   function fmtRange(range: string): string {
-    return `/${encodeURIComponent(range)}`;
+    return `/values/${encodeURIComponent(range)}`;
   }
 
   return {
     spreadsheets: {
       get: async (params: any) => {
-        const data = await request<any>('GET', `?fields=${params.fields || ''}`);
+        const fields = params?.fields ? `?fields=${encodeURIComponent(params.fields)}` : '';
+        const data = await request<any>('GET', fields);
         return { data };
       },
       batchUpdate: async (params: any) => {
@@ -63,6 +64,14 @@ function createFetchApi(spreadsheetId: string, accessToken?: string, apiKey?: st
         update: async (params: any) => {
           const qs = `?valueInputOption=${params.valueInputOption || 'RAW'}`;
           const data = await request<any>('PUT', `${fmtRange(params.range)}${qs}`, params.requestBody);
+          return { data };
+        },
+        batchUpdate: async (params: any) => {
+          const data = await request<any>('POST', '/values:batchUpdate', params.requestBody);
+          return { data };
+        },
+        batchClear: async (params: any) => {
+          const data = await request<any>('POST', '/values:batchClear', params.requestBody);
           return { data };
         },
         append: async (params: any) => {
@@ -168,6 +177,9 @@ export class An5SheetsAdapter {
         return (res.data.sheets || []).map((s: any) => ({
           sheetId: s.properties?.sheetId ?? -1,
           title: s.properties?.title ?? '',
+          ...(typeof s.properties?.gridProperties?.rowCount === 'number'
+            ? { rowCount: s.properties.gridProperties.rowCount }
+            : {}),
         })).filter((m: SheetMeta) => m.sheetId >= 0);
       });
     }
