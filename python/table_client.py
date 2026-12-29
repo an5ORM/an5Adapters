@@ -491,6 +491,14 @@ def _is_unsupported_native_vector_error(err: Exception, dialect: str) -> bool:
     return False
 
 
+def _in_transaction(adapter: Any) -> bool:
+    """Return True when the adapter has an active transaction (thread-local or legacy)."""
+    get_txn = getattr(adapter, "_get_txn_conn", None)
+    if callable(get_txn):
+        return get_txn() is not None
+    return getattr(adapter, "_txn_conn", None) is not None
+
+
 T = TypeVar("T")
 
 
@@ -935,7 +943,7 @@ class AdapterTableClient(Generic[T]):
         use_pg_savepoint = (
             self._dialect == DIALECT_POSTGRES
             and bool(skip_duplicates)
-            and getattr(self._adapter, "_txn_conn", None) is not None
+            and _in_transaction(self._adapter)
         )
         count = 0
         for raw_row, prepared_row in zip(data, prepared):
@@ -1066,9 +1074,7 @@ class AdapterTableClient(Generic[T]):
             if updated is not None:
                 return updated
 
-        get_txn = getattr(self._adapter, "_get_txn_conn", None)
-        in_txn = (get_txn() if callable(get_txn) else getattr(self._adapter, "_txn_conn", None)) is not None
-        use_pg_savepoint = self._dialect == DIALECT_POSTGRES and in_txn
+        use_pg_savepoint = self._dialect == DIALECT_POSTGRES and _in_transaction(self._adapter)
         if use_pg_savepoint:
             self._adapter.execute("SAVEPOINT an5_upsert")
         try:
@@ -1430,7 +1436,10 @@ class AdapterTableClient(Generic[T]):
 
         if not has_vec:
             raise ValueError("vector_search requires a query vector when NBase is unavailable.")
-        if int(take) <= 0:
+        if isinstance(take, bool):
+            raise ValueError("vector_search take must be an integer.")
+        take = int(take)
+        if take <= 0:
             return []
 
         parsed_vec = [float(v) for v in vector]
@@ -1467,6 +1476,9 @@ class AdapterTableClient(Generic[T]):
 
         # 2. Native dialect execution (PostgreSQL pgvector / MSSQL VECTOR_DISTANCE).
         if self._dialect in (DIALECT_POSTGRES, DIALECT_MSSQL):
+            use_pg_savepoint = self._dialect == DIALECT_POSTGRES and _in_transaction(self._adapter)
+            if use_pg_savepoint:
+                self._adapter.execute("SAVEPOINT an5_vector_search")
             try:
                 if self._dialect == DIALECT_POSTGRES:
                     op = "<=>" if metric == "cosine" else ("<->" if metric == "euclidean" else "<#>")
@@ -1487,8 +1499,17 @@ class AdapterTableClient(Generic[T]):
                         query += f" WHERE {field_sql} IS NOT NULL"
                     query += " ORDER BY distance ASC"
 
-                return self._decode_vector_fields(self._adapter.exec(query, query_params))
+                rows = self._adapter.exec(query, query_params)
+                if use_pg_savepoint:
+                    self._adapter.execute("RELEASE SAVEPOINT an5_vector_search")
+                return self._decode_vector_fields(rows)
             except Exception as err:
+                if use_pg_savepoint:
+                    try:
+                        self._adapter.execute("ROLLBACK TO SAVEPOINT an5_vector_search")
+                        self._adapter.execute("RELEASE SAVEPOINT an5_vector_search")
+                    except Exception:
+                        pass
                 if not _is_unsupported_native_vector_error(err, self._dialect):
                     raise
 

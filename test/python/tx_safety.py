@@ -572,6 +572,109 @@ class PythonTransactionSafetyTest(unittest.TestCase):
         finally:
             set_adapter_metadata({})
 
+    def test_postgres_thread_local_tx_savepoints_for_create_many_and_vector_fallback(self):
+        import threading
+
+        set_adapter_metadata(
+            {
+                "model_to_table": {"PgTxDoc": "pg_tx_docs"},
+                "model_fields": {
+                    "PgTxDoc": [
+                        {"name": "id", "sql": "VARCHAR(64)", "isId": True},
+                        {"name": "note", "sql": "TEXT"},
+                        {"name": "embedding", "sql": "VECTOR(3)"},
+                    ]
+                },
+            }
+        )
+        try:
+            class _FakeDupError(Exception):
+                pgcode = "23505"
+
+            state = {"ops": [], "fail_non_vector": False}
+            adapter = object.__new__(An5Adapter)
+            adapter._dialect = DIALECT_POSTGRES
+            adapter._conn = None
+            adapter._txn_conn = None
+            adapter._txn_local = threading.local()
+            adapter._txn_local.conn = object()
+            adapter.nbase_client = lambda: None
+            adapter.vector_store = lambda: None
+
+            def _execute(sql, params=None):
+                state["ops"].append(("execute", sql, params))
+                if sql.startswith("INSERT INTO") and params and params[0] == "dup":
+                    raise _FakeDupError("duplicate key value violates unique constraint")
+                return 1
+
+            def _exec(sql, params=None):
+                state["ops"].append(("exec", sql, params))
+                if "<=>" in sql:
+                    if state["fail_non_vector"]:
+                        raise RuntimeError("permission denied for table pg_tx_docs")
+                    raise RuntimeError('operator does not exist: text <=> vector')
+                if sql.startswith("SELECT * FROM"):
+                    return [
+                        {"id": "d1", "note": "far", "embedding": "[0, 1, 0]"},
+                        {"id": "d2", "note": "near", "embedding": "[1, 0, 0]"},
+                    ]
+                return [{"id": params[0] if params else "ok"}]
+
+            adapter.execute = _execute
+            adapter.exec = _exec
+            table = adapter.table("PgTxDoc")
+
+            # Thread-local _txn_local.conn (with _txn_conn kept None) must trigger SAVEPOINT an5_skip_dup.
+            mixed = table.create_many(
+                [{"id": "dup", "note": "a"}, {"id": "ok"}],
+                skip_duplicates=True,
+            )
+            self.assertEqual(mixed, {"count": 1})
+            skip_sps = [sql for _, sql, _ in state["ops"] if "SAVEPOINT an5_skip_dup" in sql]
+            self.assertEqual(
+                skip_sps,
+                [
+                    "SAVEPOINT an5_skip_dup",
+                    "ROLLBACK TO SAVEPOINT an5_skip_dup",
+                    "RELEASE SAVEPOINT an5_skip_dup",
+                    "SAVEPOINT an5_skip_dup",
+                    "RELEASE SAVEPOINT an5_skip_dup",
+                ],
+            )
+
+            # Native pgvector failure inside transaction must rollback/release SAVEPOINT before in-memory fallback.
+            state["ops"].clear()
+            ranked = table.vector_search(vector=[1.0, 0.0, 0.0], take=1.8)
+            self.assertEqual([r["id"] for r in ranked], ["d2"])
+            vec_ops = [(kind, sql) for kind, sql, _ in state["ops"] if "SAVEPOINT" in sql or "<=>" in sql]
+            self.assertEqual(
+                vec_ops,
+                [
+                    ("execute", "SAVEPOINT an5_vector_search"),
+                    ("exec", 'SELECT *, ("embedding" <=> %s::vector) AS distance FROM "pg_tx_docs" WHERE "embedding" IS NOT NULL ORDER BY distance ASC LIMIT 1'),
+                    ("execute", "ROLLBACK TO SAVEPOINT an5_vector_search"),
+                    ("execute", "RELEASE SAVEPOINT an5_vector_search"),
+                ],
+            )
+
+            with self.assertRaisesRegex(ValueError, "integer"):
+                table.vector_search(vector=[1.0, 0.0, 0.0], take=True)
+
+            state["ops"].clear()
+            state["fail_non_vector"] = True
+            with self.assertRaisesRegex(RuntimeError, "permission denied"):
+                table.vector_search(vector=[1.0, 0.0, 0.0], take=1)
+            self.assertEqual(
+                [sql for _, sql, _ in state["ops"] if "SAVEPOINT an5_vector_search" in sql],
+                [
+                    "SAVEPOINT an5_vector_search",
+                    "ROLLBACK TO SAVEPOINT an5_vector_search",
+                    "RELEASE SAVEPOINT an5_vector_search",
+                ],
+            )
+        finally:
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()

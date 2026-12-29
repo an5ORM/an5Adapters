@@ -163,6 +163,17 @@ async function runDialect(target) {
     assert.deepStrictEqual(vectorRows.map((row) => row.id), ['i1', 'i3'], `${dialect}: vector fallback ranking`);
     assert.ok(vectorRows.every((row) => typeof row.distance === 'number'), `${dialect}: vector distances`);
 
+    if (dialect === 'postgres') {
+      const txVectorRows = await adapter.$transaction(async (tx) => {
+        const txItems = tx.table('liveItem');
+        const hits = await txItems.vectorSearch({ vector: [1, 0, 0], take: 2, vectorField: 'embedding' });
+        const check = await txItems.findUnique({ where: { id: 'i1' } });
+        assert.ok(check && check.id === 'i1', 'postgres: subsequent query succeeded after tx vector fallback');
+        return hits;
+      });
+      assert.deepStrictEqual(txVectorRows.map((row) => row.id), ['i1', 'i3'], 'postgres: tx vector fallback ranking');
+    }
+
     const raw = await adapter.exec(
       `SELECT ${quoteIdent('id', dialect)} FROM ${quotedTable} WHERE ${quoteIdent('score', dialect)} = ${paramCast(dialect, 'score', 'int')}`,
       { score: 13 }
@@ -299,6 +310,7 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
     );
 
     // skipDuplicates inside an interactive PostgreSQL transaction must not trigger 25P02 aborted state
+    // across either homogeneous ON CONFLICT batching or heterogeneous row-by-row SAVEPOINT fallback.
     await adapter.$transaction(async (tx) => {
       const txDedup = await tx.table('pgParent').createMany({
         data: [
@@ -308,8 +320,18 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
         skipDuplicates: true,
       });
       assert.deepStrictEqual(txDedup, { count: 1 }, 'postgres: tx createMany skipDuplicates count');
+      const txMixedDedup = await tx.table('pgParent').createMany({
+        data: [
+          { id: 'p1', amount: '1.0000', occurred_at: '2026-06-15T07:30:00.000Z', note: 'dup-mixed' },
+          { id: 'p5', amount: '5.5000', occurred_at: '2026-06-15T07:30:00.000Z' },
+        ],
+        skipDuplicates: true,
+      });
+      assert.deepStrictEqual(txMixedDedup, { count: 1 }, 'postgres: tx heterogeneous createMany skipDuplicates count');
       const createdInTx = await tx.table('pgParent').findUnique({ where: { id: 'p4' } });
+      const createdMixedInTx = await tx.table('pgParent').findUnique({ where: { id: 'p5' } });
       assert.ok(createdInTx && createdInTx.note === 'ok-in-tx', 'postgres: subsequent tx query succeeded after skipped duplicate');
+      assert.ok(createdMixedInTx && createdMixedInTx.note === null, 'postgres: heterogeneous row-by-row savepoint row persisted');
     });
 
     // Concurrent transactions over pg.Pool (isolation + clean release)

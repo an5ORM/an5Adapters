@@ -374,3 +374,90 @@ test('Postgres update and upsert reject empty filters and recover from concurren
     setAdapterMetadata({});
   }
 });
+
+test('Postgres vectorSearch wraps native query in SAVEPOINT inside $transaction and falls back cleanly on missing pgvector', async () => {
+  const { An5Adapter, setAdapterMetadata } = require('../dist/index.js');
+  const events = [];
+  let failWithNonVectorError = false;
+
+  const txHandle = {
+    exec: async (sql) => {
+      events.push({ kind: 'exec', sql });
+      if (sql.includes('<=>')) {
+        if (failWithNonVectorError) {
+          throw new Error('permission denied for relation pg_vec_docs');
+        }
+        throw new Error('operator does not exist: text <=> vector');
+      }
+      if (sql.includes('WHERE "id" = @id')) {
+        return [{ id: 'v2', embedding: '[1, 0, 0]' }];
+      }
+      if (sql.startsWith('SELECT * FROM "pg_vec_docs"')) {
+        return [
+          { id: 'v1', embedding: '[0, 1, 0]' },
+          { id: 'v2', embedding: '[1, 0, 0]' },
+        ];
+      }
+      return [];
+    },
+    executeRaw: async (sql) => {
+      events.push({ kind: 'executeRaw', sql });
+      return 0;
+    },
+    commit: async () => {},
+    rollback: async () => {},
+  };
+
+  setAdapterMetadata({
+    modelToTable: { PgVecDoc: 'pg_vec_docs' },
+    modelFields: {
+      PgVecDoc: {
+        id: { ts: 'string', sql: 'TEXT', isId: true },
+        embedding: { ts: 'number[] | string', sql: 'VECTOR(3)' },
+      },
+    },
+  });
+
+  try {
+    const adapter = Object.create(An5Adapter.prototype);
+    adapter.dialect = 'postgres';
+    adapter._engine = { dialect: 'postgres', vectorSupport: null, beginTransaction: async () => txHandle };
+    adapter._engineConfig = {};
+
+    const ranked = await adapter.$transaction(async (tx) => {
+      const docs = tx.table('PgVecDoc');
+      const hits = await docs.vectorSearch({ vector: [1, 0, 0], take: 1, vectorField: 'embedding' });
+      const row = await docs.findFirst({ where: { id: 'v2' } });
+      return { hits, row };
+    });
+
+    assert.strictEqual(ranked.hits.length, 1);
+    assert.strictEqual(ranked.hits[0].id, 'v2');
+    assert.ok(ranked.row && ranked.row.id === 'v2');
+    assert.deepStrictEqual(
+      events.filter((e) => e.kind === 'executeRaw').map((e) => e.sql),
+      [
+        'SAVEPOINT an5_vector_search',
+        'ROLLBACK TO SAVEPOINT an5_vector_search',
+        'RELEASE SAVEPOINT an5_vector_search',
+      ]
+    );
+
+    events.length = 0;
+    failWithNonVectorError = true;
+    await assert.rejects(
+      () => adapter.$transaction((tx) => tx.table('PgVecDoc').vectorSearch({ vector: [1, 0, 0], take: 1 })),
+      /permission denied/
+    );
+    assert.deepStrictEqual(
+      events.filter((e) => e.kind === 'executeRaw').map((e) => e.sql),
+      [
+        'SAVEPOINT an5_vector_search',
+        'ROLLBACK TO SAVEPOINT an5_vector_search',
+        'RELEASE SAVEPOINT an5_vector_search',
+      ]
+    );
+  } finally {
+    setAdapterMetadata({});
+  }
+});

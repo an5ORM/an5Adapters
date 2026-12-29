@@ -2257,9 +2257,21 @@ export class AdapterTableClient<T = any> {
       const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, '', this.whereContext());
       const whereClause = whereSql ? `${col} IS NOT NULL AND (${whereSql})` : `${col} IS NOT NULL`;
       const query = `SELECT *, (${col} ${op} @query_vector::vector) AS distance FROM ${this.tableName} WHERE ${whereClause} ORDER BY distance ASC LIMIT ${take}`;
+      const usePostgresSavepoint = this.adapter instanceof An5AdapterTx;
+      if (usePostgresSavepoint) {
+        await this.doExecuteRaw('SAVEPOINT an5_vector_search');
+      }
       try {
-        return this.decodeVectorFields(await this.doExec<(T & { distance: number })>(query, params));
+        const rows = await this.doExec<(T & { distance: number })>(query, params);
+        if (usePostgresSavepoint) {
+          await this.doExecuteRaw('RELEASE SAVEPOINT an5_vector_search');
+        }
+        return this.decodeVectorFields(rows);
       } catch (err: any) {
+        if (usePostgresSavepoint) {
+          await this.doExecuteRaw('ROLLBACK TO SAVEPOINT an5_vector_search').catch(() => undefined);
+          await this.doExecuteRaw('RELEASE SAVEPOINT an5_vector_search').catch(() => undefined);
+        }
         const msg = String(err?.message || '').toLowerCase();
         if (!msg.includes('vector') && !msg.includes('operator does not exist')) throw err;
       }

@@ -265,7 +265,8 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                     f"{q('id')} TEXT PRIMARY KEY, "
                     f"{q('amount')} NUMERIC(18, 4) NOT NULL, "
                     f"{q('occurred_at')} TIMESTAMPTZ NOT NULL, "
-                    f"{q('note')} TEXT NULL)"
+                    f"{q('note')} TEXT NULL, "
+                    f"{q('embedding')} TEXT NULL)"
                 )
                 adapter.execute_raw(
                     f"CREATE TABLE {q_t1_child} ("
@@ -281,6 +282,7 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                                 {"name": "amount"},
                                 {"name": "occurred_at"},
                                 {"name": "note"},
+                                {"name": "embedding"},
                             ],
                             "PgChild": [
                                 {"name": "id", "isId": True},
@@ -401,7 +403,7 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                 if not not_null_raised:
                     raise AssertionError(f"{label}: skip_duplicates swallowed NOT NULL violation")
 
-                # skip_duplicates inside an active PostgreSQL transaction must not abort with 25P02
+                # skip_duplicates + vector_search fallback inside active PostgreSQL transactions must not trigger 25P02
                 def _tx_skip_dup(tx_adapter):
                     tx_table = tx_adapter.table("PgParent")
                     tx_dedup = tx_table.create_many(
@@ -413,9 +415,21 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                     )
                     if tx_dedup.get("count") != 1:
                         raise AssertionError(f"{label}: tx skip_duplicates got {tx_dedup!r}, want count=1")
-                    inserted_in_tx = tx_table.find_unique(where={"id": "p4"})
-                    if not inserted_in_tx or inserted_in_tx.get("note") != "ok-in-tx":
+                    tx_mixed_dedup = tx_table.create_many(
+                        [
+                            {"id": "p1", "amount": Decimal("1.0000"), "occurred_at": expected_utc, "note": "dup-mixed"},
+                            {"id": "p5", "amount": Decimal("5.5000"), "occurred_at": expected_utc, "embedding": "[1, 0, 0]"},
+                        ],
+                        skip_duplicates=True,
+                    )
+                    if tx_mixed_dedup.get("count") != 1:
+                        raise AssertionError(f"{label}: tx mixed skip_duplicates got {tx_mixed_dedup!r}, want count=1")
+                    inserted_in_tx = tx_table.find_unique(where={"id": "p5"})
+                    if not inserted_in_tx or inserted_in_tx.get("note") is not None:
                         raise AssertionError(f"{label}: post-skip_duplicates query failed inside tx: {inserted_in_tx!r}")
+                    vec_hits = tx_table.vector_search(vector=[1.0, 0.0, 0.0], take=1, vector_field="embedding")
+                    if [r["id"] for r in vec_hits] != ["p5"]:
+                        raise AssertionError(f"{label}: tx vector_search fallback got {vec_hits!r}, want ['p5']")
 
                 adapter.transaction(_tx_skip_dup)
 
