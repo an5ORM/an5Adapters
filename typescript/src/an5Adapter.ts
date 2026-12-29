@@ -169,6 +169,44 @@ function encodeJsonColumnValue(value: unknown): unknown {
   return JSON.stringify(value);
 }
 
+const WHERE_LOGICAL_KEYS = new Set(['AND', 'OR', 'NOT']);
+
+/** Recursively collects field names referenced by a `where` filter. */
+function collectWhereColumns(where: unknown, out = new Set<string>(), seen = new Set<object>()): Set<string> {
+  if (!where || typeof where !== 'object') return out;
+  if (seen.has(where)) return out;
+  seen.add(where);
+  if (Array.isArray(where)) {
+    for (const item of where) collectWhereColumns(item, out, seen);
+    return out;
+  }
+  for (const [key, value] of Object.entries(where)) {
+    if (WHERE_LOGICAL_KEYS.has(key)) {
+      collectWhereColumns(value, out, seen);
+    } else {
+      out.add(key);
+    }
+  }
+  return out;
+}
+
+/** Computes a scalar's post-update value from a literal or atomic update operator. */
+function resolvePostUpdateScalar(prevValue: unknown, spec: unknown): { resolved: boolean; value: unknown } {
+  const isLiteral = Array.isArray(spec) || ArrayBuffer.isView(spec) || spec instanceof ArrayBuffer;
+  if (spec && typeof spec === 'object' && !(spec instanceof Date) && !isLiteral) {
+    const op = spec as Record<string, any>;
+    if (Object.prototype.hasOwnProperty.call(op, 'set')) return { resolved: true, value: op.set };
+    if (typeof prevValue === 'number') {
+      if (typeof op.increment === 'number') return { resolved: true, value: prevValue + op.increment };
+      if (typeof op.decrement === 'number') return { resolved: true, value: prevValue - op.decrement };
+      if (typeof op.multiply === 'number') return { resolved: true, value: prevValue * op.multiply };
+      if (typeof op.divide === 'number' && op.divide !== 0) return { resolved: true, value: prevValue / op.divide };
+    }
+    return { resolved: false, value: undefined };
+  }
+  return { resolved: true, value: spec };
+}
+
 function appendUpdateSet(sets: string[], params: Record<string, any>, col: string, val: any, dialect: Dialect): void {
   const quoted = quote(col, dialect);
   const safeCol = sanitizeParamName(col);
@@ -1398,6 +1436,19 @@ export class AdapterTableClient<T = any> {
 
     const data = this.encodeVectorFields(rawData, true);
     const setCols = Object.keys(rawData).filter(k => rawData[k] !== undefined);
+    const whereColsLower = new Set(Array.from(collectWhereColumns(args.where), col => col.toLowerCase()));
+    const whereOverlapsUpdate = setCols.some(col => whereColsLower.has(col.toLowerCase()));
+
+    // When SET mutates any column referenced by `where`, re-querying with the
+    // original `where` after UPDATE would miss the row; resolve a post-update key first.
+    let existingBefore: any = null;
+    if (whereOverlapsUpdate) {
+      existingBefore = await this.findFirst({ where: args.where });
+      if (!existingBefore) {
+        return null as unknown as T;
+      }
+    }
+
     if (setCols.length > 0) {
       const sets: string[] = [];
       for (const col of setCols) {
@@ -1409,7 +1460,50 @@ export class AdapterTableClient<T = any> {
       }
     }
 
-    const updatedRecord = (await this.findFirst({ where: args.where })) as any;
+    let refetchWhere = args.where;
+    if (whereOverlapsUpdate && existingBefore) {
+      const fields = getFieldsForModel(this.modelName);
+      const idFieldName = resolveIdField(fields);
+      const hasPrimaryId = Boolean(
+        idFieldName
+        && existingBefore[idFieldName] !== undefined
+        && existingBefore[idFieldName] !== null
+        && (fields[idFieldName]?.isId === true || idFieldName === 'id'),
+      );
+      if (hasPrimaryId && idFieldName) {
+        if (rawData[idFieldName] !== undefined) {
+          const postId = resolvePostUpdateScalar(existingBefore[idFieldName], rawData[idFieldName]);
+          if (postId.resolved && postId.value !== undefined) {
+            refetchWhere = { [idFieldName]: postId.value };
+          }
+        } else {
+          refetchWhere = { [idFieldName]: existingBefore[idFieldName] };
+        }
+      } else {
+        const fallbackWhere: Record<string, any> = {};
+        for (const [col, prevVal] of Object.entries(existingBefore)) {
+          if (prevVal === undefined || modelRelations[col]) continue;
+          if (isJsonFieldDef(fields[col]) || isVectorField(fields[col])) continue;
+          if (Buffer.isBuffer(prevVal) || prevVal instanceof Uint8Array || Array.isArray(prevVal)) continue;
+          if (typeof prevVal === 'object' && prevVal !== null && !(prevVal instanceof Date)) continue;
+          if (rawData[col] !== undefined) {
+            const postVal = resolvePostUpdateScalar(prevVal, rawData[col]);
+            if (postVal.resolved && postVal.value !== undefined && !Array.isArray(postVal.value)
+              && !Buffer.isBuffer(postVal.value) && !(postVal.value instanceof Uint8Array)
+              && !(typeof postVal.value === 'object' && postVal.value !== null && !(postVal.value instanceof Date))) {
+              fallbackWhere[col] = postVal.value;
+            }
+          } else {
+            fallbackWhere[col] = prevVal;
+          }
+        }
+        if (Object.keys(fallbackWhere).length > 0) {
+          refetchWhere = fallbackWhere;
+        }
+      }
+    }
+
+    const updatedRecord = (await this.findFirst({ where: refetchWhere })) as any;
     if (!updatedRecord) {
       return null as unknown as T;
     }

@@ -394,6 +394,16 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
     const concurrentRows = await parents.findMany({ where: { id: { in: concurrentIds } }, orderBy: { id: 'asc' } });
     assert.deepStrictEqual(concurrentRows.map((r) => r.id), concurrentIds, 'postgres: concurrent pooled transactions committed cleanly');
 
+    // update() mutating a column filtered in `where` must still return the updated row cleanly
+    const updatedViaFilteredCol = await parents.update({
+      where: { note: 'new', groupTag: null },
+      data: { note: 'moved-note', groupTag: 'beta' },
+    });
+    assert.ok(updatedViaFilteredCol, 'postgres: update modifying where-filtered columns returned updated row');
+    assert.strictEqual(updatedViaFilteredCol.id, 'p3');
+    assert.strictEqual(updatedViaFilteredCol.note, 'moved-note');
+    assert.strictEqual(updatedViaFilteredCol.groupTag, 'beta');
+
     if (POSTGRES_URL && /^postgres(?:ql)?:\/\//i.test(POSTGRES_URL)) {
       const parsedPg = new URL(POSTGRES_URL);
       const qVal = (v) => `'${String(v).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;

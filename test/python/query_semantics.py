@@ -762,6 +762,26 @@ class QuerySemantics(unittest.TestCase):
             self.assertIsNone(missing)
             self.assertEqual(books.count(where={"title": "Orphan"}), 0)
 
+            # Updating a column referenced in `where` must still return the updated row and run nested writes.
+            renamed_grace = authors.update(
+                where={"AND": [{"name": "Grace Updated"}]},
+                data={
+                    "name": "Grace Hopper",
+                    "books": {"create": {"title": "Compilers"}},
+                },
+                include={"books": True},
+            )
+            self.assertIsNotNone(renamed_grace)
+            self.assertEqual(renamed_grace["id"], "grace-id")
+            self.assertEqual(renamed_grace["name"], "Grace Hopper")
+            self.assertEqual([b["title"] for b in renamed_grace["books"]], ["Compilers"])
+
+            missing_filtered = authors.update(
+                where={"name": "Nonexistent Author"},
+                data={"name": "Never Applied"},
+            )
+            self.assertIsNone(missing_filtered)
+
             deleted = authors.delete(
                 where={"id": ada["id"]},
                 include={"books": {"order_by": {"title": "asc"}}},

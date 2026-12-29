@@ -1195,6 +1195,26 @@ test('SQLite AdapterTableClient handles parameterized string PKs, upsert/delete 
     });
     assert.equal(missingUpdate, null);
 
+    // Updating a column referenced in `where` must still return the updated row and run nested writes.
+    const renamedGrace = await authors.update({
+      where: { AND: [{ name: 'Grace Updated' }] },
+      data: {
+        name: 'Grace Hopper',
+        books: { create: { title: 'Compilers' } },
+      },
+      include: { books: true },
+    });
+    assert.ok(renamedGrace, 'expected update modifying where-column to return the updated row');
+    assert.equal(renamedGrace.id, 'author-new');
+    assert.equal(renamedGrace.name, 'Grace Hopper');
+    assert.deepEqual(renamedGrace.books.map(b => b.title), ['Compilers']);
+
+    const missingFilteredUpdate = await authors.update({
+      where: { name: 'Nonexistent Author' },
+      data: { name: 'Never Applied' },
+    });
+    assert.equal(missingFilteredUpdate, null);
+
     const deletedAuthor = await authors.delete({
       where: { id: ada.id },
       include: { books: { orderBy: { title: 'asc' } } },

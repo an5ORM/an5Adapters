@@ -662,3 +662,76 @@ test('TypeScript adapter quotes camelCase aggregate and groupBy aliases for Post
     setAdapterMetadata({});
   }
 });
+
+test('Postgres TableClient.update preserves return record when where columns or PK change', async () => {
+  const { An5Adapter, setAdapterMetadata } = require('../dist/index.js');
+
+  setAdapterMetadata({
+    modelToTable: { PgAccount: 'pg_accounts' },
+    modelFields: {
+      PgAccount: {
+        id: { ts: 'string', sql: 'VARCHAR(64)', isId: true },
+        email: { ts: 'string', sql: 'TEXT' },
+        version: { ts: 'number', sql: 'INT' },
+      },
+    },
+  });
+
+  try {
+    let row = { id: 'acc-1', email: 'old@example.com', version: 1 };
+    const sqlLog = [];
+    const pgAdapter = Object.create(An5Adapter.prototype);
+    pgAdapter.dialect = 'postgres';
+    pgAdapter._engine = {
+      dialect: 'postgres',
+      vectorSupport: null,
+      exec: async (sql, params) => {
+        sqlLog.push({ op: 'exec', sql, params });
+        if (params?.email === row.email || params?.id === row.id) {
+          return [{ ...row }];
+        }
+        return [];
+      },
+      executeRaw: async (sql, params) => {
+        sqlLog.push({ op: 'executeRaw', sql, params });
+        if (sql.startsWith('UPDATE ')) {
+          if (params?.w_email !== undefined && params.w_email !== row.email) return 0;
+          if (params?.w_id !== undefined && params.w_id !== row.id) return 0;
+          if (params?.s_email_set !== undefined) row = { ...row, email: params.s_email_set };
+          else if (params?.s_email !== undefined) row = { ...row, email: params.s_email };
+          if (params?.s_id !== undefined) row = { ...row, id: params.s_id };
+          if (params?.s_version_inc !== undefined) row = { ...row, version: row.version + params.s_version_inc };
+          return 1;
+        }
+        return 0;
+      },
+      connect: async () => {},
+      disconnect: async () => {},
+      beginTransaction: async () => { throw new Error('unused'); },
+    };
+
+    const accounts = pgAdapter.table('PgAccount');
+    const updatedEmail = await accounts.update({
+      where: { email: 'old@example.com' },
+      data: { email: { set: 'new@example.com' }, version: { increment: 1 } },
+    });
+    assert.deepStrictEqual(updatedEmail, { id: 'acc-1', email: 'new@example.com', version: 2 });
+
+    const updatedPk = await accounts.update({
+      where: { id: 'acc-1' },
+      data: { id: 'acc-2' },
+      select: { id: true, email: true },
+    });
+    assert.deepStrictEqual(updatedPk, { id: 'acc-2', email: 'new@example.com' });
+
+    const noPreSelectCount = sqlLog.length;
+    const fastPath = await accounts.update({
+      where: { id: 'acc-2' },
+      data: { version: { increment: 1 } },
+    });
+    assert.deepStrictEqual(fastPath, { id: 'acc-2', email: 'new@example.com', version: 3 });
+    assert.strictEqual(sqlLog.length - noPreSelectCount, 2);
+  } finally {
+    setAdapterMetadata({});
+  }
+});

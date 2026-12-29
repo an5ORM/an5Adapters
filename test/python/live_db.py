@@ -458,6 +458,18 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                 if not not_null_raised:
                     raise AssertionError(f"{label}: skip_duplicates swallowed NOT NULL violation")
 
+                updated_filtered = pg_parents.update(
+                    where={"note": "new", "groupTag": None},
+                    data={"note": "moved-note", "groupTag": "beta"},
+                )
+                if (
+                    not updated_filtered
+                    or updated_filtered.get("id") != "p3"
+                    or updated_filtered.get("note") != "moved-note"
+                    or updated_filtered.get("groupTag") != "beta"
+                ):
+                    raise AssertionError(f"{label}: update modifying where-filtered columns got {updated_filtered!r}")
+
                 # skip_duplicates + vector_search fallback inside active PostgreSQL transactions must not trigger 25P02
                 def _tx_skip_dup(tx_adapter):
                     tx_table = tx_adapter.table("PgParent")

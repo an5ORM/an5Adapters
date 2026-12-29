@@ -835,6 +835,85 @@ class PythonTransactionSafetyTest(unittest.TestCase):
         finally:
             set_adapter_metadata({})
 
+    def test_postgres_update_refetches_when_where_columns_or_pk_change(self):
+        set_adapter_metadata(
+            {
+                "model_to_table": {"PgAccount": "pg_accounts"},
+                "model_fields": {
+                    "PgAccount": [
+                        {"name": "id", "sql": "VARCHAR(64)", "isId": True},
+                        {"name": "email", "sql": "TEXT"},
+                        {"name": "version", "sql": "INT"},
+                    ]
+                },
+            }
+        )
+        try:
+            row = {"id": "acc-1", "email": "old@example.com", "version": 1}
+            ops = []
+            pg_adapter = object.__new__(An5Adapter)
+            pg_adapter._dialect = DIALECT_POSTGRES
+            pg_adapter._conn = None
+            pg_adapter._txn_conn = None
+
+            def fake_exec(sql, params=None):
+                ops.append(("exec", sql, list(params or [])))
+                val = params[0] if params else None
+                if "WHERE \"email\" = %s" in sql and val == row["email"]:
+                    return [dict(row)]
+                if "WHERE \"id\" = %s" in sql and val == row["id"]:
+                    return [dict(row)]
+                return []
+
+            def fake_execute(sql, params=None):
+                ops.append(("execute", sql, list(params or [])))
+                vals = list(params or [])
+                if sql.startswith("UPDATE "):
+                    if "SET \"email\" = %s, \"version\" = \"version\" + %s WHERE \"email\" = %s" in sql:
+                        if vals[2] != row["email"]:
+                            return 0
+                        row["email"] = vals[0]
+                        row["version"] += vals[1]
+                        return 1
+                    if "SET \"id\" = %s WHERE \"id\" = %s" in sql:
+                        if vals[1] != row["id"]:
+                            return 0
+                        row["id"] = vals[0]
+                        return 1
+                    if "SET \"version\" = \"version\" + %s WHERE \"id\" = %s" in sql:
+                        if vals[1] != row["id"]:
+                            return 0
+                        row["version"] += vals[0]
+                        return 1
+                return 0
+
+            pg_adapter.exec = fake_exec  # type: ignore[method-assign]
+            pg_adapter.execute = fake_execute  # type: ignore[method-assign]
+            accounts = pg_adapter.table("PgAccount")
+
+            updated_email = accounts.update(
+                where={"email": "old@example.com"},
+                data={"email": {"set": "new@example.com"}, "version": {"increment": 1}},
+            )
+            self.assertEqual(updated_email, {"id": "acc-1", "email": "new@example.com", "version": 2})
+
+            updated_pk = accounts.update(
+                where={"id": "acc-1"},
+                data={"id": "acc-2"},
+                select={"id": True, "email": True},
+            )
+            self.assertEqual(updated_pk, {"id": "acc-2", "email": "new@example.com"})
+
+            before_fast = len(ops)
+            fast_path = accounts.update(
+                where={"id": "acc-2"},
+                data={"version": {"increment": 1}},
+            )
+            self.assertEqual(fast_path, {"id": "acc-2", "email": "new@example.com", "version": 3})
+            self.assertEqual(len(ops) - before_fast, 2)
+        finally:
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()

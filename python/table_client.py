@@ -491,6 +491,54 @@ def _is_unsupported_native_vector_error(err: Exception, dialect: str) -> bool:
     return False
 
 
+def _collect_where_columns(where: Any, out: Optional[set] = None, seen: Optional[set] = None) -> set:
+    """Recursively collects field names referenced by a `where` filter."""
+    if out is None:
+        out = set()
+    if seen is None:
+        seen = set()
+    if where is None:
+        return out
+    if is_dataclass(where) and not isinstance(where, type):
+        where = _normalize_dataclass_dict(where)
+    obj_id = id(where)
+    if obj_id in seen:
+        return out
+    seen.add(obj_id)
+    if isinstance(where, (list, tuple)):
+        for item in where:
+            _collect_where_columns(item, out, seen)
+        return out
+    if isinstance(where, dict):
+        for key, value in where.items():
+            if key in ("AND", "OR", "NOT"):
+                _collect_where_columns(value, out, seen)
+            else:
+                out.add(str(key))
+    return out
+
+
+def _resolve_post_update_scalar(prev_value: Any, spec: Any) -> Tuple[bool, Any]:
+    """Computes a scalar column's post-update value from a literal or atomic operator."""
+    if isinstance(spec, dict):
+        if "set" in spec:
+            return True, spec["set"]
+        if isinstance(prev_value, (int, float)) and not isinstance(prev_value, bool):
+            for op, fn in (
+                ("increment", lambda a, b: a + b),
+                ("decrement", lambda a, b: a - b),
+                ("multiply", lambda a, b: a * b),
+            ):
+                rhs = spec.get(op)
+                if isinstance(rhs, (int, float)) and not isinstance(rhs, bool):
+                    return True, fn(prev_value, rhs)
+            rhs_div = spec.get("divide")
+            if isinstance(rhs_div, (int, float)) and not isinstance(rhs_div, bool) and rhs_div != 0:
+                return True, prev_value / rhs_div
+        return False, None
+    return True, spec
+
+
 def _in_transaction(adapter: Any) -> bool:
     """Return True when the adapter has an active transaction (thread-local or legacy)."""
     get_txn = getattr(adapter, "_get_txn_conn", None)
@@ -1041,11 +1089,20 @@ class AdapterTableClient(Generic[T]):
         select = _resolve_select(self._model, select)
         include = _resolve_include(self._model, include)
         data, relation_writes = _split_relation_writes(self._model, data)
+        raw_scalar_data = dict(data)
         data = self._encode_vector_fields(data, unwrap_set=True)
         set_parts: List[str] = []
         set_values: List = []
         for col, val in data.items():
             _append_update_set(set_parts, set_values, col, val, self._dialect)
+
+        where_cols_lower = {c.lower() for c in _collect_where_columns(where)}
+        where_overlaps_update = bool(set_parts) and any(str(col).lower() in where_cols_lower for col in raw_scalar_data)
+        existing_before: Optional[Dict[str, Any]] = None
+        if where_overlaps_update:
+            existing_before = self.find_first(where=where)
+            if existing_before is None:
+                return None
 
         if set_parts:
             all_values = set_values + list(params.values())
@@ -1054,12 +1111,43 @@ class AdapterTableClient(Generic[T]):
                 query += f" WHERE {where_sql}"
             self._adapter.execute(query, all_values)
 
-        updated = self.find_first(where=where)
+        relations = get_relations_for_model(self._model)
+        refetch_where = where
+        if where_overlaps_update and existing_before is not None:
+            id_field = self._resolve_id_field()
+            id_name = id_field.get("name") if id_field else None
+            has_primary_id = bool(
+                id_name
+                and existing_before.get(id_name) is not None
+                and (id_field.get("isId") is True or id_name == "id")
+            )
+            if has_primary_id and id_name:
+                if id_name in raw_scalar_data:
+                    resolved, next_id = _resolve_post_update_scalar(existing_before.get(id_name), raw_scalar_data[id_name])
+                    if resolved:
+                        refetch_where = {id_name: next_id}
+                else:
+                    refetch_where = {id_name: existing_before[id_name]}
+            else:
+                skip_cols = set(self._json_fields) | set(self._vector_fields) | set(relations.keys())
+                fallback_where: Dict[str, Any] = {}
+                for col, prev_val in existing_before.items():
+                    if col in skip_cols or isinstance(prev_val, (list, dict, bytes, bytearray, memoryview)):
+                        continue
+                    if col in raw_scalar_data:
+                        resolved, post_val = _resolve_post_update_scalar(prev_val, raw_scalar_data[col])
+                        if resolved and not isinstance(post_val, (list, dict, bytes, bytearray, memoryview)):
+                            fallback_where[col] = post_val
+                    else:
+                        fallback_where[col] = prev_val
+                if fallback_where:
+                    refetch_where = fallback_where
+
+        updated = self.find_first(where=refetch_where)
         if updated is None:
             return None
 
         # Handle nested relation writes
-        relations = get_relations_for_model(self._model)
         for rel_key, rel_write in relation_writes.items():
             relation = relations.get(rel_key)
             if not relation:
