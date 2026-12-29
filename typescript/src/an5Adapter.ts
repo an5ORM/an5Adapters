@@ -153,6 +153,22 @@ function isDuplicateKeyError(error: unknown, dialect: Dialect): boolean {
   return false;
 }
 
+function isJsonFieldDef(def: unknown): boolean {
+  if (!def || typeof def !== 'object') return false;
+  const record = def as { sql?: string; type?: string; kind?: string };
+  if (record.kind === 'json') return true;
+  const sql = String(record.sql ?? record.type ?? '').trim().toUpperCase();
+  return sql === 'JSON' || sql === 'JSONB';
+}
+
+function encodeJsonColumnValue(value: unknown): unknown {
+  if (value === undefined || value === null || typeof value === 'string') return value;
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(value)) return value;
+  if (value instanceof Uint8Array) return value;
+  if (typeof value === 'bigint') return value.toString();
+  return JSON.stringify(value);
+}
+
 function appendUpdateSet(sets: string[], params: Record<string, any>, col: string, val: any, dialect: Dialect): void {
   const quoted = quote(col, dialect);
   const safeCol = sanitizeParamName(col);
@@ -881,16 +897,28 @@ export class AdapterTableClient<T = any> {
   }
 
   /**
-   * Encode `VECTOR(n)` arrays for storage: float32 BLOBs for SQLite, or
-   * JSON vector literals (`"[0.1,0.2]"`) for PostgreSQL `pgvector` and MSSQL
-   * `VECTOR(n)` so `pg` / `tedious` do not emit `{0.1,0.2}` SQL array syntax.
+   * Encode `VECTOR(n)` and `JSON`/`JSONB` column values for storage across SQL drivers:
+   * - `VECTOR(n)` -> float32 BLOBs on SQLite, or JSON vector literals (`"[0.1,0.2]"`)
+   *   for PostgreSQL `pgvector` and MSSQL `VECTOR(n)`.
+   * - `JSON`/`JSONB` -> JSON strings so JS arrays/objects/primitives bind safely on
+   *   SQLite, MySQL, MSSQL, and PostgreSQL (avoiding `pg` `{...}` array coercion).
    */
-  private encodeVectorFields(data: Record<string, any>): Record<string, any> {
-    if (this.dialect !== 'sqlite' && this.dialect !== 'postgres' && this.dialect !== 'mssql') return data;
+  private encodeVectorFields(data: Record<string, any>, unwrapSet = false): Record<string, any> {
+    if (this.dialect !== 'sqlite' && this.dialect !== 'postgres' && this.dialect !== 'mysql' && this.dialect !== 'mssql') {
+      return data;
+    }
     const fields = getFieldsForModel(this.modelName);
-    const vectorFields = Object.keys(fields).filter((name) => isVectorField(fields[name]));
-    if (vectorFields.length === 0) return data;
-    const { encodeVector } = this.dialect === 'sqlite' ? require('./sqlite/vector') : { encodeVector: null };
+    const fieldNames = Object.keys(fields);
+    if (fieldNames.length === 0) return data;
+    const vectorFields = (this.dialect === 'sqlite' || this.dialect === 'postgres' || this.dialect === 'mssql')
+      ? fieldNames.filter((name) => isVectorField(fields[name]))
+      : [];
+    const jsonFields = fieldNames.filter((name) => !isVectorField(fields[name]) && isJsonFieldDef(fields[name]));
+    if (vectorFields.length === 0 && jsonFields.length === 0) return data;
+
+    const { encodeVector } = (this.dialect === 'sqlite' && vectorFields.length > 0)
+      ? require('./sqlite/vector')
+      : { encodeVector: null };
     const out = { ...data };
     for (const name of vectorFields) {
       const value = out[name];
@@ -903,17 +931,42 @@ export class AdapterTableClient<T = any> {
         out[name] = encodeVector ? encodeVector(parsed) : JSON.stringify(parsed);
       }
     }
+    for (const name of jsonFields) {
+      if (!(name in out)) continue;
+      const value = out[name];
+      if (
+        unwrapSet
+        && value
+        && typeof value === 'object'
+        && !Array.isArray(value)
+        && Object.keys(value).length === 1
+        && 'set' in value
+      ) {
+        out[name] = { set: encodeJsonColumnValue((value as any).set) };
+      } else {
+        out[name] = encodeJsonColumnValue(value);
+      }
+    }
     return out;
   }
 
-  /** Decode `VECTOR(n)` columns back into `number[]` after a read. */
+  /** Decode `VECTOR(n)` arrays and stored `JSON`/`JSONB` strings after a read. */
   private decodeVectorFields<T>(rows: T[]): T[] {
-    if ((this.dialect !== 'sqlite' && this.dialect !== 'postgres' && this.dialect !== 'mssql') || !Array.isArray(rows) || rows.length === 0) {
+    if (
+      (this.dialect !== 'sqlite' && this.dialect !== 'postgres' && this.dialect !== 'mysql' && this.dialect !== 'mssql')
+      || !Array.isArray(rows)
+      || rows.length === 0
+    ) {
       return rows;
     }
     const fields = getFieldsForModel(this.modelName);
-    const vectorFields = Object.keys(fields).filter((name) => isVectorField(fields[name]));
-    if (vectorFields.length === 0) return rows;
+    const fieldNames = Object.keys(fields);
+    if (fieldNames.length === 0) return rows;
+    const vectorFields = (this.dialect === 'sqlite' || this.dialect === 'postgres' || this.dialect === 'mssql')
+      ? fieldNames.filter((name) => isVectorField(fields[name]))
+      : [];
+    const jsonFields = fieldNames.filter((name) => !isVectorField(fields[name]) && isJsonFieldDef(fields[name]));
+    if (vectorFields.length === 0 && jsonFields.length === 0) return rows;
     return rows.map((row: any) => {
       if (!row || typeof row !== 'object') return row;
       let changed = false;
@@ -924,6 +977,21 @@ export class AdapterTableClient<T = any> {
         if (decoded) {
           out[name] = decoded;
           changed = true;
+        }
+      }
+      for (const name of jsonFields) {
+        if (!(name in out)) continue;
+        const rawVal = out[name];
+        if (typeof rawVal === 'string') {
+          const trimmed = rawVal.trim();
+          if (trimmed.length > 0) {
+            try {
+              out[name] = JSON.parse(rawVal);
+              changed = true;
+            } catch {
+              // Keep non-JSON strings intact
+            }
+          }
         }
       }
       return changed ? out : row;
@@ -1096,6 +1164,7 @@ export class AdapterTableClient<T = any> {
     if (!createdRecord) {
       const fallbackWhere: Record<string, any> = {};
       for (const col of cols) {
+        if (isJsonFieldDef(fields[col])) continue;
         const val = data[col];
         if (val !== undefined && !Buffer.isBuffer(val) && !(val instanceof Uint8Array)) {
           fallbackWhere[col] = val;
@@ -1248,7 +1317,7 @@ export class AdapterTableClient<T = any> {
       }
     }
 
-    const data = this.encodeVectorFields(rawData);
+    const data = this.encodeVectorFields(rawData, true);
     const setCols = Object.keys(rawData).filter(k => rawData[k] !== undefined);
     if (setCols.length > 0) {
       const sets: string[] = [];
@@ -1314,7 +1383,7 @@ export class AdapterTableClient<T = any> {
   async updateMany(args: { where?: any; data: Partial<T> }): Promise<{ count: number }> {
     const params: Record<string, any> = {};
     const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, 'w_', this.whereContext());
-    const data = this.encodeVectorFields(args.data as Record<string, any>);
+    const data = this.encodeVectorFields(args.data as Record<string, any>, true);
     const setCols = Object.keys(args.data).filter(k => (args.data as any)[k] !== undefined);
     const sets: string[] = [];
 

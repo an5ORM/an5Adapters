@@ -486,3 +486,79 @@ test('Postgres vectorSearch wraps native query in SAVEPOINT inside $transaction 
     setAdapterMetadata({});
   }
 });
+
+test('TypeScript adapter serializes and decodes JSON/JSONB objects, arrays, booleans, and { set } updates across PostgreSQL and SQLite', async () => {
+  const { An5Adapter, setAdapterMetadata } = require('../dist/index.js');
+  setAdapterMetadata({
+    modelToTable: { JsonDoc: '"json_docs"' },
+    modelFields: {
+      JsonDoc: {
+        id: { ts: 'string', sql: 'TEXT', isId: true },
+        payload: { ts: 'any', sql: 'JSONB' },
+        tags: { ts: 'any?', sql: 'JSON' },
+      },
+    },
+  });
+
+  try {
+    const writes = [];
+    const pgAdapter = new An5Adapter({ connectionString: 'postgres://u:p@localhost:5432/app' });
+    pgAdapter._engine = {
+      dialect: 'postgres',
+      exec: async (sql, params) => {
+        writes.push({ sql, params });
+        if (sql.includes('INSERT')) {
+          return [{ id: params.c_id, payload: params.c_payload, tags: params.c_tags }];
+        }
+        return [{ id: 'j1', payload: '{"role":"admin","active":true}', tags: '["pg","jsonb"]' }];
+      },
+      executeRaw: async (sql, params) => {
+        writes.push({ sql, params });
+        return 1;
+      },
+      connect: async () => {},
+      disconnect: async () => {},
+      beginTransaction: async () => { throw new Error('unused'); },
+    };
+
+    const created = await pgAdapter.table('JsonDoc').create({
+      data: { id: 'j1', payload: { role: 'admin', active: true }, tags: ['pg', 'jsonb'] },
+    });
+    assert.strictEqual(typeof writes[0].params.c_payload, 'string');
+    assert.strictEqual(writes[0].params.c_payload, '{"role":"admin","active":true}');
+    assert.strictEqual(writes[0].params.c_tags, '["pg","jsonb"]');
+    assert.deepStrictEqual(created.payload, { role: 'admin', active: true });
+    assert.deepStrictEqual(created.tags, ['pg', 'jsonb']);
+
+    await pgAdapter.table('JsonDoc').update({
+      where: { id: 'j1' },
+      data: { payload: { set: ['updated', 2] }, tags: true },
+    });
+    const updateWrite = writes.find((w) => w.sql.startsWith('UPDATE '));
+    assert.ok(updateWrite);
+    assert.strictEqual(updateWrite.params.s_payload_set, '["updated",2]');
+    assert.strictEqual(updateWrite.params.s_tags, 'true');
+
+    await pgAdapter.table('JsonDoc').updateMany({
+      where: { id: 'j1' },
+      data: { tags: { set: { nested: [1, 2] } } },
+    });
+    const updateManyWrite = writes.filter((w) => w.sql.startsWith('UPDATE '))[1];
+    assert.ok(updateManyWrite);
+    assert.strictEqual(updateManyWrite.params.s_tags_set, '{"nested":[1,2]}');
+
+    const sqliteDb = new An5Adapter({ connectionString: ':memory:' });
+    await sqliteDb.$connect();
+    await sqliteDb._executeRaw('CREATE TABLE json_docs (id TEXT PRIMARY KEY, payload JSON NOT NULL, tags JSON)');
+    const sqliteRow = await sqliteDb.table('JsonDoc').create({
+      data: { id: 's1', payload: { nested: [1, 2] }, tags: ['sqlite', 'json'] },
+    });
+    assert.deepStrictEqual(sqliteRow.payload, { nested: [1, 2] });
+    assert.deepStrictEqual(sqliteRow.tags, ['sqlite', 'json']);
+    const sqliteFound = await sqliteDb.table('JsonDoc').findMany({ orderBy: { id: 'asc' } });
+    assert.deepStrictEqual(sqliteFound[0].payload, { nested: [1, 2] });
+    await sqliteDb.$disconnect();
+  } finally {
+    setAdapterMetadata({});
+  }
+});

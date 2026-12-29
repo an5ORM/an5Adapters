@@ -549,6 +549,28 @@ def _is_duplicate_key_error(err: Exception, dialect: str) -> bool:
     return False
 
 
+def _is_json_field(definition: Any) -> bool:
+    """True when generated metadata describes a `JSON` or `JSONB` column."""
+    if not isinstance(definition, dict):
+        return False
+    if definition.get("kind") == "json":
+        return True
+    sql = str(definition.get("sql") or definition.get("type") or "").strip().upper()
+    return sql in ("JSON", "JSONB")
+
+
+def _json_default(value: Any) -> Any:
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _encode_json_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, bytes, bytearray, memoryview)):
+        return value
+    return json.dumps(value, default=_json_default)
+
+
 class AdapterTableClient(Generic[T]):
     """Typed table client.
 
@@ -596,18 +618,33 @@ class AdapterTableClient(Generic[T]):
         """The `VECTOR(n)` columns of this model, from the generated metadata."""
         return [f["name"] for f in self._fields if is_vector_field(f)]
 
-    def _encode_vector_fields(self, data: Dict) -> Dict:
-        """Encodes `VECTOR(n)` values for storage across SQLite, PostgreSQL, and MSSQL.
+    @property
+    def _json_fields(self) -> List[str]:
+        """The `JSON` / `JSONB` columns of this model, from the generated metadata."""
+        return [
+            f["name"]
+            for f in self._fields
+            if isinstance(f, dict) and not is_vector_field(f) and _is_json_field(f)
+        ]
 
-        SQLite stores float32 BLOBs for compact storage and native distance functions,
-        while PostgreSQL (`pgvector`) and MSSQL (`VECTOR(n)`) receive JSON vector
-        literals (`"[0.1, 0.2]"`) so `psycopg2` does not emit `ARRAY[...]` syntax.
-        Values that already arrived as text or bytes are left alone.
+    def _encode_vector_fields(self, data: Dict, unwrap_set: bool = False) -> Dict:
+        """Encodes `VECTOR(n)` and `JSON`/`JSONB` column values for SQL storage.
+
+        - `VECTOR(n)` -> float32 BLOBs on SQLite, or JSON vector literals (`"[0.1, 0.2]"`)
+          for PostgreSQL (`pgvector`) and MSSQL (`VECTOR(n)`).
+        - `JSON`/`JSONB` -> JSON strings so dicts/lists/primitives bind cleanly across
+          PostgreSQL (`psycopg2`), MySQL (`pymysql`), SQLite, and MSSQL without failing
+          on unadapted dicts or PostgreSQL `ARRAY[...]` list binding.
         """
-        if self._dialect not in (DIALECT_SQLITE, DIALECT_POSTGRES, DIALECT_MSSQL):
+        if self._dialect not in (DIALECT_SQLITE, DIALECT_POSTGRES, DIALECT_MYSQL, DIALECT_MSSQL):
             return data
-        vector_fields = self._vector_fields
-        if not vector_fields:
+        vector_fields = (
+            self._vector_fields
+            if self._dialect in (DIALECT_SQLITE, DIALECT_POSTGRES, DIALECT_MSSQL)
+            else []
+        )
+        json_fields = self._json_fields
+        if not vector_fields and not json_fields:
             return data
         out = dict(data)
         for name in vector_fields:
@@ -619,14 +656,27 @@ class AdapterTableClient(Generic[T]):
                 if any(math.isnan(v) or math.isinf(v) for v in parsed):
                     raise ValueError("Vector elements must be finite numbers")
                 out[name] = encode_vector(parsed) if self._dialect == DIALECT_SQLITE else json.dumps(parsed)
+        for name in json_fields:
+            if name not in out:
+                continue
+            value = out[name]
+            if unwrap_set and isinstance(value, dict) and set(value.keys()) == {"set"}:
+                out[name] = {"set": _encode_json_value(value["set"])}
+            else:
+                out[name] = _encode_json_value(value)
         return out
 
     def _decode_vector_fields(self, rows: List[Dict]) -> List[Dict]:
-        """Decodes `VECTOR(n)` columns back into lists of numbers after a read."""
-        if self._dialect not in (DIALECT_SQLITE, DIALECT_POSTGRES, DIALECT_MSSQL) or not rows:
+        """Decodes `VECTOR(n)` arrays and `JSON`/`JSONB` strings after a read."""
+        if self._dialect not in (DIALECT_SQLITE, DIALECT_POSTGRES, DIALECT_MYSQL, DIALECT_MSSQL) or not rows:
             return rows
-        names = self._vector_fields
-        if not names:
+        names = (
+            self._vector_fields
+            if self._dialect in (DIALECT_SQLITE, DIALECT_POSTGRES, DIALECT_MSSQL)
+            else []
+        )
+        json_names = self._json_fields
+        if not names and not json_names:
             return rows
         decoded = []
         for row in rows:
@@ -638,6 +688,15 @@ class AdapterTableClient(Generic[T]):
                     if values:
                         out[name] = values
                         changed = True
+            for name in json_names:
+                if name in out and isinstance(out[name], str):
+                    trimmed = out[name].strip()
+                    if trimmed:
+                        try:
+                            out[name] = json.loads(out[name])
+                            changed = True
+                        except Exception:
+                            pass
             decoded.append(out if changed else row)
         return decoded
 
@@ -809,7 +868,7 @@ class AdapterTableClient(Generic[T]):
         select = _resolve_select(self._model, select)
         include = _resolve_include(self._model, include)
         data, relation_writes = _split_relation_writes(self._model, data)
-        data = self._encode_vector_fields(data)
+        data = self._encode_vector_fields(data, unwrap_set=True)
 
         cols = [k for k, v in data.items() if v is not None]
         values = [data[c] for c in cols]
@@ -838,7 +897,7 @@ class AdapterTableClient(Generic[T]):
                     else f"INSERT INTO {self._table_sql} OUTPUT INSERTED.* DEFAULT VALUES"
                 )
                 try:
-                    rows = self._adapter.exec(mssql_insert, values)
+                    rows = self._decode_vector_fields(self._adapter.exec(mssql_insert, values))
                     created = rows[0] if rows else None
                 except Exception as err:
                     if "output clause without an into clause" not in str(err).lower():
@@ -856,10 +915,11 @@ class AdapterTableClient(Generic[T]):
                 self._adapter.execute(base_insert_sql, values)
 
             if created is None:
+                json_names = set(self._json_fields)
                 fallback_where = {
                     c: data[c]
                     for c in cols
-                    if not isinstance(data[c], (bytes, bytearray, memoryview))
+                    if c not in json_names and not isinstance(data[c], (bytes, bytearray, memoryview))
                 }
                 order_by = {id_name: "desc"} if id_name else None
                 created = self.find_first(where=fallback_where or None, order_by=order_by) or data
@@ -981,7 +1041,7 @@ class AdapterTableClient(Generic[T]):
         select = _resolve_select(self._model, select)
         include = _resolve_include(self._model, include)
         data, relation_writes = _split_relation_writes(self._model, data)
-        data = self._encode_vector_fields(data)
+        data = self._encode_vector_fields(data, unwrap_set=True)
         set_parts: List[str] = []
         set_values: List = []
         for col, val in data.items():
@@ -1029,7 +1089,7 @@ class AdapterTableClient(Generic[T]):
         params: Dict = {}
         where_sql = _parse_where(self._model, where, params, self._dialect, "w_")
         data = _normalize_write_data(self._model, data)
-        data = self._encode_vector_fields(data)
+        data = self._encode_vector_fields(data, unwrap_set=True)
         set_parts: List[str] = []
         set_values: List = []
         for col, val in data.items():

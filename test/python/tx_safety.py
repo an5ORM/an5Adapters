@@ -675,6 +675,77 @@ class PythonTransactionSafetyTest(unittest.TestCase):
         finally:
             set_adapter_metadata({})
 
+    def test_json_jsonb_roundtrip_across_sqlite_and_postgres_stub(self):
+        set_adapter_metadata(
+            {
+                "model_to_table": {"JsonDoc": "json_docs"},
+                "model_fields": {
+                    "JsonDoc": [
+                        {"name": "id", "type": "TEXT", "sql": "TEXT", "isId": True},
+                        {"name": "payload", "type": "JSONB", "sql": "JSONB", "isId": False},
+                        {"name": "tags", "type": "JSON", "sql": "JSON", "isId": False},
+                    ]
+                },
+            }
+        )
+        try:
+            with create_an5_adapter(":memory:") as db:
+                db.execute("CREATE TABLE json_docs (id TEXT PRIMARY KEY, payload JSON NOT NULL, tags JSON)")
+                table = db.table("JsonDoc")
+                created = table.create(
+                    data={"id": "j1", "payload": {"role": "admin", "ok": True}, "tags": ["a", "b"]}
+                )
+                self.assertEqual(created["payload"], {"role": "admin", "ok": True})
+                self.assertEqual(created["tags"], ["a", "b"])
+
+                updated = table.update(
+                    where={"id": "j1"},
+                    data={"payload": {"set": ["x", 2]}, "tags": False},
+                )
+                self.assertEqual(updated["payload"], ["x", 2])
+                self.assertIs(updated["tags"], False)
+
+                many = table.create_many(
+                    data=[
+                        {"id": "j2", "payload": {"batch": 1}, "tags": ["c"]},
+                        {"id": "j3", "payload": {"batch": 2}, "tags": None},
+                    ]
+                )
+                self.assertEqual(many["count"], 2)
+                fetched = table.find_first(where={"id": "j2"})
+                self.assertEqual(fetched["payload"], {"batch": 1})
+                self.assertEqual(fetched["tags"], ["c"])
+
+            captured = []
+            pg_adapter = An5Adapter("postgres://user:pw@localhost:5432/app")
+
+            def fake_exec(query, values=None):
+                captured.append(("exec", query, list(values or [])))
+                if query.startswith("INSERT INTO"):
+                    return [{"id": values[0], "payload": values[1], "tags": values[2]}]
+                return [{"id": "pg1", "payload": {"role": "admin"}, "tags": ["pg", "jsonb"]}]
+
+            def fake_execute(query, values=None):
+                captured.append(("execute", query, list(values or [])))
+                return 1
+
+            pg_adapter.exec = fake_exec  # type: ignore[method-assign]
+            pg_adapter.execute = fake_execute  # type: ignore[method-assign]
+            pg_table = pg_adapter.table("JsonDoc")
+            pg_created = pg_table.create(
+                data={"id": "pg1", "payload": {"role": "admin"}, "tags": ["pg", "jsonb"]}
+            )
+            self.assertEqual(captured[0][2][1], '{"role": "admin"}')
+            self.assertEqual(captured[0][2][2], '["pg", "jsonb"]')
+            self.assertEqual(pg_created["payload"], {"role": "admin"})
+            self.assertEqual(pg_created["tags"], ["pg", "jsonb"])
+
+            pg_table.update_many(where={"id": "pg1"}, data={"tags": {"set": {"nested": [1, 2]}}})
+            upd_many = [op for op in captured if op[0] == "execute" and op[1].startswith("UPDATE ")][0]
+            self.assertEqual(upd_many[2][0], '{"nested": [1, 2]}')
+        finally:
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()
