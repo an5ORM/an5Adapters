@@ -22,12 +22,17 @@ import type { AdapterTableClient, An5Adapter } from './an5Adapter';
 // signature, so explicit model props in TModels take effect instead of `any`.
 type AdapterMethodKeys =
   | 'dialect'
+  | 'vectorStore'
+  | 'vectorStoreOnly'
   | 'exec'
   | '$queryRawUnsafe'
   | '$executeRaw'
   | '$executeRawUnsafe'
   | '$connect'
   | '$disconnect'
+  | '$vectorHealth'
+  | '$listVectorCollections'
+  | '$nbaseHealth'
   | '$transaction'
   | '$begin'
   | 'table'

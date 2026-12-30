@@ -876,12 +876,18 @@ export class An5Adapter {
     return Boolean(this._listeners?.[event]?.length);
   }
 
-  $on(event: 'query' | 'error' | 'warn' | 'info' | string, callback: (...args: any[]) => void): this {
+  $on(event: 'query', callback: (event: An5QueryEvent) => void): this;
+  $on(event: 'error', callback: (event: An5ErrorEvent) => void): this;
+  $on(event: 'warn' | 'info' | (string & {}), callback: (...args: any[]) => void): this;
+  $on(event: string, callback: (...args: any[]) => void): this {
     if (!this._listeners[event]) this._listeners[event] = [];
     this._listeners[event].push(callback);
     return this;
   }
 
+  $off(event: 'query', callback: (event: An5QueryEvent) => void): this;
+  $off(event: 'error', callback: (event: An5ErrorEvent) => void): this;
+  $off(event: 'warn' | 'info' | (string & {}), callback: (...args: any[]) => void): this;
   $off(event: string, callback: (...args: any[]) => void): this {
     if (!this._listeners[event]) return this;
     this._listeners[event] = this._listeners[event].filter(cb => cb !== callback);
