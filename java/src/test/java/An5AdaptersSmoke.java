@@ -1960,6 +1960,48 @@ public final class An5AdaptersSmoke {
                       .where(map("status", map("notIn", list("PAID"), "mode", "insensitive"))))
               .size());
 
+      List<Object> inWithNull = new ArrayList<Object>();
+      inWithNull.add("PAID");
+      inWithNull.add(null);
+      SqlBuilder.Where pgInNull =
+          SqlBuilder.parseWhere(
+              map("note", map("in", inWithNull, "mode", "insensitive")),
+              Dialect.POSTGRES,
+              new LinkedHashMap<String, Object>(),
+              "");
+      equals(
+          "postgres in with null and insensitive",
+          "(LOWER(\"note\") IN (LOWER(?)) OR \"note\" IS NULL)",
+          pgInNull.sql);
+      SqlBuilder.Where pgNotInNull =
+          SqlBuilder.parseWhere(
+              map("note", map("notIn", inWithNull)),
+              Dialect.POSTGRES,
+              new LinkedHashMap<String, Object>(),
+              "");
+      equals(
+          "postgres notIn with null",
+          "(\"note\" NOT IN (?) AND \"note\" IS NOT NULL)",
+          pgNotInNull.sql);
+      List<Object> onlyNull = new ArrayList<Object>();
+      onlyNull.add(null);
+      equals(
+          "postgres in [null]",
+          "\"note\" IS NULL",
+          SqlBuilder.parseWhere(
+              map("note", map("in", onlyNull)),
+              Dialect.POSTGRES,
+              new LinkedHashMap<String, Object>(),
+              "").sql);
+      equals(
+          "postgres notIn [null]",
+          "\"note\" IS NOT NULL",
+          SqlBuilder.parseWhere(
+              map("note", map("notIn", onlyNull)),
+              Dialect.POSTGRES,
+              new LinkedHashMap<String, Object>(),
+              "").sql);
+
       SqlBuilder.Where pgInsensitive =
           SqlBuilder.parseWhere(
               map("status", map("contains", "paid", "mode", "insensitive")),

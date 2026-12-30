@@ -717,18 +717,40 @@ public enum SQLBuilder {
                 guard let values = asValueList(operand) else {
                     throw An5Error.invalidQuery("'\(op)' operator for field '\(label)' requires an array")
                 }
+                let negate = op == "notIn"
                 if values.isEmpty {
                     // `IN ()` is a syntax error in every dialect. An empty set can match nothing,
-                    // so it becomes 1=0; the negated form is true of every row, so 1=1.
-                    conditions.append(op == "in" ? "1=0" : "1=1")
+                    // so it becomes 1=0; the negated form is true of every row, so it becomes 1=1.
+                    conditions.append(negate ? "1=1" : "1=0")
                 } else {
-                    let allStrings = values.allSatisfy { $0 is String }
-                    let useLower = insensitive && allStrings
-                    let lhs = useLower ? "LOWER(\(expr))" : expr
-                    let ph = useLower ? "LOWER(\(placeholder))" : placeholder
-                    let sqlOp = op == "in" ? " IN (" : " NOT IN ("
-                    conditions.append(lhs + sqlOp + values.map { _ in ph }.joined(separator: ", ") + ")")
-                    parameters.append(contentsOf: values.map { SQLValue.encode($0) ?? .null })
+                    var hasNull = false
+                    var hasString = false
+                    var nonNull: [Any?] = []
+                    for item in values {
+                        if isNullValue(item) {
+                            hasNull = true
+                        } else {
+                            if item is String { hasString = true }
+                            nonNull.append(item)
+                        }
+                    }
+                    if nonNull.isEmpty {
+                        conditions.append(hasNull ? (negate ? "\(expr) IS NOT NULL" : "\(expr) IS NULL") : (negate ? "1=1" : "1=0"))
+                    } else {
+                        let useLower = insensitive && hasString
+                        let lhs = useLower ? "LOWER(\(expr))" : expr
+                        let phs = nonNull.map { item -> String in
+                            parameters.append(SQLValue.encode(item) ?? .null)
+                            return useLower && item is String ? "LOWER(\(placeholder))" : placeholder
+                        }
+                        let sqlOp = negate ? " NOT IN (" : " IN ("
+                        let listPred = lhs + sqlOp + phs.joined(separator: ", ") + ")"
+                        if hasNull {
+                            conditions.append(negate ? "(\(listPred) AND \(expr) IS NOT NULL)" : "(\(listPred) OR \(expr) IS NULL)")
+                        } else {
+                            conditions.append(listPred)
+                        }
+                    }
                 }
             default:
                 throw An5Error.invalidQuery("unsupported filter operator '\(op)' for field '\(label)'")

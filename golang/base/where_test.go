@@ -401,3 +401,41 @@ print(json.dumps([r[0] for r in db.execute(sql,p['args'])]))`, string(payload))
 		"user": map[string]interface{}{"is": nil},
 	}), []int{103})
 }
+
+func TestInAndNotInNullMembershipSafety(t *testing.T) {
+	pgPh := func(n int) string { return fmt.Sprintf("$%d", n) }
+
+	clause, args, err := TryBuildWhereWithModel(map[string]interface{}{
+		"tag": map[string]interface{}{"in": []interface{}{"alpha", nil}, "mode": "insensitive"},
+	}, "", DialectPostgres, pgPh)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if clause != `(LOWER("tag") IN (LOWER($1)) OR "tag" IS NULL)` || len(args) != 1 || args[0] != "alpha" {
+		t.Fatalf("unexpected IN null SQL: %s %#v", clause, args)
+	}
+
+	clause, args, err = TryBuildWhereWithModel(map[string]interface{}{
+		"tag": map[string]interface{}{"notIn": []interface{}{"alpha", nil}},
+	}, "", DialectPostgres, pgPh)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if clause != `("tag" NOT IN ($1) AND "tag" IS NOT NULL)` || len(args) != 1 || args[0] != "alpha" {
+		t.Fatalf("unexpected NOT IN null SQL: %s %#v", clause, args)
+	}
+
+	clause, args, err = TryBuildWhereWithModel(map[string]interface{}{
+		"tag": map[string]interface{}{"in": []interface{}{nil}},
+	}, "", DialectPostgres, pgPh)
+	if err != nil || clause != `"tag" IS NULL` || len(args) != 0 {
+		t.Fatalf("unexpected IN [nil] SQL: %s %#v %v", clause, args, err)
+	}
+
+	clause, args, err = TryBuildWhereWithModel(map[string]interface{}{
+		"tag": map[string]interface{}{"notIn": []interface{}{nil}},
+	}, "", DialectPostgres, pgPh)
+	if err != nil || clause != `"tag" IS NOT NULL` || len(args) != 0 {
+		t.Fatalf("unexpected NOT IN [nil] SQL: %s %#v %v", clause, args, err)
+	}
+}

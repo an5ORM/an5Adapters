@@ -603,25 +603,45 @@ fn build_expr_conditions_with_mode(
                 if items.is_empty() {
                     parts.push(if op == "in" { "1=0" } else { "1=1" }.to_string());
                 } else {
-                    let lower = insensitive && items.iter().any(|it| it.is_string());
-                    let phs: Vec<String> = items
-                        .iter()
-                        .map(|it| {
-                            let ps = push_arg(args, it.clone(), ph);
-                            if lower && it.is_string() {
-                                format!("LOWER({})", ps)
-                            } else {
-                                ps
-                            }
-                        })
-                        .collect();
-                    let lhs = if lower {
-                        format!("LOWER({})", expr)
+                    let negate = op == "notIn";
+                    let has_null = items.iter().any(|it| it.is_null());
+                    let non_null: Vec<&Value> = items.iter().filter(|it| !it.is_null()).collect();
+                    if non_null.is_empty() {
+                        parts.push(if negate {
+                            format!("{} IS NOT NULL", expr)
+                        } else {
+                            format!("{} IS NULL", expr)
+                        });
                     } else {
-                        expr.to_string()
-                    };
-                    let sql_kw = if op == "in" { "IN" } else { "NOT IN" };
-                    parts.push(format!("{} {} ({})", lhs, sql_kw, phs.join(", ")));
+                        let lower = insensitive && non_null.iter().any(|it| it.is_string());
+                        let phs: Vec<String> = non_null
+                            .iter()
+                            .map(|it| {
+                                let ps = push_arg(args, (*it).clone(), ph);
+                                if lower && it.is_string() {
+                                    format!("LOWER({})", ps)
+                                } else {
+                                    ps
+                                }
+                            })
+                            .collect();
+                        let lhs = if lower {
+                            format!("LOWER({})", expr)
+                        } else {
+                            expr.to_string()
+                        };
+                        let sql_kw = if negate { "NOT IN" } else { "IN" };
+                        let list_pred = format!("{} {} ({})", lhs, sql_kw, phs.join(", "));
+                        if has_null {
+                            if negate {
+                                parts.push(format!("({} AND {} IS NOT NULL)", list_pred, expr));
+                            } else {
+                                parts.push(format!("({} OR {} IS NULL)", list_pred, expr));
+                            }
+                        } else {
+                            parts.push(list_pred);
+                        }
+                    }
                 }
             }
             "mode" => {}
@@ -1132,5 +1152,49 @@ mod tests {
         }
 
         set_adapter_metadata(AdapterMetadata::default());
+    }
+
+    #[test]
+    fn in_and_not_in_handle_null_membership_safely() {
+        let ph = |n: usize| format!("${}", n);
+        let w_in = try_build_where_with_model(
+            &json!({ "tag": { "in": ["alpha", null], "mode": "insensitive" } }),
+            "",
+            Dialect::Postgres,
+            &ph,
+        )
+        .unwrap();
+        assert_eq!(w_in.clause, "(LOWER(\"tag\") IN (LOWER($1)) OR \"tag\" IS NULL)");
+        assert_eq!(w_in.args, vec![json!("alpha")]);
+
+        let w_not_in = try_build_where_with_model(
+            &json!({ "tag": { "notIn": ["alpha", null] } }),
+            "",
+            Dialect::Postgres,
+            &ph,
+        )
+        .unwrap();
+        assert_eq!(w_not_in.clause, "(\"tag\" NOT IN ($1) AND \"tag\" IS NOT NULL)");
+        assert_eq!(w_not_in.args, vec![json!("alpha")]);
+
+        let w_only_null = try_build_where_with_model(
+            &json!({ "tag": { "in": [null] } }),
+            "",
+            Dialect::Postgres,
+            &ph,
+        )
+        .unwrap();
+        assert_eq!(w_only_null.clause, "\"tag\" IS NULL");
+        assert!(w_only_null.args.is_empty());
+
+        let w_not_null = try_build_where_with_model(
+            &json!({ "tag": { "notIn": [null] } }),
+            "",
+            Dialect::Postgres,
+            &ph,
+        )
+        .unwrap();
+        assert_eq!(w_not_null.clause, "\"tag\" IS NOT NULL");
+        assert!(w_not_null.args.is_empty());
     }
 }

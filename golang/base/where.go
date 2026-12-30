@@ -583,17 +583,40 @@ func buildExprConditionsWithMode(expr string, label string, value interface{}, a
 				}
 				continue
 			}
+			hasNull := false
+			nonNull := make([]interface{}, 0, len(list))
+			for _, item := range list {
+				if item == nil {
+					hasNull = true
+				} else {
+					nonNull = append(nonNull, item)
+				}
+			}
+			if len(nonNull) == 0 {
+				if hasNull {
+					if op == "in" {
+						parts = append(parts, expr+" IS NULL")
+					} else {
+						parts = append(parts, expr+" IS NOT NULL")
+					}
+				} else if op == "in" {
+					parts = append(parts, "1=0")
+				} else {
+					parts = append(parts, "1=1")
+				}
+				continue
+			}
 			lower := false
 			if insensitive {
-				for _, item := range list {
+				for _, item := range nonNull {
 					if _, isStr := item.(string); isStr {
 						lower = true
 						break
 					}
 				}
 			}
-			phs := make([]string, 0, len(list))
-			for _, item := range list {
+			phs := make([]string, 0, len(nonNull))
+			for _, item := range nonNull {
 				if _, isStr := item.(string); lower && isStr {
 					phs = append(phs, "LOWER("+addArg(item)+")")
 				} else {
@@ -608,7 +631,16 @@ func buildExprConditionsWithMode(expr string, label string, value interface{}, a
 			if op == "notIn" {
 				sqlIn = "NOT IN"
 			}
-			parts = append(parts, fmt.Sprintf("%s %s (%s)", lhs, sqlIn, strings.Join(phs, ", ")))
+			listPred := fmt.Sprintf("%s %s (%s)", lhs, sqlIn, strings.Join(phs, ", "))
+			if hasNull {
+				if op == "notIn" {
+					parts = append(parts, fmt.Sprintf("(%s AND %s IS NOT NULL)", listPred, expr))
+				} else {
+					parts = append(parts, fmt.Sprintf("(%s OR %s IS NULL)", listPred, expr))
+				}
+			} else {
+				parts = append(parts, listPred)
+			}
 		default:
 			return nil, fmt.Errorf("unsupported filter operator '%s' for field '%s'", op, label)
 		}

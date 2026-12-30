@@ -926,6 +926,37 @@ INSERT INTO grp_orders VALUES
         });
         Check("notIn mode=insensitive ids", string.Join(",", notInCi.Select(r => r.Id)), "3,4");
 
+        // NULL-safe in/notIn membership (with insensitive mode and null-only lists)
+        var inNullRows = grpTbl.FindMany(new FindManyArgs
+        {
+            Where = new Dictionary<string, object>
+            {
+                { "note", new Dictionary<string, object> { { "in", new List<object> { "VIP", null } }, { "mode", "insensitive" } } },
+            },
+            OrderBy = new Dictionary<string, object> { { "id", "asc" } },
+        });
+        Check("in with null and mode=insensitive ids", string.Join(",", inNullRows.Select(r => r.Id)), "1,2,4");
+
+        var notInNullRows = grpTbl.FindMany(new FindManyArgs
+        {
+            Where = new Dictionary<string, object>
+            {
+                { "note", new Dictionary<string, object> { { "notIn", new List<object> { "VIP", null } }, { "mode", "insensitive" } } },
+            },
+            OrderBy = new Dictionary<string, object> { { "id", "asc" } },
+        });
+        Check("notIn with null and mode=insensitive ids", string.Join(",", notInNullRows.Select(r => r.Id)), "3");
+
+        var onlyNullRows = grpTbl.FindMany(new FindManyArgs
+        {
+            Where = new Dictionary<string, object>
+            {
+                { "note", new Dictionary<string, object> { { "in", new List<object> { null } } } },
+            },
+            OrderBy = new Dictionary<string, object> { { "id", "asc" } },
+        });
+        Check("in [null] ids", string.Join(",", onlyNullRows.Select(r => r.Id)), "2,4");
+
         // Aggregate with per-field _count and string min/max preservation
         var agg = grpTbl.Aggregate(new AggregateArgs
         {

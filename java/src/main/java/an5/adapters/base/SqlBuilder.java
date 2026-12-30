@@ -733,30 +733,43 @@ public final class SqlBuilder {
           throw new IllegalArgumentException("'" + op + "' operator for field '" + label + "' requires a list");
         }
         Collection<?> values = (Collection<?>) operand;
-        boolean emptyIsFalse = "in".equals(op);
+        boolean negate = "notIn".equals(op);
         if (values.isEmpty()) {
           // `IN ()` is a syntax error in every dialect. An empty set can match nothing, so it
           // becomes 1=0; the negated form is true of every row, so it becomes 1=1.
-          conditions.add(emptyIsFalse ? "1=0" : "1=1");
+          conditions.add(negate ? "1=1" : "1=0");
         } else {
-          boolean allStrings = true;
+          boolean hasNull = false;
+          boolean hasString = false;
+          List<Object> nonNull = new ArrayList<Object>();
           for (Object item : values) {
-            if (!(item instanceof String)) {
-              allStrings = false;
-              break;
+            if (item == null) {
+              hasNull = true;
+            } else {
+              if (item instanceof String) hasString = true;
+              nonNull.add(item);
             }
           }
-          boolean useLower = insensitive && allStrings;
-          List<String> placeholders = new ArrayList<String>();
-          int idx = 0;
-          for (Object item : values) {
-            putParam(params, paramName + "_" + op + idx, item);
-            placeholders.add(useLower ? "LOWER(" + placeholder + ")" : placeholder);
-            idx++;
+          if (nonNull.isEmpty()) {
+            conditions.add(hasNull ? (negate ? expr + " IS NOT NULL" : expr + " IS NULL") : (negate ? "1=1" : "1=0"));
+          } else {
+            boolean useLower = insensitive && hasString;
+            List<String> placeholders = new ArrayList<String>();
+            int idx = 0;
+            for (Object item : nonNull) {
+              putParam(params, paramName + "_" + op + idx, item);
+              placeholders.add(useLower && item instanceof String ? "LOWER(" + placeholder + ")" : placeholder);
+              idx++;
+            }
+            String lhs = useLower ? "LOWER(" + expr + ")" : expr;
+            String sqlOp = negate ? " NOT IN (" : " IN (";
+            String listPred = lhs + sqlOp + join(placeholders, ", ") + ")";
+            if (hasNull) {
+              conditions.add(negate ? "(" + listPred + " AND " + expr + " IS NOT NULL)" : "(" + listPred + " OR " + expr + " IS NULL)");
+            } else {
+              conditions.add(listPred);
+            }
           }
-          String lhs = useLower ? "LOWER(" + expr + ")" : expr;
-          String sqlOp = emptyIsFalse ? " IN (" : " NOT IN (";
-          conditions.add(lhs + sqlOp + join(placeholders, ", ") + ")");
         }
       } else {
         throw new IllegalArgumentException(

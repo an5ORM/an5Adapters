@@ -50,4 +50,34 @@ final class QuerySemanticsTests: XCTestCase {
             XCTAssertEqual(actual, expected, name)
         }
     }
+
+    func testInAndNotInNullMembershipSafety() throws {
+        let inClause = try SQLBuilder.buildWhere(
+            ["tag": ["in": ["alpha", nil] as [Any?], "mode": "insensitive"]],
+            dialect: .postgres
+        )
+        XCTAssertEqual(inClause.sql, #"(LOWER("tag") IN (LOWER(?)) OR "tag" IS NULL)"#)
+        XCTAssertEqual(inClause.parameters.count, 1)
+
+        let notInClause = try SQLBuilder.buildWhere(
+            ["tag": ["notIn": ["alpha", nil] as [Any?]]],
+            dialect: .postgres
+        )
+        XCTAssertEqual(notInClause.sql, #"("tag" NOT IN (?) AND "tag" IS NOT NULL)"#)
+        XCTAssertEqual(notInClause.parameters.count, 1)
+
+        let onlyNull = try SQLBuilder.buildWhere(
+            ["tag": ["in": [nil] as [Any?]]],
+            dialect: .postgres
+        )
+        XCTAssertEqual(onlyNull.sql, #""tag" IS NULL"#)
+        XCTAssertTrue(onlyNull.parameters.isEmpty)
+
+        let notNull = try SQLBuilder.buildWhere(
+            ["tag": ["notIn": [nil] as [Any?]]],
+            dialect: .postgres
+        )
+        XCTAssertEqual(notNull.sql, #""tag" IS NOT NULL"#)
+        XCTAssertTrue(notNull.parameters.isEmpty)
+    }
 }

@@ -1118,31 +1118,45 @@ namespace An5Orm
                     {
                         if (opVal == null || opVal is string || opVal is byte[] || opVal is System.Collections.IDictionary || !(opVal is System.Collections.IEnumerable seq))
                             throw new ArgumentException($"'{op}' operator on field '{label}' requires a collection.");
-                        var items = new List<object>();
-                        var allStrings = true;
+                        var negate = op == "notIn";
+                        var hasNull = false;
+                        var nonNull = new List<object>();
+                        var hasString = false;
                         foreach (var v in seq)
                         {
-                            if (!(v is string)) allStrings = false;
-                            items.Add(v);
+                            if (v == null || v is DBNull)
+                            {
+                                hasNull = true;
+                                continue;
+                            }
+                            if (v is string) hasString = true;
+                            nonNull.Add(v);
                         }
-                        if (items.Count == 0)
+                        if (nonNull.Count == 0)
                         {
-                            conditions.Add(op == "in" ? "1=0" : "1=1");
+                            if (hasNull)
+                                conditions.Add(negate ? $"{expr} IS NOT NULL" : $"{expr} IS NULL");
+                            else
+                                conditions.Add(negate ? "1=1" : "1=0");
                             break;
                         }
-                        var useLower = insensitive && allStrings;
-                        var phs = new List<string>(items.Count);
-                        for (var idx = 0; idx < items.Count; idx++)
+                        var useLower = insensitive && hasString;
+                        var phs = new List<string>(nonNull.Count);
+                        for (var idx = 0; idx < nonNull.Count; idx++)
                         {
-                            var pn = op == "in" ? $"{baseName}_in{idx}" : $"{baseName}_notin{idx}";
-                            parameters[pn] = items[idx];
+                            var pn = negate ? $"{baseName}_notin{idx}" : $"{baseName}_in{idx}";
+                            parameters[pn] = nonNull[idx];
                             var ph = Placeholder(pn);
-                            phs.Add(useLower ? $"LOWER({ph})" : ph);
+                            phs.Add(useLower && nonNull[idx] is string ? $"LOWER({ph})" : ph);
                         }
                         var lhs = useLower ? $"LOWER({expr})" : expr;
-                        conditions.Add(op == "in"
-                            ? $"{lhs} IN ({string.Join(", ", phs)})"
-                            : $"{lhs} NOT IN ({string.Join(", ", phs)})");
+                        var listPred = negate
+                            ? $"{lhs} NOT IN ({string.Join(", ", phs)})"
+                            : $"{lhs} IN ({string.Join(", ", phs)})";
+                        if (hasNull)
+                            conditions.Add(negate ? $"({listPred} AND {expr} IS NOT NULL)" : $"({listPred} OR {expr} IS NULL)");
+                        else
+                            conditions.Add(listPred);
                         break;
                     }
                 }
