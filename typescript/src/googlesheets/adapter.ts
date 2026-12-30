@@ -6,6 +6,8 @@ import { SheetsTableClient } from './tableClient';
 import { SheetMeta } from './types';
 import { withRetry } from './retry';
 import { createAdapterProxy } from '../base/metadata';
+import { normalizeTransactionOptions } from '../base/sql';
+import type { TransactionOptions } from '../base/types';
 
 // ─── Fetch-based API proxy for OAuth Access Token / API Key (browser-compatible) ──
 
@@ -234,11 +236,35 @@ export class An5SheetsAdapter {
     return this.$executeRaw(query, ...values);
   }
 
-  async $transaction<R>(fn: (tx: An5SheetsAdapter) => Promise<R>, _options?: { timeout?: number }): Promise<R>;
-  async $transaction<R>(list: Promise<R>[]): Promise<R[]>;
-  async $transaction(fn: any, _options?: any): Promise<any> {
-    if (typeof fn === 'function') return fn(this);
-    return Promise.all(fn);
+  async $transaction<R>(fn: (tx: An5SheetsAdapter) => Promise<R>, options?: TransactionOptions): Promise<R>;
+  async $transaction<R>(list: Promise<R>[], options?: TransactionOptions): Promise<R[]>;
+  async $transaction(fn: any, options?: TransactionOptions): Promise<any> {
+    const normalized = normalizeTransactionOptions(options, 'googlesheets');
+    if (typeof fn !== 'function') {
+      return Promise.all(fn);
+    }
+    if (normalized.timeoutMs === undefined) {
+      return fn(this);
+    }
+    const timeoutMs = normalized.timeoutMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const fnPromise = Promise.resolve().then(() => fn(this));
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Transaction timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        if (typeof (timer as any).unref === 'function') {
+          (timer as any).unref();
+        }
+      });
+      fnPromise.catch(() => {});
+      return await Promise.race([fnPromise, timeoutPromise]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   table<T = any>(modelName: string): SheetsTableClient<T> {

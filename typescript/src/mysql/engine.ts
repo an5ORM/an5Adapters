@@ -1,5 +1,5 @@
-import type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle } from '../base/types';
-import { substituteNamedParameters } from '../base/sql';
+import type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle, TransactionOptions } from '../base/types';
+import { normalizeTransactionOptions, substituteNamedParameters } from '../base/sql';
 
 // ─── MySQL Engine ──────────────────────────────────────────────────────────────────
 
@@ -202,7 +202,8 @@ export class MysqlEngine implements QueryEngine {
 
   async disconnect(): Promise<void> { await this.pool.end(); }
 
-  async beginTransaction(): Promise<TransactionHandle> {
+  async beginTransaction(options?: TransactionOptions): Promise<TransactionHandle> {
+    const normalized = normalizeTransactionOptions(options, 'mysql');
     const conn = await this.pool.getConnection();
     let released = false;
     const release = (broken = false) => {
@@ -216,21 +217,29 @@ export class MysqlEngine implements QueryEngine {
     };
 
     try {
+      // SET TRANSACTION ISOLATION LEVEL applies only to the immediately following
+      // transaction when issued before BEGIN / START TRANSACTION.
+      if (normalized.isolationSql) {
+        await conn.query(`SET TRANSACTION ISOLATION LEVEL ${normalized.isolationSql}`);
+      }
       await conn.beginTransaction();
     } catch (err) {
       release(true);
       throw err;
     }
 
+    const querySpec = (text: string) =>
+      normalized.timeoutMs !== undefined ? { sql: text, timeout: normalized.timeoutMs } : text;
+
     return {
       exec: async <T>(q: string, p?: Record<string, any>) => {
         const { text, values } = transformMysqlParams(q, p);
-        const [rows] = await conn.query(text, values);
+        const [rows] = await conn.query(querySpec(text), values);
         return rows as T[];
       },
       executeRaw: async (q: string, p?: Record<string, any>) => {
         const { text, values } = transformMysqlParams(q, p);
-        const [result] = await conn.query(text, values);
+        const [result] = await conn.query(querySpec(text), values);
         return (result as any).affectedRows ?? 0;
       },
       commit: async () => {

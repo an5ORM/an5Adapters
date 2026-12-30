@@ -589,6 +589,18 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                 if len(pooled_rows) != 4:
                     raise AssertionError(f"{label}: expected 4 concurrent pooled tx rows, got {len(pooled_rows)}")
 
+                def _iso_tx(tx_adapter):
+                    iso = tx_adapter.query_raw("SHOW transaction_isolation")[0]["transaction_isolation"]
+                    stmt_to = tx_adapter.query_raw("SHOW statement_timeout")[0]["statement_timeout"]
+                    return iso, stmt_to
+
+                iso_val, stmt_to_val = adapter.transaction(_iso_tx, isolation_level="Serializable", timeout=5)
+                if iso_val != "serializable" or stmt_to_val != "5s":
+                    raise AssertionError(f"{label}: expected serializable + 5s timeout, got {(iso_val, stmt_to_val)!r}")
+                default_iso = adapter.query_raw("SHOW transaction_isolation")[0]["transaction_isolation"]
+                if default_iso != "read committed":
+                    raise AssertionError(f"{label}: expected pool connection to remain read committed, got {default_iso!r}")
+
                 if conn_str.lower().startswith(("postgres://", "postgresql://")):
                     from urllib.parse import parse_qs, unquote, urlparse
 

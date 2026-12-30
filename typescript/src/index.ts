@@ -8,7 +8,9 @@ export {
   assertCompatibleContractVersion,
   SUPPORTED_CONTRACT_MAJOR,
 } from './an5Adapter';
-export { An5NotFoundError, parseWhere, buildHaving, buildOrderBy, quote } from './base/sql';
+export { An5NotFoundError, parseWhere, buildHaving, buildOrderBy, quote, normalizeTransactionOptions } from './base/sql';
+export type { NormalizedTransactionOptions, TransactionIsolationSql } from './base/sql';
+export type { TransactionIsolationLevel, TransactionOptions } from './base/types';
 export { resolveRelationKeys } from './base/metadata';
 export {
   NBaseVectorClient,

@@ -1,5 +1,5 @@
-import type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle } from '../base/types';
-import { substituteNamedParameters } from '../base/sql';
+import type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle, TransactionOptions } from '../base/types';
+import { normalizeTransactionOptions, substituteNamedParameters } from '../base/sql';
 
 // ─── PostgreSQL Engine ─────────────────────────────────────────────────────────────
 
@@ -260,7 +260,8 @@ export class PostgresEngine implements QueryEngine {
 
   async disconnect(): Promise<void> { await this.pool.end(); }
 
-  async beginTransaction(): Promise<TransactionHandle> {
+  async beginTransaction(options?: TransactionOptions): Promise<TransactionHandle> {
+    const normalized = normalizeTransactionOptions(options, 'postgres');
     const client = await this.pool.connect();
     let released = false;
     const release = (err?: unknown) => {
@@ -271,7 +272,18 @@ export class PostgresEngine implements QueryEngine {
 
     try {
       await client.query('BEGIN');
+      if (normalized.isolationSql) {
+        await client.query(`SET TRANSACTION ISOLATION LEVEL ${normalized.isolationSql}`);
+      }
+      if (normalized.timeoutMs !== undefined) {
+        await client.query(`SET LOCAL statement_timeout = ${normalized.timeoutMs}`);
+      }
     } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // Best-effort rollback if setup fails after BEGIN.
+      }
       release(err);
       throw err;
     }

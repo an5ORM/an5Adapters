@@ -1,4 +1,5 @@
-import type { Dialect, QueryEngine, TransactionHandle } from '../base/types';
+import type { Dialect, QueryEngine, TransactionHandle, TransactionOptions } from '../base/types';
+import { normalizeTransactionOptions } from '../base/sql';
 import { SqliteVectorSupport } from './vector';
 
 // ─── Browser SQLite Driver & Config ──────────────────────────────────────────────────
@@ -184,23 +185,57 @@ export class SqliteBrowserEngine implements QueryEngine {
     }
   }
 
-  async beginTransaction(): Promise<TransactionHandle> {
-    await this.executeRaw('BEGIN');
+  async beginTransaction(options?: TransactionOptions): Promise<TransactionHandle> {
+    const normalized = normalizeTransactionOptions(options, 'sqlite');
+    let previousReadUncommitted: number | null = null;
+
+    if (normalized.isolationLevel) {
+      const rows = await this.exec<Record<string, any>>('PRAGMA read_uncommitted');
+      previousReadUncommitted = rows[0] ? Number(Object.values(rows[0])[0] ?? 0) : 0;
+      const targetReadUncommitted = normalized.isolationLevel === 'ReadUncommitted' ? 1 : 0;
+      await this.executeRaw(`PRAGMA read_uncommitted = ${targetReadUncommitted}`);
+    }
+
+    const restorePragma = async () => {
+      if (previousReadUncommitted !== null) {
+        const restoreValue = previousReadUncommitted;
+        previousReadUncommitted = null;
+        await this.executeRaw(`PRAGMA read_uncommitted = ${restoreValue}`);
+      }
+    };
+
+    try {
+      await this.executeRaw('BEGIN');
+    } catch (err) {
+      try {
+        await restorePragma();
+      } catch {
+        // Ignore cleanup failure after BEGIN error.
+      }
+      throw err;
+    }
+
     let done = false;
 
     return {
       exec: async <T>(q: string, p?: Record<string, any>) => this.exec<T>(q, p),
       executeRaw: async (q: string, p?: Record<string, any>) => this.executeRaw(q, p),
       commit: async () => {
-        if (!done) {
+        if (done) return;
+        try {
           await this.executeRaw('COMMIT');
+        } finally {
           done = true;
+          await restorePragma();
         }
       },
       rollback: async () => {
-        if (!done) {
+        if (done) return;
+        try {
           await this.executeRaw('ROLLBACK');
+        } finally {
           done = true;
+          await restorePragma();
         }
       },
     };

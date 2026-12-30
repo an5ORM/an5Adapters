@@ -1,8 +1,14 @@
 const assert = require('assert');
 const { test } = require('node:test');
 const sql = require('mssql');
-const { transformPostgresParams } = require('../dist/postgres/engine.js');
+const { PostgresEngine, transformPostgresParams } = require('../dist/postgres/engine.js');
+const { MysqlEngine } = require('../dist/mysql/engine.js');
 const { MssqlEngine, parseMssqlConnectionString } = require('../dist/mssql/engine.js');
+const {
+  An5Adapter,
+  executorFromAdapter,
+  normalizeTransactionOptions,
+} = require('../dist/index.js');
 
 // ─── transformPostgresParams ───────────────────────────────────────────────────────
 
@@ -225,4 +231,216 @@ test('MssqlEngine.beginTransaction guards double rollback and skips commit after
       assert.strictEqual(commitCalls, 0);
     },
   );
+});
+
+// ─── Transaction IsolationLevel & Timeout ─────────────────────────────────────────
+
+test('normalizeTransactionOptions validates isolationLevel, timeout, and dialect support', () => {
+  assert.deepStrictEqual(normalizeTransactionOptions(undefined, 'postgres'), {});
+  assert.deepStrictEqual(normalizeTransactionOptions({ isolationLevel: 'READ_COMMITTED', timeout: 250 }, 'postgres'), {
+    isolationLevel: 'ReadCommitted',
+    isolationSql: 'READ COMMITTED',
+    timeoutMs: 250,
+  });
+  assert.deepStrictEqual(normalizeTransactionOptions({ isolationLevel: 'snapshot', timeout: 1.2 }, 'mssql'), {
+    isolationLevel: 'Snapshot',
+    isolationSql: 'SNAPSHOT',
+    timeoutMs: 2,
+  });
+
+  assert.throws(() => normalizeTransactionOptions('bad', 'postgres'), /must be an object/);
+  assert.throws(() => normalizeTransactionOptions({ isolationLevel: 'Bogus' }, 'postgres'), /Unsupported transaction isolationLevel/);
+  assert.throws(() => normalizeTransactionOptions({ timeout: 0 }, 'postgres'), /positive finite number/);
+  assert.throws(() => normalizeTransactionOptions({ timeout: Number.NaN }, 'postgres'), /positive finite number/);
+  assert.throws(() => normalizeTransactionOptions({ isolationLevel: 'Snapshot' }, 'postgres'), /do not support Snapshot/);
+  assert.throws(() => normalizeTransactionOptions({ isolationLevel: 'Snapshot' }, 'mysql'), /do not support Snapshot/);
+  assert.throws(() => normalizeTransactionOptions({ isolationLevel: 'ReadCommitted' }, 'sqlite'), /SQLite only supports Serializable and ReadUncommitted/);
+  assert.throws(() => normalizeTransactionOptions({ isolationLevel: 'RepeatableRead' }, 'sqlite'), /SQLite only supports Serializable and ReadUncommitted/);
+  assert.throws(() => normalizeTransactionOptions({ isolationLevel: 'ReadCommitted' }, 'googlesheets'), /Google Sheets adapter/);
+});
+
+test('PostgresEngine.beginTransaction sets transaction-local isolationLevel and statement_timeout', async () => {
+  const queries = [];
+  let releasedErr;
+  const fakeClient = {
+    query: async (text) => {
+      queries.push(text);
+      return { rows: [], rowCount: 0 };
+    },
+    release: (err) => {
+      releasedErr = err;
+    },
+  };
+  const engine = Object.create(PostgresEngine.prototype);
+  engine.dialect = 'postgres';
+  engine.pool = { connect: async () => fakeClient };
+
+  const tx = await engine.beginTransaction({ isolationLevel: 'Serializable', timeout: 450 });
+  assert.deepStrictEqual(queries, [
+    'BEGIN',
+    'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE',
+    'SET LOCAL statement_timeout = 450',
+  ]);
+  await tx.commit();
+  assert.strictEqual(queries[queries.length - 1], 'COMMIT');
+  assert.strictEqual(releasedErr, undefined);
+});
+
+test('PostgresEngine.beginTransaction rolls back and releases client if isolation setup fails', async () => {
+  const queries = [];
+  let releasedErr;
+  const fakeClient = {
+    query: async (text) => {
+      queries.push(text);
+      if (text.startsWith('SET TRANSACTION')) {
+        throw new Error('isolation error');
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    release: (err) => {
+      releasedErr = err;
+    },
+  };
+  const engine = Object.create(PostgresEngine.prototype);
+  engine.dialect = 'postgres';
+  engine.pool = { connect: async () => fakeClient };
+
+  await assert.rejects(() => engine.beginTransaction({ isolationLevel: 'RepeatableRead' }), /isolation error/);
+  assert.deepStrictEqual(queries, [
+    'BEGIN',
+    'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',
+    'ROLLBACK',
+  ]);
+  assert.ok(releasedErr instanceof Error && releasedErr.message === 'isolation error');
+});
+
+test('MysqlEngine.beginTransaction sets isolation before BEGIN and applies query timeout', async () => {
+  const events = [];
+  const fakeConn = {
+    query: async (spec, values) => {
+      events.push({ op: 'query', spec, values });
+      return [[], { affectedRows: 0 }];
+    },
+    beginTransaction: async () => {
+      events.push({ op: 'begin' });
+    },
+    commit: async () => {
+      events.push({ op: 'commit' });
+    },
+    rollback: async () => {
+      events.push({ op: 'rollback' });
+    },
+    release: () => {
+      events.push({ op: 'release' });
+    },
+    destroy: () => {
+      events.push({ op: 'destroy' });
+    },
+  };
+  const engine = Object.create(MysqlEngine.prototype);
+  engine.dialect = 'mysql';
+  engine.pool = { getConnection: async () => fakeConn };
+
+  const tx = await engine.beginTransaction({ isolationLevel: 'RepeatableRead', timeout: 350 });
+  await tx.exec('SELECT 1');
+  await tx.commit();
+
+  assert.strictEqual(events[0].op, 'query');
+  assert.strictEqual(events[0].spec, 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+  assert.strictEqual(events[1].op, 'begin');
+  assert.deepStrictEqual(events[2].spec, { sql: 'SELECT 1', timeout: 350 });
+  assert.strictEqual(events[3].op, 'commit');
+  assert.strictEqual(events[4].op, 'release');
+});
+
+test('MssqlEngine.beginTransaction forwards mapped sql.ISOLATION_LEVEL to tx.begin()', async () => {
+  const beginArgs = [];
+  await withFakeMssqlTransaction(
+    class FakeTransaction {
+      async begin(level) {
+        beginArgs.push(level);
+      }
+      async commit() {}
+      async rollback() {}
+    },
+    async () => {
+      const engine = createFakeMssqlEngine();
+      const tx = await engine.beginTransaction({ isolationLevel: 'Snapshot' });
+      await tx.commit();
+      assert.deepStrictEqual(beginArgs, [sql.ISOLATION_LEVEL.SNAPSHOT]);
+    },
+  );
+});
+
+test('Sqlite An5Adapter enforces ReadUncommitted PRAGMA inside $transaction and restores after commit/rollback', async () => {
+  const adapter = new An5Adapter({ connectionString: 'sqlite::memory:' });
+  await adapter.$connect();
+  try {
+    await adapter.$executeRaw('CREATE TABLE items (id TEXT PRIMARY KEY)');
+
+    const duringTx = await adapter.$transaction(
+      async (tx) => {
+        const rows = await tx.exec('PRAGMA read_uncommitted');
+        return Number(Object.values(rows[0])[0]);
+      },
+      { isolationLevel: 'ReadUncommitted' },
+    );
+    assert.strictEqual(duringTx, 1);
+
+    const afterCommit = await adapter.exec('PRAGMA read_uncommitted');
+    assert.strictEqual(Number(Object.values(afterCommit[0])[0]), 0);
+
+    await assert.rejects(
+      () => adapter.$transaction(async () => { throw new Error('boom'); }, { isolationLevel: 'ReadUncommitted' }),
+      /boom/,
+    );
+    const afterRollback = await adapter.exec('PRAGMA read_uncommitted');
+    assert.strictEqual(Number(Object.values(afterRollback[0])[0]), 0);
+
+    const interactiveTx = await adapter.$begin({ isolationLevel: 'ReadUncommitted' });
+    const interactiveRows = await interactiveTx.exec('PRAGMA read_uncommitted');
+    assert.strictEqual(Number(Object.values(interactiveRows[0])[0]), 1);
+    await interactiveTx.$commit();
+    const afterInteractive = await adapter.exec('PRAGMA read_uncommitted');
+    assert.strictEqual(Number(Object.values(afterInteractive[0])[0]), 0);
+  } finally {
+    await adapter.$disconnect();
+  }
+});
+
+test('An5Adapter.$transaction enforces callback timeout, aborts tx handle, and rolls back', async () => {
+  const adapter = new An5Adapter({ connectionString: 'sqlite::memory:' });
+  await adapter.$connect();
+  try {
+    await adapter.$executeRaw('CREATE TABLE items (id TEXT PRIMARY KEY)');
+    let capturedTx = null;
+    await assert.rejects(
+      () => adapter.$transaction(
+        async (tx) => {
+          capturedTx = tx;
+          await tx.$executeRaw('INSERT INTO items (id) VALUES (?)', 'should_rollback');
+          await new Promise((resolve) => setTimeout(resolve, 120));
+        },
+        { timeout: 25 },
+      ),
+      /Transaction timed out after 25ms/,
+    );
+
+    const rows = await adapter.exec('SELECT id FROM items');
+    assert.deepStrictEqual(rows, []);
+    await assert.rejects(() => capturedTx.exec('SELECT 1'), /Transaction timed out after 25ms/);
+
+    const executor = executorFromAdapter(adapter);
+    let observedIso;
+    await executor.transaction(
+      async (txExec) => {
+        const res = await txExec('PRAGMA read_uncommitted');
+        observedIso = Number(Object.values(res[0])[0]);
+      },
+      { isolationLevel: 'ReadUncommitted' },
+    );
+    assert.strictEqual(observedIso, 1);
+  } finally {
+    await adapter.$disconnect();
+  }
 });

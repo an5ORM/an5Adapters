@@ -499,6 +499,23 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
     const concurrentRows = await parents.findMany({ where: { id: { in: concurrentIds } }, orderBy: { id: 'asc' } });
     assert.deepStrictEqual(concurrentRows.map((r) => r.id), concurrentIds, 'postgres: concurrent pooled transactions committed cleanly');
 
+    // Transaction isolationLevel & timeout on live PostgreSQL (and zero leak to pool)
+    const txIsoCheck = await adapter.$transaction(
+      async (tx) => {
+        const isoRows = await tx.exec('SHOW transaction_isolation');
+        const timeoutRows = await tx.exec('SHOW statement_timeout');
+        return {
+          isolation: isoRows[0]?.transaction_isolation,
+          statementTimeout: timeoutRows[0]?.statement_timeout,
+        };
+      },
+      { isolationLevel: 'Serializable', timeout: 5000 },
+    );
+    assert.strictEqual(txIsoCheck.isolation, 'serializable', 'postgres: transaction isolationLevel applied inside $transaction');
+    assert.strictEqual(txIsoCheck.statementTimeout, '5s', 'postgres: SET LOCAL statement_timeout applied inside $transaction');
+    const afterPoolIso = await adapter.exec('SHOW transaction_isolation');
+    assert.strictEqual(afterPoolIso[0]?.transaction_isolation, 'read committed', 'postgres: pool connections keep default read committed isolation');
+
     // update() mutating a column filtered in `where` must still return the updated row cleanly
     const updatedViaFilteredCol = await parents.update({
       where: { note: 'new', groupTag: null },

@@ -1,5 +1,6 @@
 import sql from 'mssql';
-import type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle } from '../base/types';
+import type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle, TransactionIsolationLevel, TransactionOptions } from '../base/types';
+import { normalizeTransactionOptions } from '../base/sql';
 
 // ─── MSSQL Connection Config ───────────────────────────────────────────────────────
 
@@ -209,11 +210,23 @@ export class MssqlEngine implements QueryEngine {
     }
   }
 
-  async beginTransaction(): Promise<TransactionHandle> {
+  async beginTransaction(options?: TransactionOptions): Promise<TransactionHandle> {
+    const normalized = normalizeTransactionOptions(options, 'mssql');
+    const isolationMap: Record<TransactionIsolationLevel, number> = {
+      ReadUncommitted: sql.ISOLATION_LEVEL.READ_UNCOMMITTED,
+      ReadCommitted: sql.ISOLATION_LEVEL.READ_COMMITTED,
+      RepeatableRead: sql.ISOLATION_LEVEL.REPEATABLE_READ,
+      Serializable: sql.ISOLATION_LEVEL.SERIALIZABLE,
+      Snapshot: sql.ISOLATION_LEVEL.SNAPSHOT,
+    };
     const pool = await this.getPool();
     const tx = new sql.Transaction(pool);
     try {
-      await tx.begin();
+      if (normalized.isolationLevel) {
+        await tx.begin(isolationMap[normalized.isolationLevel]);
+      } else {
+        await tx.begin();
+      }
     } catch (err) {
       try {
         await tx.rollback();

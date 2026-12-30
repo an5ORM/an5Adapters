@@ -24,6 +24,7 @@ from .sql import (
     normalize_cursor_pagination,
     normalize_distinct_fields,
     normalize_omit_fields,
+    normalize_transaction_options,
     prepare_raw_query,
     resolve_relation_keys,
 )

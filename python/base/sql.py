@@ -1,3 +1,4 @@
+import math
 import re
 from dataclasses import fields as dc_fields, is_dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -906,4 +907,52 @@ def prepare_raw_query(query: str, values: List[Any], dialect: str) -> Tuple[str,
             return "".join(rewritten), list(values)
 
     return query, list(values)
+
+
+_ISOLATION_LEVEL_MAP: Dict[str, Tuple[str, str]] = {
+    "readuncommitted": ("ReadUncommitted", "READ UNCOMMITTED"),
+    "readcommitted": ("ReadCommitted", "READ COMMITTED"),
+    "repeatableread": ("RepeatableRead", "REPEATABLE READ"),
+    "serializable": ("Serializable", "SERIALIZABLE"),
+    "snapshot": ("Snapshot", "SNAPSHOT"),
+}
+
+
+def normalize_transaction_options(
+    isolation_level: Optional[str] = None,
+    timeout: Optional[float] = None,
+    dialect: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[float], Optional[int]]:
+    """Validate transaction isolation_level and timeout (seconds) per dialect."""
+    canonical_level: Optional[str] = None
+    sql_level: Optional[str] = None
+
+    if isolation_level is not None:
+        if not isinstance(isolation_level, str) or not isolation_level.strip():
+            raise ValueError("Transaction isolation_level must be a non-empty string")
+        key = re.sub(r"[\s_-]+", "", isolation_level.strip().lower())
+        mapped = _ISOLATION_LEVEL_MAP.get(key)
+        if mapped is None:
+            raise ValueError(
+                f'Unsupported transaction isolation_level: "{isolation_level}". '
+                "Expected one of ReadUncommitted, ReadCommitted, RepeatableRead, Serializable, or Snapshot."
+            )
+        canonical_level, sql_level = mapped
+        if dialect in (DIALECT_POSTGRES, DIALECT_MYSQL) and canonical_level == "Snapshot":
+            raise ValueError(f"{dialect} transactions do not support Snapshot isolation_level")
+        if dialect == DIALECT_SQLITE and canonical_level not in ("Serializable", "ReadUncommitted"):
+            raise ValueError(
+                "SQLite only supports Serializable and ReadUncommitted transaction isolation levels; "
+                f'received "{canonical_level}"'
+            )
+
+    timeout_sec: Optional[float] = None
+    timeout_ms: Optional[int] = None
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("Transaction timeout must be a positive finite number of seconds")
+        timeout_sec = float(timeout)
+        timeout_ms = max(1, int(math.ceil(timeout_sec * 1000.0)))
+
+    return canonical_level, sql_level, timeout_sec, timeout_ms
 

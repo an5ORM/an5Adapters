@@ -1,6 +1,7 @@
 """Standalone Python runtime adapter for AN5 ORM."""
 
 import threading
+import time
 from typing import Dict, List, Optional, Any
 
 try:
@@ -11,6 +12,7 @@ try:
         DIALECT_POSTGRES,
         DIALECT_SQLITE,
         detect_dialect,
+        normalize_transaction_options,
         prepare_raw_query,
         set_adapter_metadata,
     )
@@ -38,6 +40,7 @@ except ImportError:
         DIALECT_POSTGRES,
         DIALECT_SQLITE,
         detect_dialect,
+        normalize_transaction_options,
         prepare_raw_query,
         set_adapter_metadata,
     )
@@ -370,9 +373,19 @@ class An5Adapter:
     def __getattr__(self, model_name: str) -> AdapterTableClient:
         return self.table(model_name)
 
-    def transaction(self, fn):
+    def transaction(
+        self,
+        fn,
+        isolation_level: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ):
         if self._get_txn_conn() is not None:
             raise RuntimeError("Nested transaction() is not supported")
+        canonical_level, isolation_sql, timeout_sec, timeout_ms = normalize_transaction_options(
+            isolation_level=isolation_level,
+            timeout=timeout,
+            dialect=self._dialect,
+        )
         # In-memory database: the connection holding the data has to be reused.
         # Opening a new one here points at a different, empty database — the
         # table just created disappears and every statement in the transaction
@@ -383,22 +396,71 @@ class An5Adapter:
         else:
             conn, owned, pool = self._acquire_connection()
         broken = False
+        prev_sqlite_read_uncommitted: Optional[int] = None
         try:
             if self._dialect == DIALECT_SQLITE:
+                if canonical_level is not None:
+                    cur = conn.cursor()
+                    try:
+                        cur.execute("PRAGMA read_uncommitted")
+                        row = cur.fetchone()
+                        prev_sqlite_read_uncommitted = int(row[0]) if row else 0
+                        target_val = 1 if canonical_level == "ReadUncommitted" else 0
+                        cur.execute(f"PRAGMA read_uncommitted = {target_val}")
+                    finally:
+                        cur.close()
                 # `sqlite3.Connection` has no `autocommit` attribute; transactions
                 # are driven by `isolation_level`. The provider opens at `None`
                 # (autocommit), so to get a transaction it has to be set back to `""`
                 # and sqlite3 opens an implicit BEGIN before each DML statement —
                 # only then do `commit()`/`rollback()` do anything.
                 conn.isolation_level = ""
+            elif self._dialect == DIALECT_MYSQL:
+                if isolation_sql is not None:
+                    cur = conn.cursor()
+                    try:
+                        # SET TRANSACTION ISOLATION LEVEL applies only to the next
+                        # transaction when issued before START TRANSACTION / DML.
+                        cur.execute(f"SET TRANSACTION ISOLATION LEVEL {isolation_sql}")
+                    finally:
+                        cur.close()
+                _set_autocommit(conn, False)
             else:
                 _set_autocommit(conn, False)
+                if self._dialect == DIALECT_POSTGRES:
+                    if isolation_sql is not None or timeout_ms is not None:
+                        cur = conn.cursor()
+                        try:
+                            if isolation_sql is not None:
+                                cur.execute(f"SET TRANSACTION ISOLATION LEVEL {isolation_sql}")
+                            if timeout_ms is not None:
+                                cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                        finally:
+                            cur.close()
+                elif self._dialect == DIALECT_MSSQL and isolation_sql is not None:
+                    cur = conn.cursor()
+                    try:
+                        cur.execute(f"SET TRANSACTION ISOLATION LEVEL {isolation_sql}")
+                    finally:
+                        cur.close()
         except Exception:
+            if prev_sqlite_read_uncommitted is not None:
+                try:
+                    cur = conn.cursor()
+                    try:
+                        cur.execute(f"PRAGMA read_uncommitted = {prev_sqlite_read_uncommitted}")
+                    finally:
+                        cur.close()
+                except Exception:
+                    pass
             self._release_connection(conn, owned, pool, broken=True)
             raise
         self._set_txn_conn(conn)
+        started_at = time.monotonic() if timeout_sec is not None else 0.0
         try:
             result = fn(self)
+            if timeout_sec is not None and (time.monotonic() - started_at) > timeout_sec:
+                raise TimeoutError(f"Transaction timed out after {timeout_sec}s")
             conn.commit()
             return result
         except Exception:
@@ -413,6 +475,12 @@ class An5Adapter:
             try:
                 if self._dialect == DIALECT_SQLITE:
                     conn.isolation_level = None
+                    if prev_sqlite_read_uncommitted is not None:
+                        cur = conn.cursor()
+                        try:
+                            cur.execute(f"PRAGMA read_uncommitted = {prev_sqlite_read_uncommitted}")
+                        finally:
+                            cur.close()
                 else:
                     _set_autocommit(conn, True)
             except Exception:

@@ -6,7 +6,7 @@ import {
   SheetsTableClient,
 } from './googlesheets';
 import { parseSheetsConnectionString } from './googlesheets/parseConnectionString';
-import type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle } from './base/types';
+import type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle, TransactionOptions } from './base/types';
 
 /**
  * File extensions that mean SQLite when a connection string has no scheme.
@@ -91,6 +91,7 @@ import {
   normalizeCursorPagination,
   normalizeDistinctFields,
   normalizeOmitFields,
+  normalizeTransactionOptions,
   parseWhere,
   preparePositionalRawQuery,
   quote,
@@ -674,35 +675,93 @@ export class An5Adapter {
     await (await this.requireEngine()).disconnect();
   }
 
-  /** Real transaction with BEGIN / COMMIT / ROLLBACK */
-  async $transaction<R>(fn: (tx: An5AdapterTx) => Promise<R>, options?: { timeout?: number }): Promise<R>;
-  async $transaction<R>(list: Promise<R>[]): Promise<R[]>;
-  async $transaction(fn: any, _options?: any): Promise<any> {
-    if (this.sheetsAdapter) return this.sheetsAdapter.$transaction(fn, _options);
-    if (Array.isArray(fn)) return Promise.all(fn);
+  /** Real transaction with BEGIN / COMMIT / ROLLBACK, isolationLevel, and timeout enforcement */
+  async $transaction<R>(fn: (tx: An5AdapterTx) => Promise<R>, options?: TransactionOptions): Promise<R>;
+  async $transaction<R>(list: Promise<R>[], options?: TransactionOptions): Promise<R[]>;
+  async $transaction(fn: any, options?: TransactionOptions): Promise<any> {
+    if (this.sheetsAdapter) return this.sheetsAdapter.$transaction(fn, options);
+    if (Array.isArray(fn)) {
+      const normalized = normalizeTransactionOptions(options, this.dialect);
+      if (normalized.isolationLevel) {
+        throw new Error('Transaction isolationLevel is only supported for callback $transaction(fn, options)');
+      }
+      return Promise.all(fn);
+    }
+
+    const normalized = normalizeTransactionOptions(options, this.dialect);
+    const engineOptions: TransactionOptions | undefined =
+      normalized.isolationLevel || normalized.timeoutMs !== undefined
+        ? {
+            ...(normalized.isolationLevel ? { isolationLevel: normalized.isolationLevel } : {}),
+            ...(normalized.timeoutMs !== undefined ? { timeout: normalized.timeoutMs } : {}),
+          }
+        : undefined;
+
     const engine = await this.requireEngine();
-    const handle = await engine.beginTransaction();
+    const handle = await engine.beginTransaction(engineOptions);
     const txAdapter = new An5AdapterTx(handle, this.dialect, engine.vectorSupport ?? null, this.vectorStrategy);
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+
     try {
-      const result = await fn(txAdapter);
+      let result: any;
+      if (normalized.timeoutMs !== undefined) {
+        const timeoutMs = normalized.timeoutMs;
+        const timeoutErr = new Error(`Transaction timed out after ${timeoutMs}ms`);
+        const fnPromise = Promise.resolve().then(() => fn(txAdapter));
+        const timeoutPromise = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            txAdapter._abort(timeoutErr.message);
+            reject(timeoutErr);
+          }, timeoutMs);
+          if (typeof (timer as any).unref === 'function') {
+            (timer as any).unref();
+          }
+        });
+        // Prevent unhandled rejection noise if the callback settles after timeout triggers rollback.
+        fnPromise.catch(() => {});
+        result = await Promise.race([fnPromise, timeoutPromise]);
+        if (timedOut) throw timeoutErr;
+      } else {
+        result = await fn(txAdapter);
+      }
       await handle.commit();
       return result;
     } catch (err) {
       try {
         await handle.rollback();
       } catch {
-        // Preserve the original application/commit error when rollback fails.
+        // Preserve the original application/commit/timeout error when rollback fails.
       }
       throw err;
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
     }
   }
 
-  async $begin(): Promise<An5AdapterTx> {
+  async $begin(options?: TransactionOptions): Promise<An5AdapterTx> {
     if (this.sheetsAdapter) {
       throw new Error('Interactive transactions are not supported by the Google Sheets adapter');
     }
+    const normalized = normalizeTransactionOptions(options, this.dialect);
+    const engineOptions: TransactionOptions | undefined =
+      normalized.isolationLevel || normalized.timeoutMs !== undefined
+        ? {
+            ...(normalized.isolationLevel ? { isolationLevel: normalized.isolationLevel } : {}),
+            ...(normalized.timeoutMs !== undefined ? { timeout: normalized.timeoutMs } : {}),
+          }
+        : undefined;
     const engine = await this.requireEngine();
-    return new An5AdapterTx(await engine.beginTransaction(), this.dialect, engine.vectorSupport ?? null, this.vectorStrategy);
+    return new An5AdapterTx(
+      await engine.beginTransaction(engineOptions),
+      this.dialect,
+      engine.vectorSupport ?? null,
+      this.vectorStrategy,
+    );
   }
 
   table<T = any>(modelName: string): AdapterTableClient<T> | SheetsTableClient<T> {
@@ -912,6 +971,7 @@ export class ViewClient<T = any> {
 export class An5AdapterTx {
   [key: string]: any;
   private closed = false;
+  private abortReason: string | null = null;
 
   constructor(
     private readonly handle: TransactionHandle,
@@ -972,8 +1032,14 @@ export class An5AdapterTx {
     return new ViewClient<T>(this, viewName);
   }
 
+  /** @internal */
+  _abort(reason: string): void {
+    this.closed = true;
+    this.abortReason = reason;
+  }
+
   private ensureOpen(): void {
-    if (this.closed) throw new Error('Transaction is already closed');
+    if (this.closed) throw new Error(this.abortReason ?? 'Transaction is already closed');
   }
 }
 
@@ -2735,13 +2801,13 @@ export function executorFromAdapter(adapterLike: any): any {
         return normalizeAffectedCount(res);
       },
       transaction: adapterLike.$transaction
-        ? async (fn: (txExecutor: any) => Promise<any>, options?: { timeout?: number }) => {
+        ? async (fn: (txExecutor: any) => Promise<any>, options?: TransactionOptions) => {
             return adapterLike.$transaction(async (tx: any) => fn(executorFromAdapter(tx)), options);
           }
         : undefined,
       beginTransaction: adapterLike.$begin
-        ? async () => {
-            const tx = await adapterLike.$begin();
+        ? async (options?: TransactionOptions) => {
+            const tx = await adapterLike.$begin(options);
             return {
               executor: executorFromAdapter(tx),
               commit: () => tx.$commit(),

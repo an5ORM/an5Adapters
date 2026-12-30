@@ -29,6 +29,18 @@ export interface An5AdapterConfig {
   connectionTimeout?: number;
 }
 
+export type TransactionIsolationLevel =
+  | 'ReadUncommitted'
+  | 'ReadCommitted'
+  | 'RepeatableRead'
+  | 'Serializable'
+  | 'Snapshot';
+
+export interface TransactionOptions {
+  isolationLevel?: TransactionIsolationLevel;
+  timeout?: number;
+}
+
 export interface TransactionHandle {
   exec<T>(query: string, params?: Record<string, any>): Promise<T[]>;
   executeRaw(query: string, params?: Record<string, any>): Promise<number>;
@@ -42,7 +54,7 @@ export interface QueryEngine {
   executeRaw(query: string, params?: Record<string, any>): Promise<number>;
   connect(): Promise<void>;
   disconnect(): Promise<void>;
-  beginTransaction(): Promise<TransactionHandle>;
+  beginTransaction(options?: TransactionOptions): Promise<TransactionHandle>;
   /** SQLite only: extension loading and distance-function registration. */
   vectorSupport?: SqliteVectorSupport;
 }

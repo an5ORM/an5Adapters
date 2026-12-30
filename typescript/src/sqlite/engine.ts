@@ -1,4 +1,5 @@
-import type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle } from '../base/types';
+import type { An5AdapterConfig, Dialect, QueryEngine, TransactionHandle, TransactionOptions } from '../base/types';
+import { normalizeTransactionOptions } from '../base/sql';
 import { SqliteVectorSupport } from './vector';
 
 // ─── SQLite Engine ─────────────────────────────────────────────────────────────────
@@ -84,9 +85,35 @@ export class SqliteEngine implements QueryEngine {
     this.vectorSupport.reset();
   }
 
-  async beginTransaction(): Promise<TransactionHandle> {
+  async beginTransaction(options?: TransactionOptions): Promise<TransactionHandle> {
+    const normalized = normalizeTransactionOptions(options, 'sqlite');
     const db = this.getDb();
-    db.prepare('BEGIN').run();
+    let previousReadUncommitted: number | null = null;
+
+    if (normalized.isolationLevel) {
+      const currentRow = db.prepare('PRAGMA read_uncommitted').get() as Record<string, any> | undefined;
+      previousReadUncommitted = currentRow ? Number(Object.values(currentRow)[0] ?? 0) : 0;
+      const targetReadUncommitted = normalized.isolationLevel === 'ReadUncommitted' ? 1 : 0;
+      db.prepare(`PRAGMA read_uncommitted = ${targetReadUncommitted}`).run();
+    }
+
+    const restorePragma = () => {
+      if (previousReadUncommitted !== null) {
+        try {
+          db.prepare(`PRAGMA read_uncommitted = ${previousReadUncommitted}`).run();
+        } finally {
+          previousReadUncommitted = null;
+        }
+      }
+    };
+
+    try {
+      db.prepare('BEGIN').run();
+    } catch (err) {
+      restorePragma();
+      throw err;
+    }
+
     let done = false;
 
     return {
@@ -100,13 +127,22 @@ export class SqliteEngine implements QueryEngine {
       },
       executeRaw: async (q: string, p?: Record<string, any>) =>
         (db.prepare(q).run(p ?? {}).changes ?? 0),
-      commit: async () => { if (!done) { db.prepare('COMMIT').run(); done = true; } },
+      commit: async () => {
+        if (done) return;
+        try {
+          db.prepare('COMMIT').run();
+        } finally {
+          done = true;
+          restorePragma();
+        }
+      },
       rollback: async () => {
         if (done) return;
         try {
           db.prepare('ROLLBACK').run();
         } finally {
           done = true;
+          restorePragma();
         }
       },
     };

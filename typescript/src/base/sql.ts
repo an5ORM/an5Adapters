@@ -1,4 +1,4 @@
-import type { Dialect } from './types';
+import type { Dialect, TransactionIsolationLevel } from './types';
 import {
   modelHasField,
   modelHasFields,
@@ -1016,4 +1016,80 @@ export function normalizeCursorPagination(
     isBackward: hasTake && parsedTake < 0,
     absTake: hasTake ? Math.abs(parsedTake) : 0,
   };
+}
+
+// ─── Transaction Options ───────────────────────────────────────────────────────────
+
+export type TransactionIsolationSql =
+  | 'READ UNCOMMITTED'
+  | 'READ COMMITTED'
+  | 'REPEATABLE READ'
+  | 'SERIALIZABLE'
+  | 'SNAPSHOT';
+
+export interface NormalizedTransactionOptions {
+  isolationLevel?: TransactionIsolationLevel;
+  isolationSql?: TransactionIsolationSql;
+  timeoutMs?: number;
+}
+
+const ISOLATION_LEVEL_MAP: Record<string, { level: TransactionIsolationLevel; sql: TransactionIsolationSql }> = {
+  readuncommitted: { level: 'ReadUncommitted', sql: 'READ UNCOMMITTED' },
+  readcommitted: { level: 'ReadCommitted', sql: 'READ COMMITTED' },
+  repeatableread: { level: 'RepeatableRead', sql: 'REPEATABLE READ' },
+  serializable: { level: 'Serializable', sql: 'SERIALIZABLE' },
+  snapshot: { level: 'Snapshot', sql: 'SNAPSHOT' },
+};
+
+/**
+ * Validate and normalize transaction isolation level and timeout options, rejecting
+ * unsupported isolation levels per dialect before a connection is checked out.
+ */
+export function normalizeTransactionOptions(options: unknown, dialect?: Dialect): NormalizedTransactionOptions {
+  if (options === undefined || options === null) {
+    return {};
+  }
+  if (typeof options !== 'object' || Array.isArray(options)) {
+    throw new Error('Transaction options must be an object');
+  }
+
+  const record = options as Record<string, unknown>;
+  const normalized: NormalizedTransactionOptions = {};
+
+  if (record.isolationLevel !== undefined && record.isolationLevel !== null) {
+    if (typeof record.isolationLevel !== 'string' || !record.isolationLevel.trim()) {
+      throw new Error('Transaction isolationLevel must be a non-empty string');
+    }
+    const key = record.isolationLevel.trim().toLowerCase().replace(/[\s_-]+/g, '');
+    const mapped = ISOLATION_LEVEL_MAP[key];
+    if (!mapped) {
+      throw new Error(
+        `Unsupported transaction isolationLevel: "${record.isolationLevel}". Expected one of ReadUncommitted, ReadCommitted, RepeatableRead, Serializable, or Snapshot.`
+      );
+    }
+
+    if (dialect === 'googlesheets') {
+      throw new Error('Transaction isolationLevel is not supported by the Google Sheets adapter');
+    }
+    if ((dialect === 'postgres' || dialect === 'mysql') && mapped.level === 'Snapshot') {
+      throw new Error(`${dialect} transactions do not support Snapshot isolationLevel`);
+    }
+    if (dialect === 'sqlite' && mapped.level !== 'Serializable' && mapped.level !== 'ReadUncommitted') {
+      throw new Error(
+        `SQLite only supports Serializable and ReadUncommitted transaction isolation levels; received "${mapped.level}"`
+      );
+    }
+
+    normalized.isolationLevel = mapped.level;
+    normalized.isolationSql = mapped.sql;
+  }
+
+  if (record.timeout !== undefined && record.timeout !== null) {
+    if (typeof record.timeout !== 'number' || !Number.isFinite(record.timeout) || record.timeout <= 0) {
+      throw new Error('Transaction timeout must be a positive finite number of milliseconds');
+    }
+    normalized.timeoutMs = Math.max(1, Math.ceil(record.timeout));
+  }
+
+  return normalized;
 }

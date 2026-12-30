@@ -9,7 +9,14 @@ from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "python"))
 
 from an5_adapter import An5Adapter, create_an5_adapter  # noqa: E402
-from base import DIALECT_MSSQL, DIALECT_POSTGRES, set_adapter_metadata  # noqa: E402
+from base import (  # noqa: E402
+    DIALECT_MSSQL,
+    DIALECT_MYSQL,
+    DIALECT_POSTGRES,
+    DIALECT_SQLITE,
+    normalize_transaction_options,
+    set_adapter_metadata,
+)
 from table_client import _is_unsupported_native_vector_error  # noqa: E402
 
 
@@ -985,6 +992,128 @@ class PythonTransactionSafetyTest(unittest.TestCase):
             self.assertEqual(fake_store.seen[0]["max_distance"], 0.2)
         finally:
             set_adapter_metadata({})
+
+    def test_transaction_isolation_level_and_timeout_enforcement(self):
+        self.assertEqual(normalize_transaction_options(), (None, None, None, None))
+        self.assertEqual(
+            normalize_transaction_options(isolation_level="REPEATABLE_READ", timeout=1.5, dialect=DIALECT_POSTGRES),
+            ("RepeatableRead", "REPEATABLE READ", 1.5, 1500),
+        )
+        with self.assertRaises(ValueError):
+            normalize_transaction_options(isolation_level="UnknownLevel", dialect=DIALECT_POSTGRES)
+        with self.assertRaises(ValueError):
+            normalize_transaction_options(isolation_level="Snapshot", dialect=DIALECT_POSTGRES)
+        with self.assertRaises(ValueError):
+            normalize_transaction_options(isolation_level="Snapshot", dialect=DIALECT_MYSQL)
+        with self.assertRaises(ValueError):
+            normalize_transaction_options(isolation_level="ReadCommitted", dialect=DIALECT_SQLITE)
+        with self.assertRaises(ValueError):
+            normalize_transaction_options(timeout=0, dialect=DIALECT_POSTGRES)
+
+        # Real SQLite in-memory PRAGMA read_uncommitted toggle & cleanup on commit/rollback
+        with create_an5_adapter("sqlite::memory:") as sqlite_db:
+            sqlite_db.execute_raw("CREATE TABLE tx_items (id TEXT PRIMARY KEY)")
+
+            def _check_uncommitted(tx):
+                row = tx.query_raw("PRAGMA read_uncommitted")[0]
+                return next(iter(row.values()))
+
+            self.assertEqual(sqlite_db.transaction(_check_uncommitted, isolation_level="ReadUncommitted"), 1)
+            self.assertEqual(next(iter(sqlite_db.query_raw("PRAGMA read_uncommitted")[0].values())), 0)
+
+            def _fail_uncommitted(tx):
+                tx.execute_raw("INSERT INTO tx_items (id) VALUES (?)", "rb1")
+                raise RuntimeError("abort")
+
+            with self.assertRaises(RuntimeError):
+                sqlite_db.transaction(_fail_uncommitted, isolation_level="ReadUncommitted")
+            self.assertEqual(next(iter(sqlite_db.query_raw("PRAGMA read_uncommitted")[0].values())), 0)
+            self.assertEqual(sqlite_db.query_raw("SELECT id FROM tx_items"), [])
+
+            # Callback deadline timeout raises TimeoutError and rolls back instead of committing
+            def _slow_tx(tx):
+                tx.execute_raw("INSERT INTO tx_items (id) VALUES (?)", "slow1")
+                time.sleep(0.05)
+
+            with self.assertRaises(TimeoutError):
+                sqlite_db.transaction(_slow_tx, timeout=0.01)
+            self.assertEqual(sqlite_db.query_raw("SELECT id FROM tx_items"), [])
+
+        # PostgreSQL and MySQL transaction setup SQL ordering
+        pg_sql = []
+
+        class _FakeCursor:
+            def __init__(self, log):
+                self.log = log
+                self.description = None
+                self.rowcount = 0
+
+            def execute(self, sql_text, _params=None):
+                self.log.append(sql_text)
+
+            def close(self):
+                pass
+
+        class _FakeConn:
+            def __init__(self, log):
+                self.log = log
+                self.autocommit = True
+                self.closed = 0
+                self.committed = False
+                self.rolled_back = False
+
+            def cursor(self):
+                return _FakeCursor(self.log)
+
+            def commit(self):
+                self.committed = True
+
+            def rollback(self):
+                self.rolled_back = True
+
+            def close(self):
+                pass
+
+        pg_conn = _FakeConn(pg_sql)
+        pg = object.__new__(An5Adapter)
+        pg._dialect = DIALECT_POSTGRES
+        pg._conn = None
+        pg._txn_conn = None
+        pg._connect = lambda: pg_conn
+        pg.transaction(lambda _tx: "ok", isolation_level="Serializable", timeout=2.25)
+        self.assertEqual(
+            pg_sql,
+            ["SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "SET LOCAL statement_timeout = 2250"],
+        )
+        self.assertTrue(pg_conn.committed)
+
+        my_events = []
+
+        class _MysqlConn(_FakeConn):
+            @property
+            def autocommit(self):
+                return self._auto
+
+            @autocommit.setter
+            def autocommit(self, val):
+                self._auto = val
+                self.log.append(("autocommit", val))
+
+        my_conn = _MysqlConn(my_events)
+        my_adapter = object.__new__(An5Adapter)
+        my_adapter._dialect = DIALECT_MYSQL
+        my_adapter._conn = None
+        my_adapter._txn_conn = None
+        my_adapter._connect = lambda: my_conn
+        my_adapter.transaction(lambda _tx: "ok", isolation_level="RepeatableRead")
+        self.assertEqual(
+            my_events[:3],
+            [
+                ("autocommit", True),
+                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+                ("autocommit", False),
+            ],
+        )
 
 
 if __name__ == "__main__":

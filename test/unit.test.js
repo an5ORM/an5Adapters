@@ -102,7 +102,7 @@ test('An5Adapter has table factory method', () => {
 test('An5Adapter has transaction support', () => {
   const content = fs.readFileSync(getTsFile('an5Adapter.ts'), 'utf8');
   assertIncludes(content, '$transaction');
-  assertIncludes(content, 'async $begin()');
+  assertIncludes(content, 'async $begin(options?: TransactionOptions)');
   assertIncludes(content, 'async $commit()');
   assertIncludes(content, 'async $rollback()');
 });
