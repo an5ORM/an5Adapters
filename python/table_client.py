@@ -10,12 +10,12 @@ import threading
 import uuid
 from typing import Any, Dict, Generic, List, Optional, Tuple, TypeVar
 try:
-    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, describe_relation_direction, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_group_order_by, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, describe_relation_direction, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from .base.sql import _normalize_dataclass_dict, _sanitize_param_name, run_middleware_chain
     from .base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from .base.vector_providers import VectorProviderError
 except ImportError:
-    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, describe_relation_direction, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_group_order_by, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, describe_relation_direction, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from base.sql import _normalize_dataclass_dict, _sanitize_param_name, run_middleware_chain
     from base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from base.vector_providers import VectorProviderError
@@ -2117,7 +2117,7 @@ class AdapterTableClient(Generic[T]):
         query += f" GROUP BY {by_cols}"
         if having_sql:
             query += f" HAVING {having_sql}"
-        order_sql = _build_order_by(order_by, self._dialect, model_name=self._model)
+        order_sql = _build_group_order_by(order_by, self._dialect, by_fields=by_fields, model_name=self._model)
         has_take = take is not None
         has_skip = skip is not None and skip > 0
         if order_sql:

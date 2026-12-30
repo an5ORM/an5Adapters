@@ -2514,3 +2514,134 @@ test('buildOrderBy and Adapters support SortOrderInput nulls first/last across S
     setAdapterMetadata({});
   }
 });
+
+test('groupBy orderBy supports _count, _sum, _avg, _min, _max, and nulls placement across SQL and Google Sheets', async () => {
+  const { createAn5Adapter, setAdapterMetadata, buildGroupOrderBy, SheetsTableClient } = require('../dist/index.js');
+
+  assert.equal(
+    buildGroupOrderBy([{ _sum: { total: 'desc' } }, { status: 'asc' }], 'postgres', ['status']),
+    'ORDER BY SUM("total") DESC, "status" ASC',
+  );
+  assert.equal(
+    buildGroupOrderBy({ _count: { sort: 'desc', nulls: 'last' } }, 'postgres', ['status']),
+    'ORDER BY COUNT(*) DESC NULLS LAST',
+  );
+  assert.equal(
+    buildGroupOrderBy({ _count: { note: 'asc' }, _avg: { total: { sort: 'desc', nulls: 'first' } } }, 'mysql', ['status']),
+    'ORDER BY COUNT(`note`) ASC, CASE WHEN AVG(`total`) IS NULL THEN 0 ELSE 1 END ASC, AVG(`total`) DESC',
+  );
+  assert.equal(
+    buildGroupOrderBy({ _min: { total: { sort: 'asc', nulls: 'last' } } }, 'mssql', ['status']),
+    'ORDER BY CASE WHEN MIN([total]) IS NULL THEN 1 ELSE 0 END ASC, MIN([total]) ASC',
+  );
+  assert.throws(
+    () => buildGroupOrderBy({ total: 'desc' }, 'postgres', ['status']),
+    /must be included in groupBy/,
+  );
+  assert.throws(
+    () => buildGroupOrderBy({ _unknown: { total: 'desc' } }, 'postgres', ['status']),
+    /Unknown orderBy aggregate key/,
+  );
+  assert.throws(
+    () => buildGroupOrderBy({ _sum: { _all: 'desc' } }, 'postgres', ['status']),
+    /does not support '_all'/,
+  );
+
+  setAdapterMetadata({
+    modelToTable: { Order: 'orders' },
+    modelFields: {
+      Order: {
+        id: { isId: true, sqlType: 'TEXT' },
+        status: { sqlType: 'TEXT' },
+        total: { sqlType: 'INTEGER' },
+        note: { sqlType: 'TEXT' },
+      },
+    },
+  });
+  const db = createAn5Adapter({ connectionString: 'sqlite::memory:' });
+  try {
+    await db.exec('CREATE TABLE orders (id TEXT PRIMARY KEY, status TEXT, total INTEGER, note TEXT)');
+    await db.table('Order').createMany({
+      data: [
+        { id: 'o1', status: 'paid', total: 100, note: 'vip' },
+        { id: 'o2', status: 'paid', total: 200, note: null },
+        { id: 'o3', status: 'open', total: 50, note: null },
+        { id: 'o4', status: 'open', total: 60, note: null },
+        { id: 'o5', status: 'open', total: 40, note: 'hold' },
+        { id: 'o6', status: 'void', total: null, note: null },
+      ],
+    });
+
+    const bySumDesc = await db.table('Order').groupBy({
+      by: 'status',
+      _sum: { total: true },
+      orderBy: { _sum: { total: { sort: 'desc', nulls: 'last' } } },
+    });
+    assert.deepEqual(bySumDesc.map(r => r.status), ['paid', 'open', 'void']);
+
+    const byCountNote = await db.table('Order').groupBy({
+      by: 'status',
+      _count: { _all: true, note: true },
+      orderBy: [{ _count: { note: 'asc' } }, { status: 'asc' }],
+    });
+    assert.deepEqual(byCountNote.map(r => r.status), ['void', 'open', 'paid']);
+
+    await assert.rejects(
+      () => db.table('Order').groupBy({ by: ['status'], orderBy: { total: 'desc' } }),
+      /must be included in groupBy/,
+    );
+    await assert.rejects(
+      () => db.table('Order').groupBy({ by: ['status'], orderBy: { _sum: { missing: 'desc' } } }),
+      /Unknown field 'missing'/,
+    );
+  } finally {
+    setAdapterMetadata({});
+    await db.$disconnect();
+  }
+
+  // Google Sheets groupBy aggregate orderBy parity
+  setAdapterMetadata({
+    modelToTable: { Order: 'Orders' },
+    modelFields: {
+      Order: {
+        id: { isId: true, sqlType: 'TEXT' },
+        status: { sqlType: 'TEXT' },
+        total: { sqlType: 'INTEGER' },
+      },
+    },
+  });
+  const sheetRows = [
+    ['id', 'status', 'total'],
+    ['s1', 'paid', 100],
+    ['s2', 'paid', 200],
+    ['s3', 'open', 50],
+    ['s4', 'open', 60],
+    ['s5', 'open', 40],
+    ['s6', 'void', ''],
+  ];
+  const sheetClient = new SheetsTableClient({
+    config: { spreadsheetId: 'group-order-sheet' },
+    getSheets: async () => ({
+      spreadsheets: {
+        values: { get: async () => ({ data: { values: sheetRows } }) },
+      },
+    }),
+  }, 'Order');
+  try {
+    const sSum = await sheetClient.groupBy({
+      by: 'status',
+      _sum: { total: true },
+      orderBy: { _sum: { total: { sort: 'desc', nulls: 'last' } } },
+    });
+    assert.deepEqual(sSum.map(r => r.status), ['paid', 'open', 'void']);
+
+    const sCount = await sheetClient.groupBy({
+      by: 'status',
+      orderBy: { _count: 'desc' },
+      take: 2,
+    });
+    assert.deepEqual(sCount.map(r => [r.status, r._count]), [['open', 3], ['paid', 2]]);
+  } finally {
+    setAdapterMetadata({});
+  }
+});

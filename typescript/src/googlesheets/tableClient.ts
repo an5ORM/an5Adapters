@@ -10,7 +10,7 @@ import {
   projectFields,
   resolveIncludes,
 } from '../base/relations';
-import { An5NotFoundError, normalizeAggregateFields, normalizeCursorPagination, normalizeDistinctFields, normalizeOmitFields, resolveCountFieldTargets } from '../base/sql';
+import { An5NotFoundError, normalizeAggregateFields, normalizeCursorPagination, normalizeDistinctFields, normalizeOmitFields, normalizeSortSpec, resolveCountFieldTargets } from '../base/sql';
 import { normalizeMaxDistance } from '../sqlite/vector';
 import type { An5SheetsAdapter } from './adapter';
 import {
@@ -771,7 +771,7 @@ export class SheetsTableClient<T = any> {
       entry.rows.push(row as Record<string, any>);
     }
 
-    let results: any[] = [];
+    const groupItems: Array<{ entry: any; rows: Record<string, any>[] }> = [];
     for (const group of groups.values()) {
       if (!matchHaving(group.rows, byCols, args?.having)) continue;
       const entry: any = { ...group.keys };
@@ -800,11 +800,90 @@ export class SheetsTableClient<T = any> {
           }
         }
       }
-      results.push(entry);
+      groupItems.push({ entry, rows: group.rows });
     }
 
-    const orderSql = buildOrderBy(args?.orderBy);
-    if (orderSql) results = sortRows(results, orderSql);
+    if (args?.orderBy) {
+      const bySet = new Set(byCols.map(c => c.toLowerCase()));
+      const entries = Array.isArray(args.orderBy) ? args.orderBy : [args.orderBy];
+      const sortClauses: Array<{ extract: (item: { entry: any; rows: Record<string, any>[] }) => any; spec: { dir: 'ASC' | 'DESC'; nulls?: 'FIRST' | 'LAST' } }> = [];
+
+      for (const orderObj of entries) {
+        if (!orderObj) continue;
+        if (!isPlainObject(orderObj)) {
+          throw new Error('groupBy orderBy entries must be plain objects');
+        }
+        for (const [key, rawSpec] of Object.entries(orderObj)) {
+          if (rawSpec === undefined || rawSpec === null) continue;
+          if (key === '_count') {
+            if (typeof rawSpec === 'string' || (isPlainObject(rawSpec) && Object.prototype.hasOwnProperty.call(rawSpec, 'sort') && Object.keys(rawSpec).every(k => k === 'sort' || k === 'nulls'))) {
+              sortClauses.push({ extract: item => item.rows.length, spec: normalizeSortSpec(rawSpec) });
+            } else if (isPlainObject(rawSpec)) {
+              const subEntries = Object.entries(rawSpec).filter(([, v]) => v !== undefined && v !== null);
+              if (subEntries.length === 0) throw new Error('orderBy._count must contain at least one field');
+              for (const [f, fSpec] of subEntries) {
+                const spec = normalizeSortSpec(fSpec);
+                sortClauses.push({
+                  extract: item => (f === '_all' ? item.rows.length : computeGroupAggregates(item.rows, '_count', f)),
+                  spec,
+                });
+              }
+            } else {
+              throw new Error('orderBy._count must be a sort direction, SortOrderInput, or a field map');
+            }
+          } else if (key === '_sum' || key === '_avg' || key === '_min' || key === '_max') {
+            if (!isPlainObject(rawSpec)) {
+              throw new Error(`orderBy.${key} must be an object mapping field names to sort directions`);
+            }
+            const subEntries = Object.entries(rawSpec).filter(([, v]) => v !== undefined && v !== null);
+            if (subEntries.length === 0) throw new Error(`orderBy.${key} must contain at least one field`);
+            for (const [f, fSpec] of subEntries) {
+              if (f === '_all') throw new Error(`orderBy.${key} does not support '_all'`);
+              const spec = normalizeSortSpec(fSpec);
+              sortClauses.push({
+                extract: item => computeGroupAggregates(item.rows, key, f),
+                spec,
+              });
+            }
+          } else if (key.startsWith('_')) {
+            throw new Error(`Unknown orderBy aggregate key '${key}'`);
+          } else {
+            if (!bySet.has(key.toLowerCase())) {
+              throw new Error(`Field '${key}' in orderBy must be included in groupBy 'by' fields or wrapped in an aggregate (_count, _sum, _avg, _min, _max)`);
+            }
+            const spec = normalizeSortSpec(rawSpec);
+            sortClauses.push({ extract: item => item.entry[key], spec });
+          }
+        }
+      }
+
+      if (sortClauses.length > 0) {
+        groupItems.sort((a, b) => {
+          for (const { extract, spec } of sortClauses) {
+            const aVal = extract(a);
+            const bVal = extract(b);
+            if (aVal == null && bVal == null) continue;
+            if (spec.nulls === 'FIRST') {
+              if (aVal == null) return -1;
+              if (bVal == null) return 1;
+            } else if (spec.nulls === 'LAST') {
+              if (aVal == null) return 1;
+              if (bVal == null) return -1;
+            } else {
+              const dirFactor = spec.dir === 'DESC' ? -1 : 1;
+              if (aVal == null) return 1 * dirFactor;
+              if (bVal == null) return -1 * dirFactor;
+            }
+            const dirFactor = spec.dir === 'DESC' ? -1 : 1;
+            if (aVal < bVal) return -1 * dirFactor;
+            if (aVal > bVal) return 1 * dirFactor;
+          }
+          return 0;
+        });
+      }
+    }
+
+    let results: any[] = groupItems.map(item => item.entry);
 
     const skip = typeof args?.skip === 'number' && args.skip >= 0 ? Math.floor(args.skip) : 0;
     if (args?.take !== undefined && args?.take !== null) {

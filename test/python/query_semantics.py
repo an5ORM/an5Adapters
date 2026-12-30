@@ -1142,6 +1142,66 @@ class QuerySemantics(unittest.TestCase):
             db.close()
             set_adapter_metadata({})
 
+    def test_group_by_aggregate_order_by_and_nulls(self):
+        from base.sql import _build_group_order_by
+
+        self.assertEqual(
+            _build_group_order_by([{"_sum": {"total": "desc"}}, {"status": "asc"}], DIALECT_POSTGRES, ["status"]),
+            'ORDER BY SUM("total") DESC, "status" ASC',
+        )
+        self.assertEqual(
+            _build_group_order_by({"_count": {"sort": "desc", "nulls": "last"}}, DIALECT_POSTGRES, ["status"]),
+            "ORDER BY COUNT(*) DESC NULLS LAST",
+        )
+        self.assertEqual(
+            _build_group_order_by({"_avg": {"total": {"sort": "desc", "nulls": "first"}}}, DIALECT_MYSQL, ["status"]),
+            "ORDER BY CASE WHEN AVG(`total`) IS NULL THEN 0 ELSE 1 END ASC, AVG(`total`) DESC",
+        )
+        with self.assertRaises(ValueError):
+            _build_group_order_by({"total": "desc"}, DIALECT_POSTGRES, ["status"])
+        with self.assertRaises(ValueError):
+            _build_group_order_by({"_bogus": {"total": "desc"}}, DIALECT_POSTGRES, ["status"])
+
+        set_adapter_metadata({
+            "model_to_table": {"Order": "orders"},
+            "model_fields": {
+                "Order": [
+                    {"name": "id", "isId": True},
+                    {"name": "status"},
+                    {"name": "total"},
+                    {"name": "note"},
+                ]
+            },
+        })
+        db = create_an5_adapter("sqlite::memory:")
+        try:
+            db.execute_raw("CREATE TABLE orders (id TEXT PRIMARY KEY, status TEXT, total INTEGER, note TEXT)")
+            db.table("Order").create_many([
+                {"id": "o1", "status": "paid", "total": 100, "note": "vip"},
+                {"id": "o2", "status": "paid", "total": 200, "note": None},
+                {"id": "o3", "status": "open", "total": 50, "note": None},
+                {"id": "o4", "status": "open", "total": 60, "note": None},
+                {"id": "o5", "status": "open", "total": 40, "note": "hold"},
+                {"id": "o6", "status": "void", "total": None, "note": None},
+            ])
+
+            by_sum = db.table("Order").group_by(
+                by="status",
+                _sum={"total": True},
+                order_by={"_sum": {"total": {"sort": "desc", "nulls": "last"}}},
+            )
+            self.assertEqual([r["status"] for r in by_sum], ["paid", "open", "void"])
+
+            by_count = db.table("Order").group_by(
+                by="status",
+                _count=True,
+                order_by=[{"_count": "desc"}, {"status": "asc"}],
+            )
+            self.assertEqual([(r["status"], r["_count"]) for r in by_count], [("open", 3), ("paid", 2), ("void", 1)])
+        finally:
+            db.close()
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()

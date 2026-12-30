@@ -154,6 +154,15 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
         if len(grouped) != 2 or grouped[0]["authorId"] != "u1":
             raise AssertionError(f"{label}: unexpected group_by result {grouped!r}")
 
+        grouped_by_count = posts.group_by(
+            by=["authorId"],
+            where={"authorId": {"not": None}},
+            _count=True,
+            order_by={"_count": {"_all": "desc"}},
+        )
+        if [(r["authorId"], r["_count"]) for r in grouped_by_count] != [("u1", 2), ("u2", 1)]:
+            raise AssertionError(f"{label}: unexpected group_by order_by _count {grouped_by_count!r}")
+
         view_rows = adapter.view(active_view).find_many(order_by={"name": "asc"})
         if [r["name"] for r in view_rows] != ["Alice", "Bob"]:
             raise AssertionError(f"{label}: unexpected view rows {view_rows!r}")

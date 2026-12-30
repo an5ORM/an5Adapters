@@ -154,6 +154,13 @@ async function runDialect(target) {
     assert.strictEqual(groupByCategory.a, 35, `${dialect}: groupBy category a`);
     assert.strictEqual(groupByCategory.null, 20, `${dialect}: groupBy category null`);
 
+    const groupedBySumDesc = await table.groupBy({
+      by: 'category',
+      _sum: { score: true },
+      orderBy: { _sum: { score: 'desc' } },
+    });
+    assert.deepStrictEqual(groupedBySumDesc.map((row) => row.category), ['a', null], `${dialect}: groupBy orderBy _sum desc`);
+
     const nullsFirst = await table.findMany({
       orderBy: [{ category: { sort: 'asc', nulls: 'first' } }, { id: 'asc' }],
     });

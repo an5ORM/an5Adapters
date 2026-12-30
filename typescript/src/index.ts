@@ -8,7 +8,7 @@ export {
   assertCompatibleContractVersion,
   SUPPORTED_CONTRACT_MAJOR,
 } from './an5Adapter';
-export { An5DatabaseError, An5NotFoundError, normalizeDatabaseError, parseWhere, buildHaving, buildOrderBy, quote, normalizeTransactionOptions } from './base/sql';
+export { An5DatabaseError, An5NotFoundError, normalizeDatabaseError, parseWhere, buildHaving, buildOrderBy, buildGroupOrderBy, quote, normalizeTransactionOptions } from './base/sql';
 export type { An5DatabaseErrorCode, An5DatabaseErrorOptions, NormalizedTransactionOptions, TransactionIsolationSql } from './base/sql';
 export type { NullsOrder, SortOrderInput, TransactionIsolationLevel, TransactionOptions } from './base/types';
 export { resolveRelationKeys } from './base/metadata';

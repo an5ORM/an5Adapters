@@ -925,6 +925,19 @@ export function buildHaving(
 
 // ─── Order by builder ──────────────────────────────────────────────────────────────
 
+function formatOrderByExpr(expr: string, spec: NormalizedSortSpec, dialect: Dialect): string {
+  if (!spec.nulls) {
+    return `${expr} ${spec.dir}`;
+  }
+  if (dialect === 'postgres' || dialect === 'sqlite') {
+    return `${expr} ${spec.dir} NULLS ${spec.nulls}`;
+  }
+  // MySQL and SQL Server lack NULLS FIRST/LAST; sort an explicit IS NULL key first.
+  const nullRank = spec.nulls === 'FIRST' ? 0 : 1;
+  const nonNullRank = spec.nulls === 'FIRST' ? 1 : 0;
+  return `CASE WHEN ${expr} IS NULL THEN ${nullRank} ELSE ${nonNullRank} END ASC, ${expr} ${spec.dir}`;
+}
+
 export function buildOrderBy(orderBy: any, dialect: Dialect): string {
   if (!orderBy) return '';
   const entries = Array.isArray(orderBy) ? orderBy : [orderBy];
@@ -936,20 +949,102 @@ export function buildOrderBy(orderBy: any, dialect: Dialect): string {
     }
     for (const [key, rawSpec] of Object.entries(entry)) {
       if (rawSpec === undefined || rawSpec === null) continue;
-      const spec = normalizeSortSpec(rawSpec);
-      const col = quote(key, dialect);
-      if (!spec.nulls) {
-        parts.push(`${col} ${spec.dir}`);
-      } else if (dialect === 'postgres' || dialect === 'sqlite') {
-        parts.push(`${col} ${spec.dir} NULLS ${spec.nulls}`);
+      parts.push(formatOrderByExpr(quote(key, dialect), normalizeSortSpec(rawSpec), dialect));
+    }
+  }
+  return parts.length > 0 ? `ORDER BY ${parts.join(', ')}` : '';
+}
+
+function isSortOrderInputObject(rawSpec: Record<string, any>, hasModelFields: boolean, modelName: string, modelFields: Record<string, any>): boolean {
+  if (!Object.prototype.hasOwnProperty.call(rawSpec, 'sort')) return false;
+  const keys = Object.keys(rawSpec);
+  if (!keys.every(k => k === 'sort' || k === 'nulls')) return false;
+  return Object.prototype.hasOwnProperty.call(rawSpec, 'nulls') || !(hasModelFields && modelHasField(modelName, 'sort', modelFields));
+}
+
+/**
+ * Build an `ORDER BY` clause for `groupBy()`, supporting grouped scalar fields as well as
+ * `_count`, `_sum`, `_avg`, `_min`, and `_max` aggregate sort expressions across SQL dialects.
+ */
+export function buildGroupOrderBy(
+  orderBy: any,
+  dialect: Dialect,
+  byFields: string[] = [],
+  modelName = '',
+  ctx?: WhereContext,
+): string {
+  if (!orderBy) return '';
+  const entries = Array.isArray(orderBy) ? orderBy : [orderBy];
+  const byFieldSet = new Set(byFields.map(f => f.toLowerCase()));
+  const modelFields = ctx?.modelFields || {};
+  const hasModelFields = Boolean(modelName) && modelHasFields(modelName, modelFields);
+  const parts: string[] = [];
+
+  for (const entry of entries) {
+    if (!entry) continue;
+    if (!isPlainObject(entry)) {
+      throw new Error('groupBy orderBy entries must be plain objects');
+    }
+    for (const [key, rawSpec] of Object.entries(entry)) {
+      if (rawSpec === undefined || rawSpec === null) continue;
+
+      if (key === '_count') {
+        if (typeof rawSpec === 'string' || (isPlainObject(rawSpec) && isSortOrderInputObject(rawSpec, hasModelFields, modelName, modelFields))) {
+          parts.push(formatOrderByExpr('COUNT(*)', normalizeSortSpec(rawSpec), dialect));
+          continue;
+        }
+        if (!isPlainObject(rawSpec)) {
+          throw new Error('orderBy._count must be a sort direction, SortOrderInput, or a field map');
+        }
+        const subEntries = Object.entries(rawSpec).filter(([, v]) => v !== undefined && v !== null);
+        if (subEntries.length === 0) {
+          throw new Error('orderBy._count must contain at least one field');
+        }
+        for (const [field, fieldSpec] of subEntries) {
+          const spec = normalizeSortSpec(fieldSpec);
+          if (field === '_all') {
+            parts.push(formatOrderByExpr('COUNT(*)', spec, dialect));
+          } else {
+            if (hasModelFields && !modelHasField(modelName, field, modelFields)) {
+              throw new Error(`Unknown field '${field}' in orderBy._count on model '${modelName}'`);
+            }
+            parts.push(formatOrderByExpr(`COUNT(${quote(field, dialect)})`, spec, dialect));
+          }
+        }
+      } else if (Object.prototype.hasOwnProperty.call(HAVING_AGGREGATES, key)) {
+        const sqlFn = HAVING_AGGREGATES[key];
+        if (!isPlainObject(rawSpec)) {
+          throw new Error(`orderBy.${key} must be an object mapping field names to sort directions`);
+        }
+        const subEntries = Object.entries(rawSpec).filter(([, v]) => v !== undefined && v !== null);
+        if (subEntries.length === 0) {
+          throw new Error(`orderBy.${key} must contain at least one field`);
+        }
+        for (const [field, fieldSpec] of subEntries) {
+          if (field === '_all') {
+            throw new Error(`orderBy.${key} does not support '_all'`);
+          }
+          if (hasModelFields && !modelHasField(modelName, field, modelFields)) {
+            throw new Error(`Unknown field '${field}' in orderBy.${key} on model '${modelName}'`);
+          }
+          parts.push(formatOrderByExpr(`${sqlFn}(${quote(field, dialect)})`, normalizeSortSpec(fieldSpec), dialect));
+        }
+      } else if (key.startsWith('_')) {
+        throw new Error(`Unknown orderBy aggregate key '${key}'`);
       } else {
-        // MySQL and SQL Server lack NULLS FIRST/LAST; sort an explicit IS NULL key first.
-        const nullRank = spec.nulls === 'FIRST' ? 0 : 1;
-        const nonNullRank = spec.nulls === 'FIRST' ? 1 : 0;
-        parts.push(`CASE WHEN ${col} IS NULL THEN ${nullRank} ELSE ${nonNullRank} END ASC, ${col} ${spec.dir}`);
+        if (byFieldSet.size > 0 && !byFieldSet.has(key.toLowerCase())) {
+          throw new Error(
+            `Field '${key}' in orderBy must be included in groupBy 'by' fields or wrapped in an aggregate (_count, _sum, _avg, _min, _max)`,
+          );
+        }
+        if (hasModelFields && !modelHasField(modelName, key, modelFields)) {
+          throw new Error(`Unknown field '${key}' on model '${modelName}'`);
+        }
+        parts.push(formatOrderByExpr(quote(key, dialect), normalizeSortSpec(rawSpec), dialect));
       }
     }
   }
+
   return parts.length > 0 ? `ORDER BY ${parts.join(', ')}` : '';
 }
 

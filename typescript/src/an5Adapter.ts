@@ -88,6 +88,7 @@ import {
   bindParam,
   buildHaving,
   buildOrderBy,
+  buildGroupOrderBy,
   normalizeAggregateFields,
   normalizeCursorPagination,
   normalizeDatabaseError,
@@ -2531,7 +2532,7 @@ export class AdapterTableClient<T = any> {
     const aggs = buildAggregateSelectClauses(args, this.dialect, '_count', '_', true);
     const havingSql = buildHaving(args?.having, params, this.dialect, byFields, this.modelName, 'having_', whereCtx);
     let query = `SELECT ${byCols}, ${aggs.join(', ')} FROM ${this.tableName}${whereSql ? ` WHERE ${whereSql}` : ''} GROUP BY ${byCols}${havingSql ? ` HAVING ${havingSql}` : ''}`;
-    const orderSql = buildOrderBy(args?.orderBy, this.dialect);
+    const orderSql = buildGroupOrderBy(args?.orderBy, this.dialect, byFields, this.modelName, whereCtx);
     const hasSkip = args?.skip !== undefined && args?.skip !== null;
     const hasTake = args?.take !== undefined && args?.take !== null;
     if (orderSql) query += ` ${orderSql}`;

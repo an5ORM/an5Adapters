@@ -553,6 +553,15 @@ def _build_having(
     return " AND ".join(conditions)
 
 
+def _format_order_expr(col_sql: str, sort_dir: str, nulls_opt: Optional[str], dialect: str) -> str:
+    if nulls_opt is None:
+        return f"{col_sql} {sort_dir}"
+    if dialect in (DIALECT_POSTGRES, DIALECT_SQLITE):
+        return f"{col_sql} {sort_dir} NULLS {nulls_opt}"
+    null_rank, non_null_rank = (0, 1) if nulls_opt == "FIRST" else (1, 0)
+    return f"CASE WHEN {col_sql} IS NULL THEN {null_rank} ELSE {non_null_rank} END ASC, {col_sql} {sort_dir}"
+
+
 def _build_order_by(order_by: Any, dialect: str, model_name: Optional[str] = None) -> str:
     if not order_by:
         return ""
@@ -572,17 +581,87 @@ def _build_order_by(order_by: Any, dialect: str, model_name: Optional[str] = Non
             if direction is None:
                 continue
             resolved_col = resolve_field_name(model_name, col, strict=True) if model_name else col
-            col_sql = _quote(resolved_col, dialect)
             sort_dir, nulls_opt = _normalize_sort_spec(direction)
-            if nulls_opt is None:
-                parts.append(f"{col_sql} {sort_dir}")
-            elif dialect in (DIALECT_POSTGRES, DIALECT_SQLITE):
-                parts.append(f"{col_sql} {sort_dir} NULLS {nulls_opt}")
-            else:
-                null_rank, non_null_rank = (0, 1) if nulls_opt == "FIRST" else (1, 0)
-                parts.append(
-                    f"CASE WHEN {col_sql} IS NULL THEN {null_rank} ELSE {non_null_rank} END ASC, {col_sql} {sort_dir}"
+            parts.append(_format_order_expr(_quote(resolved_col, dialect), sort_dir, nulls_opt, dialect))
+    return f"ORDER BY {', '.join(parts)}" if parts else ""
+
+
+def _build_group_order_by(
+    order_by: Any,
+    dialect: str,
+    by_fields: Optional[List[str]] = None,
+    model_name: str = "",
+) -> str:
+    """Build an ORDER BY clause for group_by(), supporting scalar grouped fields and aggregates."""
+    if not order_by:
+        return ""
+    order_by = _normalize_dataclass_dict(order_by)
+    if not order_by:
+        return ""
+    entries = order_by if isinstance(order_by, list) else [order_by]
+    by_field_set = {
+        (resolve_field_name(model_name, f, strict=False) if model_name else str(f)).lower()
+        for f in (by_fields or [])
+    }
+    has_model_fields = bool(model_name and get_field_map_for_model(model_name))
+    parts: List[str] = []
+
+    for raw_entry in entries:
+        entry = _normalize_dataclass_dict(raw_entry)
+        if not entry:
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError("group_by order_by entries must be mappings or OrderByInput dataclasses")
+        for key, raw_spec in entry.items():
+            if raw_spec is None:
+                continue
+            if key == "_count":
+                is_sort_obj = (
+                    isinstance(raw_spec, dict)
+                    and "sort" in raw_spec
+                    and all(k in ("sort", "nulls") for k in raw_spec)
+                    and ("nulls" in raw_spec or not has_model_fields or resolve_field_name(model_name, "sort", strict=False) != "sort")
                 )
+                if isinstance(raw_spec, str) or is_sort_obj:
+                    sort_dir, nulls_opt = _normalize_sort_spec(raw_spec)
+                    parts.append(_format_order_expr("COUNT(*)", sort_dir, nulls_opt, dialect))
+                    continue
+                if not isinstance(raw_spec, dict):
+                    raise ValueError("order_by._count must be a sort direction, SortOrderInput, or a field mapping")
+                sub_items = [(f, v) for f, v in raw_spec.items() if v is not None]
+                if not sub_items:
+                    raise ValueError("order_by._count must contain at least one field")
+                for agg_field, agg_spec in sub_items:
+                    sort_dir, nulls_opt = _normalize_sort_spec(agg_spec)
+                    if agg_field == "_all":
+                        parts.append(_format_order_expr("COUNT(*)", sort_dir, nulls_opt, dialect))
+                    else:
+                        resolved_agg = resolve_field_name(model_name, agg_field, strict=True) if model_name else agg_field
+                        parts.append(_format_order_expr(f"COUNT({_quote(resolved_agg, dialect)})", sort_dir, nulls_opt, dialect))
+            elif key in _HAVING_AGGREGATES:
+                sql_fn = _HAVING_AGGREGATES[key]
+                if not isinstance(raw_spec, dict):
+                    raise ValueError(f"order_by.{key} must be a mapping of field names to sort directions")
+                sub_items = [(f, v) for f, v in raw_spec.items() if v is not None]
+                if not sub_items:
+                    raise ValueError(f"order_by.{key} must contain at least one field")
+                for agg_field, agg_spec in sub_items:
+                    if agg_field == "_all":
+                        raise ValueError(f"order_by.{key} does not support '_all'")
+                    resolved_agg = resolve_field_name(model_name, agg_field, strict=True) if model_name else agg_field
+                    sort_dir, nulls_opt = _normalize_sort_spec(agg_spec)
+                    parts.append(_format_order_expr(f"{sql_fn}({_quote(resolved_agg, dialect)})", sort_dir, nulls_opt, dialect))
+            elif str(key).startswith("_"):
+                raise ValueError(f"Unknown order_by aggregate key '{key}'")
+            else:
+                resolved_key = resolve_field_name(model_name, key, strict=True) if model_name else key
+                if by_field_set and resolved_key.lower() not in by_field_set:
+                    raise ValueError(
+                        f"Field '{resolved_key}' in order_by must be included in group_by 'by' fields or wrapped in an aggregate (_count, _sum, _avg, _min, _max)"
+                    )
+                sort_dir, nulls_opt = _normalize_sort_spec(raw_spec)
+                parts.append(_format_order_expr(_quote(resolved_key, dialect), sort_dir, nulls_opt, dialect))
+
     return f"ORDER BY {', '.join(parts)}" if parts else ""
 
 
