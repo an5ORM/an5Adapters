@@ -912,10 +912,13 @@ test('exec() handles DELETE FROM ... WHERE', () => {
   assertIncludes(content, 'FROM');
 });
 
-test('$queryRawUnsafe substitutes @p_N positional params', () => {
+test('$queryRaw and $queryRawUnsafe delegate parameterized raw SQL through prepareRawQueryInput', () => {
   const content = readGoogleSheetsSource();
+  const baseSql = fs.readFileSync(getTsFile(path.join('base', 'sql.ts')), 'utf8');
+  assertIncludes(content, '$queryRaw');
   assertIncludes(content, '$queryRawUnsafe');
-  assertIncludes(content, 'p_${i}');
+  assertIncludes(content, 'prepareRawQueryInput');
+  assertIncludes(baseSql, 'p_${i}');
 });
 
 test('$executeRaw returns affected row count', () => {

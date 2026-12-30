@@ -247,6 +247,33 @@ export function substituteNamedParameters(
  * MySQL and SQLite) into `@p_0`, `@p_1`, ... outside string literals, comments,
  * and quoted identifiers while building the matching parameter map.
  */
+export function isRawTemplateInput(query: unknown): query is TemplateStringsArray | readonly string[] {
+  return Array.isArray(query) && query.every((part) => typeof part === 'string');
+}
+
+export function prepareRawQueryInput(
+  queryOrStrings: TemplateStringsArray | readonly string[] | string,
+  values: any[],
+  dialect: Dialect,
+): { query: string; params: Record<string, any> } {
+  if (isRawTemplateInput(queryOrStrings)) {
+    if (queryOrStrings.length === 0) {
+      throw new Error('Tagged template raw query cannot be empty');
+    }
+    if (values.length !== queryOrStrings.length - 1) {
+      throw new Error(`Tagged template raw query expected ${queryOrStrings.length - 1} parameter(s), received ${values.length}`);
+    }
+    const params: Record<string, any> = {};
+    let query = queryOrStrings[0] ?? '';
+    for (let i = 0; i < values.length; i++) {
+      params[`p_${i}`] = values[i];
+      query += `@p_${i}${queryOrStrings[i + 1] ?? ''}`;
+    }
+    return { query, params };
+  }
+  return preparePositionalRawQuery(queryOrStrings, values, dialect);
+}
+
 export function preparePositionalRawQuery(
   query: string,
   values: any[],

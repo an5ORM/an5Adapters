@@ -6,7 +6,7 @@ import { SheetsTableClient } from './tableClient';
 import { SheetMeta } from './types';
 import { withRetry } from './retry';
 import { createAdapterProxy } from '../base/metadata';
-import { normalizeTransactionOptions } from '../base/sql';
+import { normalizeTransactionOptions, prepareRawQueryInput } from '../base/sql';
 import type { TransactionOptions } from '../base/types';
 
 // ─── Fetch-based API proxy for OAuth Access Token / API Key (browser-compatible) ──
@@ -218,18 +218,19 @@ export class An5SheetsAdapter {
     return execQuery(this, query, params, undefined, undefined) as Promise<T[]>;
   }
 
-  async $queryRawUnsafe<T = any>(query: string, ...values: any[]): Promise<T[]> {
-    const params: Record<string, any> = {};
-    values.forEach((v, i) => { params[`p_${i}`] = v; });
-    const resolved = query.replace(/@p_(\d+)/g, (_, i) => `@p_${i}`);
-    return execQuery(this, resolved, params, undefined, undefined) as Promise<T[]>;
+  async $queryRaw<T = any>(query: TemplateStringsArray | string, ...values: any[]): Promise<T[]> {
+    const prepared = prepareRawQueryInput(query, values, 'googlesheets');
+    return execQuery(this, prepared.query, prepared.params, undefined, undefined) as Promise<T[]>;
   }
 
-  async $executeRaw(query: string, ...values: any[]): Promise<number> {
-    const params: Record<string, any> = {};
-    values.forEach((v, i) => { params[`p_${i}`] = v; });
-    const resolved = query.replace(/@p_(\d+)/g, (_, i) => `@p_${i}`);
-    return execQuery(this, resolved, params, undefined, undefined) as Promise<number>;
+  async $queryRawUnsafe<T = any>(query: string, ...values: any[]): Promise<T[]> {
+    const prepared = prepareRawQueryInput(query, values, 'googlesheets');
+    return execQuery(this, prepared.query, prepared.params, undefined, undefined) as Promise<T[]>;
+  }
+
+  async $executeRaw(query: TemplateStringsArray | string, ...values: any[]): Promise<number> {
+    const prepared = prepareRawQueryInput(query, values, 'googlesheets');
+    return execQuery(this, prepared.query, prepared.params, undefined, undefined) as Promise<number>;
   }
 
   async $executeRawUnsafe(query: string, ...values: any[]): Promise<number> {

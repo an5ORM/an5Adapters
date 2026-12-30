@@ -25,6 +25,7 @@ type AdapterMethodKeys =
   | 'vectorStore'
   | 'vectorStoreOnly'
   | 'exec'
+  | '$queryRaw'
   | '$queryRawUnsafe'
   | '$executeRaw'
   | '$executeRawUnsafe'

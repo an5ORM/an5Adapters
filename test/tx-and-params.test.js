@@ -6,9 +6,11 @@ const { MysqlEngine } = require('../dist/mysql/engine.js');
 const { MssqlEngine, parseMssqlConnectionString } = require('../dist/mssql/engine.js');
 const {
   An5Adapter,
+  An5SheetsAdapter,
   executorFromAdapter,
   normalizeTransactionOptions,
 } = require('../dist/index.js');
+const { prepareRawQueryInput } = require('../dist/base/sql.js');
 
 // ─── transformPostgresParams ───────────────────────────────────────────────────────
 
@@ -585,4 +587,101 @@ test('An5AdapterTx savepoint SQL uses SAVEPOINT/RELEASE for postgres/mysql and S
     'ROLLBACK TRANSACTION an5_sp_2',
     'COMMIT',
   ]);
+});
+
+test('prepareRawQueryInput builds parameterized @p_N SQL from tagged templates and validates template arity', () => {
+  const fromTpl = prepareRawQueryInput(
+    ["SELECT * FROM items WHERE note = '?keep' AND code = ", ' AND qty >= ', ''],
+    ['A1', 5],
+    'sqlite',
+  );
+  assert.strictEqual(
+    fromTpl.query,
+    "SELECT * FROM items WHERE note = '?keep' AND code = @p_0 AND qty >= @p_1",
+  );
+  assert.deepStrictEqual(fromTpl.params, { p_0: 'A1', p_1: 5 });
+
+  assert.throws(() => prepareRawQueryInput([], [], 'sqlite'), /cannot be empty/);
+  assert.throws(() => prepareRawQueryInput(['SELECT ', ''], [], 'sqlite'), /expected 1 parameter\(s\), received 0/);
+
+  const pgPos = prepareRawQueryInput('SELECT * FROM items WHERE a = $2 AND b = $1', ['first', 'second'], 'postgres');
+  assert.strictEqual(pgPos.query, 'SELECT * FROM items WHERE a = @p_1 AND b = @p_0');
+  assert.deepStrictEqual(pgPos.params, { p_0: 'first', p_1: 'second' });
+});
+
+test('An5Adapter and An5AdapterTx execute tagged-template $queryRaw and $executeRaw with middleware and telemetry', async () => {
+  const adapter = new An5Adapter({ connectionString: 'sqlite::memory:' });
+  const mwTrace = [];
+  const queryEvents = [];
+
+  adapter.$on('query', (ev) => queryEvents.push(ev));
+  adapter.$use(async (params) => {
+    mwTrace.push(params.action);
+    return params.run(params.args);
+  });
+
+  try {
+    await adapter.$executeRaw`CREATE TABLE raw_items (id TEXT PRIMARY KEY, label TEXT, qty INTEGER)`;
+
+    const inserted = await adapter.$executeRaw`INSERT INTO raw_items (id, label, qty) VALUES (${'r1'}, ${'alpha?tag'}, ${10})`;
+    assert.strictEqual(inserted, 1);
+
+    const rows = await adapter.$queryRaw`SELECT id, label, qty FROM raw_items WHERE label = ${'alpha?tag'} AND '?keep' = '?keep'`;
+    assert.strictEqual(rows.length, 1);
+    assert.strictEqual(rows[0].id, 'r1');
+    assert.strictEqual(rows[0].qty, 10);
+
+    await adapter.$transaction(async (tx) => {
+      await tx.$executeRaw`UPDATE raw_items SET qty = ${25} WHERE id = ${'r1'}`;
+      const txRows = await tx.$queryRaw`SELECT qty FROM raw_items WHERE id = ${'r1'}`;
+      assert.strictEqual(txRows[0].qty, 25);
+    });
+
+    const positionalRows = await adapter.$queryRaw('SELECT id, qty FROM raw_items WHERE id = ?', 'r1');
+    assert.deepStrictEqual(positionalRows, [{ id: 'r1', qty: 25 }]);
+
+    assert.deepStrictEqual(mwTrace, ['executeRaw', 'executeRaw', 'queryRaw', 'executeRaw', 'queryRaw', 'queryRaw']);
+    assert.ok(queryEvents.some((ev) => ev.query.includes('@p_0') && ev.dialect === 'sqlite'));
+  } finally {
+    await adapter.$disconnect();
+  }
+});
+
+test('An5SheetsAdapter supports tagged-template $queryRaw and $executeRaw cleanly', async () => {
+  const rows = [
+    ['id', 'label', 'qty'],
+    ['s1', 'widget', '4'],
+  ];
+  const fakeSheets = {
+    spreadsheets: {
+      get: async () => ({ data: { sheets: [{ properties: { title: 'items', sheetId: 1 } }] } }),
+      values: {
+        get: async () => ({ data: { values: rows } }),
+        update: async () => ({}),
+        append: async () => ({}),
+        batchUpdate: async ({ requestBody }) => {
+          for (const item of requestBody?.data || []) {
+            const m = String(item.range || '').match(/!A(\d+)/);
+            if (m) rows[Number(m[1]) - 1] = item.values[0];
+          }
+          return {};
+        },
+      },
+      batchUpdate: async () => ({}),
+    },
+  };
+  const sheets = new An5SheetsAdapter({
+    spreadsheetId: 'sheet-raw-test',
+    credentials: { client_email: 'bot@example.com', private_key: 'unused' },
+  });
+  sheets.sheets = fakeSheets;
+  sheets.getSheets = async () => fakeSheets;
+
+  const found = await sheets.$queryRaw`SELECT id, label, qty FROM items WHERE id = ${'s1'}`;
+  assert.strictEqual(found.length, 1);
+  assert.strictEqual(found[0].id, 's1');
+
+  const updated = await sheets.$executeRaw`UPDATE items SET label = ${'gadget'} WHERE id = ${'s1'}`;
+  assert.strictEqual(updated, 1);
+  assert.strictEqual(rows[1][1], 'gadget');
 });

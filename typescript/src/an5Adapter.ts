@@ -96,6 +96,8 @@ import {
   normalizeTransactionOptions,
   parseWhere,
   preparePositionalRawQuery,
+  prepareRawQueryInput,
+  isRawTemplateInput,
   quote,
   quoteTable,
   resolveCountFieldTargets,
@@ -437,6 +439,44 @@ async function runMiddlewareChain<R>(
   return step(initialArgs);
 }
 
+async function executeParameterizedRaw<R>(
+  middlewares: readonly An5Middleware[],
+  action: 'queryRaw' | 'executeRaw',
+  dialect: Dialect,
+  emitter: { _hasListeners?: (event: string) => boolean; $emit?: (event: string, ...args: any[]) => void },
+  queryOrStrings: TemplateStringsArray | readonly string[] | string,
+  values: any[],
+  runner: (query: string, params: Record<string, any>) => Promise<R>,
+): Promise<R> {
+  const fromTemplate = isRawTemplateInput(queryOrStrings);
+  const initialPrepared = fromTemplate
+    ? prepareRawQueryInput(queryOrStrings, values, dialect)
+    : null;
+  const initialQuery = initialPrepared ? initialPrepared.query : queryOrStrings;
+
+  return runMiddlewareChain(
+    middlewares,
+    undefined,
+    action,
+    { query: initialQuery, values: [...values] },
+    async (nextArgs) => {
+      const rawQuery = nextArgs?.query ?? initialQuery;
+      const rawValues = Array.isArray(nextArgs?.values) ? nextArgs.values : values;
+      let prepared: { query: string; params: Record<string, any> };
+      if (initialPrepared && rawQuery === initialPrepared.query) {
+        const params: Record<string, any> = {};
+        rawValues.forEach((v: any, i: number) => { params[`p_${i}`] = v; });
+        prepared = { query: rawQuery, params };
+      } else {
+        prepared = preparePositionalRawQuery(rawQuery, rawValues, dialect);
+      }
+      return runInstrumentedSql(dialect, emitter, prepared.query, prepared.params, () =>
+        runner(prepared.query, prepared.params),
+      );
+    },
+  );
+}
+
 async function runInstrumentedSql<R>(
   dialect: Dialect,
   emitter: { _hasListeners?: (event: string) => boolean; $emit?: (event: string, ...args: any[]) => void },
@@ -664,42 +704,45 @@ export class An5Adapter {
     );
   }
 
-  /** Execute a raw query with positional values → @p_0, @p_1, ... per dialect */
-  async $queryRawUnsafe<T = any>(query: string, ...values: any[]): Promise<T[]> {
-    if (this.sheetsAdapter) return this.sheetsAdapter.$queryRawUnsafe<T>(query, ...values);
-    return runMiddlewareChain(
+  /** Execute a parameterized raw SQL query (supports tagged template literals or positional SQL) */
+  async $queryRaw<T = any>(query: TemplateStringsArray | string, ...values: any[]): Promise<T[]> {
+    if (this.sheetsAdapter) return this.sheetsAdapter.$queryRaw<T>(query, ...values);
+    return executeParameterizedRaw(
       this._middlewares ?? [],
-      undefined,
       'queryRaw',
-      { query, values },
-      async (nextArgs) => {
-        const engine = await this.requireEngine();
-        const rawQuery = nextArgs?.query ?? query;
-        const rawValues = Array.isArray(nextArgs?.values) ? nextArgs.values : values;
-        const prepared = preparePositionalRawQuery(rawQuery, rawValues, this.dialect);
-        return runInstrumentedSql(this.dialect, this, prepared.query, prepared.params, () =>
-          engine.exec<T>(prepared.query, prepared.params),
-        );
-      },
+      this.dialect,
+      this,
+      query,
+      values,
+      async (sqlText, params) => (await this.requireEngine()).exec<T>(sqlText, params),
     );
   }
 
-  async $executeRaw(query: string, ...values: any[]): Promise<number> {
-    if (this.sheetsAdapter) return this.sheetsAdapter.$executeRaw(query, ...values);
-    return runMiddlewareChain(
+  /** Execute a raw query with positional values → @p_0, @p_1, ... per dialect */
+  async $queryRawUnsafe<T = any>(query: string, ...values: any[]): Promise<T[]> {
+    if (this.sheetsAdapter) return this.sheetsAdapter.$queryRawUnsafe<T>(query, ...values);
+    return executeParameterizedRaw(
       this._middlewares ?? [],
-      undefined,
+      'queryRaw',
+      this.dialect,
+      this,
+      query,
+      values,
+      async (sqlText, params) => (await this.requireEngine()).exec<T>(sqlText, params),
+    );
+  }
+
+  /** Execute a raw DML/DDL statement (supports tagged template literals or positional SQL) */
+  async $executeRaw(query: TemplateStringsArray | string, ...values: any[]): Promise<number> {
+    if (this.sheetsAdapter) return this.sheetsAdapter.$executeRaw(query, ...values);
+    return executeParameterizedRaw(
+      this._middlewares ?? [],
       'executeRaw',
-      { query, values },
-      async (nextArgs) => {
-        const engine = await this.requireEngine();
-        const rawQuery = nextArgs?.query ?? query;
-        const rawValues = Array.isArray(nextArgs?.values) ? nextArgs.values : values;
-        const prepared = preparePositionalRawQuery(rawQuery, rawValues, this.dialect);
-        return runInstrumentedSql(this.dialect, this, prepared.query, prepared.params, () =>
-          engine.executeRaw(prepared.query, prepared.params),
-        );
-      },
+      this.dialect,
+      this,
+      query,
+      values,
+      async (sqlText, params) => (await this.requireEngine()).executeRaw(sqlText, params),
     );
   }
 
@@ -1170,39 +1213,42 @@ export class An5AdapterTx {
     return runInstrumentedSql(this.dialect, this, query, params, () => this.handle.executeRaw(query, params));
   }
 
-  async $queryRawUnsafe<T = any>(query: string, ...values: any[]): Promise<T[]> {
+  async $queryRaw<T = any>(query: TemplateStringsArray | string, ...values: any[]): Promise<T[]> {
     this.ensureOpen();
-    return runMiddlewareChain(
+    return executeParameterizedRaw(
       this._getMiddlewares(),
-      undefined,
       'queryRaw',
-      { query, values },
-      async (nextArgs) => {
-        const rawQuery = nextArgs?.query ?? query;
-        const rawValues = Array.isArray(nextArgs?.values) ? nextArgs.values : values;
-        const prepared = preparePositionalRawQuery(rawQuery, rawValues, this.dialect);
-        return runInstrumentedSql(this.dialect, this, prepared.query, prepared.params, () =>
-          this.handle.exec<T>(prepared.query, prepared.params),
-        );
-      },
+      this.dialect,
+      this,
+      query,
+      values,
+      (sqlText, params) => this.handle.exec<T>(sqlText, params),
     );
   }
 
-  async $executeRaw(query: string, ...values: any[]): Promise<number> {
+  async $queryRawUnsafe<T = any>(query: string, ...values: any[]): Promise<T[]> {
     this.ensureOpen();
-    return runMiddlewareChain(
+    return executeParameterizedRaw(
       this._getMiddlewares(),
-      undefined,
+      'queryRaw',
+      this.dialect,
+      this,
+      query,
+      values,
+      (sqlText, params) => this.handle.exec<T>(sqlText, params),
+    );
+  }
+
+  async $executeRaw(query: TemplateStringsArray | string, ...values: any[]): Promise<number> {
+    this.ensureOpen();
+    return executeParameterizedRaw(
+      this._getMiddlewares(),
       'executeRaw',
-      { query, values },
-      async (nextArgs) => {
-        const rawQuery = nextArgs?.query ?? query;
-        const rawValues = Array.isArray(nextArgs?.values) ? nextArgs.values : values;
-        const prepared = preparePositionalRawQuery(rawQuery, rawValues, this.dialect);
-        return runInstrumentedSql(this.dialect, this, prepared.query, prepared.params, () =>
-          this.handle.executeRaw(prepared.query, prepared.params),
-        );
-      },
+      this.dialect,
+      this,
+      query,
+      values,
+      (sqlText, params) => this.handle.executeRaw(sqlText, params),
     );
   }
 
