@@ -685,3 +685,30 @@ test('An5SheetsAdapter supports tagged-template $queryRaw and $executeRaw cleanl
   assert.strictEqual(updated, 1);
   assert.strictEqual(rows[1][1], 'gadget');
 });
+
+test('MssqlEngine.getPool resets rejected connect promise so subsequent retries can succeed', async () => {
+  const OriginalPool = sql.ConnectionPool;
+  let attempts = 0;
+  let closed = 0;
+  sql.ConnectionPool = class FakeMssqlPool {
+    on() {}
+    async connect() {
+      attempts++;
+      if (attempts === 1) throw new Error('transient dial failure');
+      return {
+        close: async () => { closed++; },
+      };
+    }
+  };
+  try {
+    const engine = new MssqlEngine({ connectionString: 'Server=localhost;Database=app;User Id=sa;Password=pw' });
+    await assert.rejects(() => engine.connect(), /transient dial failure/);
+    await engine.connect();
+    assert.strictEqual(attempts, 2);
+    await engine.disconnect();
+    await engine.disconnect();
+    assert.strictEqual(closed, 1);
+  } finally {
+    sql.ConnectionPool = OriginalPool;
+  }
+});

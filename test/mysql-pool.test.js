@@ -62,3 +62,28 @@ test('MysqlEngine.beginTransaction destroys connection when rollback fails and g
   assert.strictEqual(released, 0);
   assert.strictEqual(destroyed, 1);
 });
+
+test('MysqlEngine.disconnect is idempotent and buildMysqlPoolOptions validates poolMin', async () => {
+  const { buildMysqlPoolOptions } = require('../dist/mysql/engine.js');
+  assert.throws(
+    () => buildMysqlPoolOptions({ connectionString: 'mysql://localhost/app', poolMin: -1 }),
+    /non-negative integer/,
+  );
+  assert.throws(
+    () => buildMysqlPoolOptions({ connectionString: 'mysql://localhost/app', poolMin: 6, poolMax: 3 }),
+    /poolMax must be >= poolMin/,
+  );
+
+  let endCalls = 0;
+  const engine = Object.create(MysqlEngine.prototype);
+  engine.dialect = 'mysql';
+  engine.pool = {
+    end: async () => {
+      endCalls++;
+      if (endCalls > 1) throw new Error('Pool is closed.');
+    },
+  };
+  await engine.disconnect();
+  await engine.disconnect();
+  assert.strictEqual(endCalls, 1);
+});

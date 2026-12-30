@@ -73,6 +73,14 @@ function splitMysqlHostAndPort(rawValue: string): { host: string; port?: number 
 export function buildMysqlPoolOptions(adapterConfig: An5AdapterConfig): MysqlPoolOptions {
   const uri = (adapterConfig.connectionString ?? '').trim();
   const connectionLimit = adapterConfig.poolMax ?? 10;
+  if (adapterConfig.poolMin !== undefined) {
+    if (typeof adapterConfig.poolMin !== 'number' || !Number.isInteger(adapterConfig.poolMin) || adapterConfig.poolMin < 0) {
+      throw new Error('poolMin must be a non-negative integer');
+    }
+    if (connectionLimit > 0 && adapterConfig.poolMin > connectionLimit) {
+      throw new Error('poolMax must be >= poolMin when pooling is enabled');
+    }
+  }
   const connectTimeout = adapterConfig.connectionTimeout ?? 15000;
 
   if (!uri || /^(?:mysql2?|mariadb):\/\//i.test(uri) || !uri.includes('=')) {
@@ -177,34 +185,57 @@ export function transformMysqlParams(query: string, params?: Record<string, any>
 export class MysqlEngine implements QueryEngine {
   dialect: Dialect = 'mysql';
   private pool: any = null;
+  private readonly poolConfig: MysqlPoolOptions;
+  private readonly onPoolError?: ((err: Error) => void) | undefined;
 
   constructor(adapterConfig: An5AdapterConfig) {
     if (!Mysql2) throw new Error('mysql2 package is required for MySQL support. Run: npm install mysql2');
-    this.pool = Mysql2.createPool(buildMysqlPoolOptions(adapterConfig));
+    this.poolConfig = buildMysqlPoolOptions(adapterConfig);
+    this.onPoolError = adapterConfig.onPoolError;
+  }
+
+  private getPool(): any {
+    if (!this.pool) {
+      if (!Mysql2) throw new Error('mysql2 package is required for MySQL support. Run: npm install mysql2');
+      const pool = Mysql2.createPool(this.poolConfig);
+      if (typeof pool.on === 'function') {
+        pool.on('error', (err: unknown) => {
+          const normalized = err instanceof Error ? err : new Error(String(err));
+          this.onPoolError?.(normalized);
+        });
+      }
+      this.pool = pool;
+    }
+    return this.pool;
   }
 
   async exec<T = any>(query: string, params?: Record<string, any>): Promise<T[]> {
     const { text, values } = transformMysqlParams(query, params);
-    const [rows] = await this.pool.query(text, values);
+    const [rows] = await this.getPool().query(text, values);
     return rows as T[];
   }
 
   async executeRaw(query: string, params?: Record<string, any>): Promise<number> {
     const { text, values } = transformMysqlParams(query, params);
-    const [result] = await this.pool.query(text, values);
+    const [result] = await this.getPool().query(text, values);
     return (result as any).affectedRows ?? 0;
   }
 
   async connect(): Promise<void> {
-    const conn = await this.pool.getConnection();
+    const conn = await this.getPool().getConnection();
     conn.release();
   }
 
-  async disconnect(): Promise<void> { await this.pool.end(); }
+  async disconnect(): Promise<void> {
+    const pool = this.pool;
+    if (!pool) return;
+    this.pool = null;
+    await pool.end();
+  }
 
   async beginTransaction(options?: TransactionOptions): Promise<TransactionHandle> {
     const normalized = normalizeTransactionOptions(options, 'mysql');
-    const conn = await this.pool.getConnection();
+    const conn = await this.getPool().getConnection();
     let released = false;
     const release = (broken = false) => {
       if (released) return;

@@ -1291,3 +1291,71 @@ test('AdapterTableClient builds createManyAndReturn and updateManyAndReturn quer
     setAdapterMetadata({});
   }
 });
+
+test('PostgresEngine and buildPostgresPoolConfig validate poolMin, handle idle pool errors safely, and support idempotent disconnect', async () => {
+  const { EventEmitter } = require('node:events');
+  const { An5Adapter, An5DatabaseError } = require('../dist/index.js');
+
+  const cfg = buildPostgresPoolConfig({
+    connectionString: 'postgres://user:pass@localhost:5432/app',
+    poolMin: 2,
+    poolMax: 10,
+  });
+  assert.strictEqual(cfg.min, 2);
+  assert.strictEqual(cfg.max, 10);
+
+  assert.throws(
+    () => buildPostgresPoolConfig({ connectionString: 'postgres://localhost/app', poolMin: -1 }),
+    /non-negative integer/,
+  );
+  assert.throws(
+    () => buildPostgresPoolConfig({ connectionString: 'postgres://localhost/app', poolMin: 8, poolMax: 4 }),
+    /poolMax must be >= poolMin/,
+  );
+
+  let endCalls = 0;
+  const fakePool = new EventEmitter();
+  fakePool.query = async () => ({ rows: [{ ok: 1 }], rowCount: 1 });
+  fakePool.connect = async () => ({ release: () => {} });
+  fakePool.end = async () => {
+    endCalls++;
+    if (endCalls > 1) throw new Error('Called end on pool more than once');
+  };
+
+  const idleErrors = [];
+  const adapterErrors = [];
+  const adapter = new An5Adapter({ connectionString: 'postgres://localhost/app' });
+  adapter.$on('error', (ev) => adapterErrors.push(ev));
+
+  const engine = Object.create(PostgresEngine.prototype);
+  engine.dialect = 'postgres';
+  engine.pool = null;
+  engine.poolConfig = cfg;
+  engine.onPoolError = (err) => {
+    idleErrors.push(err);
+    adapter.$emit('error', { timestamp: new Date(), query: '', duration: 0, dialect: 'postgres', error: err, message: err.message });
+  };
+  fakePool.on('error', (err) => engine.onPoolError?.(err));
+  engine.pool = fakePool;
+
+  await engine.connect();
+  fakePool.emit('error', Object.assign(new Error('terminating connection due to administrator command'), { code: '57P01' }));
+  assert.strictEqual(idleErrors.length, 1);
+  assert.strictEqual(adapterErrors.length, 1);
+  assert.match(idleErrors[0].message, /administrator command/);
+  assert.ok(An5DatabaseError);
+
+  await engine.disconnect();
+  await engine.disconnect();
+  assert.strictEqual(endCalls, 1);
+
+  // Disconnecting a never-connected An5Adapter does not open SQLite files or pools.
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const neverDbPath = path.join(os.tmpdir(), `an5-never-connected-${Date.now()}.sqlite`);
+  const lazyAdapter = new An5Adapter({ connectionString: `sqlite:${neverDbPath}` });
+  await lazyAdapter.$disconnect();
+  await lazyAdapter.$disconnect();
+  assert.strictEqual(fs.existsSync(neverDbPath), false);
+});

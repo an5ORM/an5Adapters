@@ -24,9 +24,11 @@ export interface An5AdapterConfig {
   engine?: QueryEngine;
   db?: any;
   driver?: any;
+  poolMin?: number;
   poolMax?: number;
   requestTimeout?: number;
   connectionTimeout?: number;
+  onPoolError?: (err: Error) => void;
 }
 
 export type TransactionIsolationLevel =

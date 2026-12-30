@@ -1252,6 +1252,27 @@ class PythonTransactionSafetyTest(unittest.TestCase):
         finally:
             set_adapter_metadata({})
 
+    def test_python_close_idempotent_with_pool_lock(self):
+        close_calls = 0
+
+        class _FakePool:
+            def closeall(self):
+                nonlocal close_calls
+                close_calls += 1
+                if close_calls > 1:
+                    raise RuntimeError("pool already closed")
+
+        adapter = object.__new__(An5Adapter)
+        adapter._dialect = DIALECT_POSTGRES
+        adapter._conn = None
+        adapter._pool_lock = threading.Lock()
+        adapter._pg_pool = _FakePool()
+
+        adapter.close()
+        adapter.close()
+        self.assertEqual(close_calls, 1)
+        self.assertIsNone(adapter._pg_pool)
+
 
 if __name__ == "__main__":
     unittest.main()

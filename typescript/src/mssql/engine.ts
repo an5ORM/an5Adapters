@@ -167,16 +167,31 @@ export class MssqlEngine implements QueryEngine {
   dialect: Dialect = 'mssql';
   private pool: Promise<sql.ConnectionPool> | null = null;
   private config: sql.config;
+  private readonly onPoolError?: ((err: Error) => void) | undefined;
 
   constructor(adapterConfig: An5AdapterConfig) {
     this.config = parseMssqlConnectionString(adapterConfig.connectionString ?? '');
     if (adapterConfig.poolMax) this.config.pool = { ...this.config.pool, max: adapterConfig.poolMax };
     if (adapterConfig.requestTimeout) this.config.requestTimeout = adapterConfig.requestTimeout;
     if (adapterConfig.connectionTimeout) this.config.connectionTimeout = adapterConfig.connectionTimeout;
+    this.onPoolError = adapterConfig.onPoolError;
   }
 
   private async getPool(): Promise<sql.ConnectionPool> {
-    if (!this.pool) this.pool = new sql.ConnectionPool(this.config).connect();
+    if (!this.pool) {
+      const connPool = new sql.ConnectionPool(this.config);
+      if (typeof (connPool as any).on === 'function') {
+        (connPool as any).on('error', (err: unknown) => {
+          const normalized = err instanceof Error ? err : new Error(String(err));
+          this.onPoolError?.(normalized);
+        });
+      }
+      const pending = connPool.connect().catch((err) => {
+        if (this.pool === pending) this.pool = null;
+        throw err;
+      });
+      this.pool = pending;
+    }
     return this.pool;
   }
 
@@ -203,11 +218,11 @@ export class MssqlEngine implements QueryEngine {
   async connect(): Promise<void> { await this.getPool(); }
 
   async disconnect(): Promise<void> {
-    if (this.pool) {
-      const p = await this.pool;
-      await p.close();
-      this.pool = null;
-    }
+    const pending = this.pool;
+    if (!pending) return;
+    this.pool = null;
+    const p = await pending;
+    await p.close();
   }
 
   async beginTransaction(options?: TransactionOptions): Promise<TransactionHandle> {

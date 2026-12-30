@@ -315,12 +315,22 @@ class An5Adapter:
                 self._conn.close()
             finally:
                 self._conn = None
-        pool = getattr(self, "_pg_pool", None)
-        if pool is not None:
-            try:
-                pool.closeall()
-            finally:
-                self._pg_pool = None
+        lock = getattr(self, "_pool_lock", None)
+        if lock is not None:
+            with lock:
+                pool = getattr(self, "_pg_pool", None)
+                if pool is not None:
+                    try:
+                        pool.closeall()
+                    finally:
+                        self._pg_pool = None
+        else:
+            pool = getattr(self, "_pg_pool", None)
+            if pool is not None:
+                try:
+                    pool.closeall()
+                finally:
+                    self._pg_pool = None
 
     def __enter__(self) -> "An5Adapter":
         return self

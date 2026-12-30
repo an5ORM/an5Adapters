@@ -32,6 +32,7 @@ export interface PostgresPoolOptions {
   password?: string;
   ssl?: boolean | { rejectUnauthorized: boolean };
   connectionTimeoutMillis?: number;
+  min?: number;
   max: number;
 }
 
@@ -185,8 +186,19 @@ function parsePostgresKeywordPairs(raw: string): Array<[string, string]> {
 export function buildPostgresPoolConfig(adapterConfig: An5AdapterConfig): PostgresPoolOptions {
   const raw = (adapterConfig.connectionString ?? '').trim();
   const max = adapterConfig.poolMax ?? 10;
+  let min: number | undefined;
+  if (adapterConfig.poolMin !== undefined) {
+    if (typeof adapterConfig.poolMin !== 'number' || !Number.isInteger(adapterConfig.poolMin) || adapterConfig.poolMin < 0) {
+      throw new Error('poolMin must be a non-negative integer');
+    }
+    if (max > 0 && adapterConfig.poolMin > max) {
+      throw new Error('poolMax must be >= poolMin when pooling is enabled');
+    }
+    min = adapterConfig.poolMin;
+  }
   if (!raw || /^postgres(?:ql)?:\/\//i.test(raw) || !raw.includes('=')) {
     const uriOpts: PostgresPoolOptions = { connectionString: raw, max };
+    if (min !== undefined) uriOpts.min = min;
     if (adapterConfig.connectionTimeout !== undefined) {
       uriOpts.connectionTimeoutMillis = adapterConfig.connectionTimeout;
     }
@@ -194,6 +206,7 @@ export function buildPostgresPoolConfig(adapterConfig: An5AdapterConfig): Postgr
   }
 
   const opts: PostgresPoolOptions = { max };
+  if (min !== undefined) opts.min = min;
   if (adapterConfig.connectionTimeout !== undefined) {
     opts.connectionTimeoutMillis = adapterConfig.connectionTimeout;
   }
@@ -235,34 +248,57 @@ export function buildPostgresPoolConfig(adapterConfig: An5AdapterConfig): Postgr
 export class PostgresEngine implements QueryEngine {
   dialect: Dialect = 'postgres';
   private pool: any = null;
+  private readonly poolConfig: PostgresPoolOptions;
+  private readonly onPoolError?: ((err: Error) => void) | undefined;
 
   constructor(adapterConfig: An5AdapterConfig) {
     if (!PgPool) throw new Error('pg package is required for PostgreSQL support. Run: npm install pg');
-    this.pool = new PgPool(buildPostgresPoolConfig(adapterConfig));
+    this.poolConfig = buildPostgresPoolConfig(adapterConfig);
+    this.onPoolError = adapterConfig.onPoolError;
+  }
+
+  private getPool(): any {
+    if (!this.pool) {
+      if (!PgPool) throw new Error('pg package is required for PostgreSQL support. Run: npm install pg');
+      const pool = new PgPool(this.poolConfig);
+      if (typeof pool.on === 'function') {
+        pool.on('error', (err: unknown) => {
+          const normalized = err instanceof Error ? err : new Error(String(err));
+          this.onPoolError?.(normalized);
+        });
+      }
+      this.pool = pool;
+    }
+    return this.pool;
   }
 
   async exec<T = any>(query: string, params?: Record<string, any>): Promise<T[]> {
     const { text, values } = transformPostgresParams(query, params);
-    const result = await this.pool.query(text, values);
+    const result = await this.getPool().query(text, values);
     return result.rows as T[];
   }
 
   async executeRaw(query: string, params?: Record<string, any>): Promise<number> {
     const { text, values } = transformPostgresParams(query, params);
-    const result = await this.pool.query(text, values);
+    const result = await this.getPool().query(text, values);
     return result.rowCount ?? 0;
   }
 
   async connect(): Promise<void> {
-    const client = await this.pool.connect();
+    const client = await this.getPool().connect();
     client.release();
   }
 
-  async disconnect(): Promise<void> { await this.pool.end(); }
+  async disconnect(): Promise<void> {
+    const pool = this.pool;
+    if (!pool) return;
+    this.pool = null;
+    await pool.end();
+  }
 
   async beginTransaction(options?: TransactionOptions): Promise<TransactionHandle> {
     const normalized = normalizeTransactionOptions(options, 'postgres');
-    const client = await this.pool.connect();
+    const client = await this.getPool().connect();
     let released = false;
     const release = (err?: unknown) => {
       if (released) return;

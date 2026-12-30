@@ -642,25 +642,41 @@ export class An5Adapter {
 
   private async requireEngine(): Promise<QueryEngine> {
     if (!this._engine && this._engineType) {
+      const engineCfg: An5AdapterConfig = {
+        ...(this._engineConfig ?? {}),
+        onPoolError: this._engineConfig?.onPoolError ?? ((err: Error) => {
+          if (this._hasListeners('error')) {
+            const normalized = normalizeDatabaseError(err, this.dialect);
+            this.$emit('error', {
+              timestamp: new Date(),
+              query: '',
+              duration: 0,
+              dialect: this.dialect,
+              error: normalized,
+              message: normalized.message,
+            } satisfies An5ErrorEvent);
+          }
+        }),
+      };
       switch (this._engineType) {
         case 'postgres': {
           const { PostgresEngine } = require('./postgres/index.js');
-          this._engine = new PostgresEngine(this._engineConfig!);
+          this._engine = new PostgresEngine(engineCfg);
           break;
         }
         case 'mysql': {
           const { MysqlEngine } = require('./mysql/index.js');
-          this._engine = new MysqlEngine(this._engineConfig!);
+          this._engine = new MysqlEngine(engineCfg);
           break;
         }
         case 'sqlite': {
           const { SqliteEngine } = require('./sqlite/index.js');
-          this._engine = new SqliteEngine(this._engineConfig!);
+          this._engine = new SqliteEngine(engineCfg);
           break;
         }
         case 'mssql': {
           const { MssqlEngine } = require('./mssql/index.js');
-          this._engine = new MssqlEngine(this._engineConfig!);
+          this._engine = new MssqlEngine(engineCfg);
           break;
         }
       }
@@ -838,7 +854,8 @@ export class An5Adapter {
 
   async $disconnect(): Promise<void> {
     if (this.sheetsAdapter) return this.sheetsAdapter.$disconnect();
-    await (await this.requireEngine()).disconnect();
+    if (!this._engine) return;
+    await this._engine.disconnect();
   }
 
   /** Real transaction with BEGIN / COMMIT / ROLLBACK, isolationLevel, and timeout enforcement */
