@@ -516,6 +516,46 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
     const afterPoolIso = await adapter.exec('SHOW transaction_isolation');
     assert.strictEqual(afterPoolIso[0]?.transaction_isolation, 'read committed', 'postgres: pool connections keep default read committed isolation');
 
+    // Nested savepoint $transaction recovers from PostgreSQL 25P02 subtransaction failure
+    await adapter.$transaction(async (tx) => {
+      await tx.table('pgParent').create({
+        data: {
+          id: 'p_sp_outer',
+          amount: '7.0000',
+          occurred_at: '2026-06-15T07:30:00.000Z',
+          note: 'sp-outer',
+        },
+      });
+      let innerFailed = false;
+      try {
+        await tx.$transaction(async (innerTx) => {
+          await innerTx.table('pgParent').create({
+            data: {
+              id: 'p_sp_inner_abort',
+              amount: '8.0000',
+              occurred_at: '2026-06-15T07:30:00.000Z',
+              note: 'sp-inner',
+            },
+          });
+          // Trigger duplicate PK (23505 -> 25P02 on outer unless savepoint rolls back cleanly)
+          await innerTx.table('pgParent').create({
+            data: {
+              id: 'p_sp_outer',
+              amount: '9.0000',
+              occurred_at: '2026-06-15T07:30:00.000Z',
+            },
+          });
+        });
+      } catch {
+        innerFailed = true;
+      }
+      assert.ok(innerFailed, 'postgres: nested savepoint surfaced inner duplicate error');
+      const outerStillExists = await tx.table('pgParent').findUnique({ where: { id: 'p_sp_outer' } });
+      const innerRolledBack = await tx.table('pgParent').findUnique({ where: { id: 'p_sp_inner_abort' } });
+      assert.ok(outerStillExists, 'postgres: outer transaction recovered after nested savepoint rollback');
+      assert.strictEqual(innerRolledBack, null, 'postgres: inner savepoint writes were rolled back');
+    });
+
     // update() mutating a column filtered in `where` must still return the updated row cleanly
     const updatedViaFilteredCol = await parents.update({
       where: { note: 'new', groupTag: null },

@@ -444,3 +444,145 @@ test('An5Adapter.$transaction enforces callback timeout, aborts tx handle, and r
     await adapter.$disconnect();
   }
 });
+
+// ─── Nested Savepoint Transactions ($transaction & $begin on An5AdapterTx) ────────
+
+test('An5AdapterTx.$transaction and $begin isolate nested failures with SQLite savepoints', async () => {
+  const adapter = new An5Adapter({ connectionString: 'sqlite::memory:' });
+  await adapter.$connect();
+  try {
+    await adapter.$executeRaw('CREATE TABLE sp_items (id TEXT PRIMARY KEY)');
+
+    await adapter.$transaction(async (tx) => {
+      await tx.$executeRaw('INSERT INTO sp_items (id) VALUES (?)', 'outer_1');
+
+      // Caught inner failure rolls back only the inner savepoint.
+      await assert.rejects(
+        () => tx.$transaction(async (innerTx) => {
+          await innerTx.$executeRaw('INSERT INTO sp_items (id) VALUES (?)', 'inner_rolled_back');
+          await innerTx.$transaction(async (deepTx) => {
+            await deepTx.$executeRaw('INSERT INTO sp_items (id) VALUES (?)', 'deep_also_rolled_back');
+          });
+          throw new Error('inner failed');
+        }),
+        /inner failed/,
+      );
+
+      // Successful nested savepoint persists alongside outer transaction.
+      await tx.$transaction(async (innerTx) => {
+        await innerTx.$executeRaw('INSERT INTO sp_items (id) VALUES (?)', 'inner_committed');
+        await assert.rejects(
+          () => innerTx.$transaction(async () => {}, { isolationLevel: 'Serializable' }),
+          /cannot change transaction isolationLevel/,
+        );
+      });
+
+      // Interactive nested $begin() / $commit() / $rollback() savepoints.
+      const spOk = await tx.$begin();
+      await spOk.$executeRaw('INSERT INTO sp_items (id) VALUES (?)', 'sp_interactive_ok');
+      await spOk.$commit();
+      await assert.rejects(() => spOk.exec('SELECT 1'), /Transaction is already closed/);
+
+      const spFail = await tx.$begin();
+      await spFail.$executeRaw('INSERT INTO sp_items (id) VALUES (?)', 'sp_interactive_rb');
+      await spFail.$rollback();
+
+      // Nested savepoint timeout rolls back only inner savepoint and keeps outer open.
+      await assert.rejects(
+        () => tx.$transaction(
+          async (innerTx) => {
+            await innerTx.$executeRaw('INSERT INTO sp_items (id) VALUES (?)', 'inner_timeout_rb');
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          },
+          { timeout: 25 },
+        ),
+        /Transaction timed out after 25ms/,
+      );
+
+      // Nested executorFromAdapter preserves savepoint support too.
+      const innerExec = executorFromAdapter(tx);
+      await assert.rejects(
+        () => innerExec.transaction(async (execTx) => {
+          await execTx.executeRaw('INSERT INTO sp_items (id) VALUES (?)', ['exec_rb']);
+          throw new Error('exec inner fail');
+        }),
+        /exec inner fail/,
+      );
+
+      await tx.$executeRaw('INSERT INTO sp_items (id) VALUES (?)', 'outer_2');
+    });
+
+    const rows = await adapter.exec('SELECT id FROM sp_items ORDER BY id ASC');
+    assert.deepStrictEqual(
+      rows.map((r) => r.id),
+      ['inner_committed', 'outer_1', 'outer_2', 'sp_interactive_ok'],
+    );
+
+    // Outer rollback also discards committed inner savepoints, and closes unclosed child handles.
+    let danglingChild = null;
+    await assert.rejects(
+      () => adapter.$transaction(async (tx) => {
+        danglingChild = await tx.$begin();
+        await danglingChild.$executeRaw('INSERT INTO sp_items (id) VALUES (?)', 'outer_aborts_inner');
+        await danglingChild.$commit();
+        throw new Error('outer rollback');
+      }),
+      /outer rollback/,
+    );
+    await assert.rejects(() => danglingChild.exec('SELECT 1'), /Transaction is already closed/);
+    const afterOuterRb = await adapter.exec('SELECT id FROM sp_items ORDER BY id ASC');
+    assert.strictEqual(afterOuterRb.length, 4);
+  } finally {
+    await adapter.$disconnect();
+  }
+});
+
+test('An5AdapterTx savepoint SQL uses SAVEPOINT/RELEASE for postgres/mysql and SAVE/ROLLBACK TRANSACTION for mssql', async () => {
+  const makeFakeAdapter = (dialect) => {
+    const queries = [];
+    const adapter = new An5Adapter({
+      engine: {
+        dialect,
+        exec: async () => [],
+        executeRaw: async () => 0,
+        connect: async () => {},
+        disconnect: async () => {},
+        beginTransaction: async () => ({
+          exec: async (q) => { queries.push(q); return []; },
+          executeRaw: async (q) => { queries.push(q); return 0; },
+          commit: async () => { queries.push('COMMIT'); },
+          rollback: async () => { queries.push('ROLLBACK'); },
+        }),
+      },
+    });
+    return { adapter, queries };
+  };
+
+  for (const dialect of ['postgres', 'mysql']) {
+    const { adapter, queries } = makeFakeAdapter(dialect);
+    await adapter.$transaction(async (tx) => {
+      await tx.$transaction(async () => {});
+      await tx.$transaction(async () => { throw new Error('abort inner'); }).catch(() => {});
+    });
+    assert.deepStrictEqual(queries, [
+      'SAVEPOINT an5_sp_1',
+      'RELEASE SAVEPOINT an5_sp_1',
+      'SAVEPOINT an5_sp_2',
+      'ROLLBACK TO SAVEPOINT an5_sp_2',
+      'RELEASE SAVEPOINT an5_sp_2',
+      'COMMIT',
+    ]);
+  }
+
+  const mssql = makeFakeAdapter('mssql');
+  await mssql.adapter.$transaction(async (tx) => {
+    await tx.$transaction(async () => {});
+    await tx.$transaction(async () => { throw new Error('abort inner'); }).catch(() => {});
+  });
+  assert.deepStrictEqual(mssql.queries, [
+    'SAVE TRANSACTION an5_sp_1',
+    'SAVE TRANSACTION an5_sp_2',
+    'ROLLBACK TRANSACTION an5_sp_2',
+    'COMMIT',
+  ]);
+});

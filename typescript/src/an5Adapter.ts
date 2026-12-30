@@ -700,47 +700,7 @@ export class An5Adapter {
     const engine = await this.requireEngine();
     const handle = await engine.beginTransaction(engineOptions);
     const txAdapter = new An5AdapterTx(handle, this.dialect, engine.vectorSupport ?? null, this.vectorStrategy);
-
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let timedOut = false;
-
-    try {
-      let result: any;
-      if (normalized.timeoutMs !== undefined) {
-        const timeoutMs = normalized.timeoutMs;
-        const timeoutErr = new Error(`Transaction timed out after ${timeoutMs}ms`);
-        const fnPromise = Promise.resolve().then(() => fn(txAdapter));
-        const timeoutPromise = new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            txAdapter._abort(timeoutErr.message);
-            reject(timeoutErr);
-          }, timeoutMs);
-          if (typeof (timer as any).unref === 'function') {
-            (timer as any).unref();
-          }
-        });
-        // Prevent unhandled rejection noise if the callback settles after timeout triggers rollback.
-        fnPromise.catch(() => {});
-        result = await Promise.race([fnPromise, timeoutPromise]);
-        if (timedOut) throw timeoutErr;
-      } else {
-        result = await fn(txAdapter);
-      }
-      await handle.commit();
-      return result;
-    } catch (err) {
-      try {
-        await handle.rollback();
-      } catch {
-        // Preserve the original application/commit/timeout error when rollback fails.
-      }
-      throw err;
-    } finally {
-      if (timer !== undefined) {
-        clearTimeout(timer);
-      }
-    }
+    return executeWithTransactionLifecycle(handle, txAdapter, fn, normalized.timeoutMs);
   }
 
   async $begin(options?: TransactionOptions): Promise<An5AdapterTx> {
@@ -968,6 +928,53 @@ export class ViewClient<T = any> {
 
 // ─── Transaction-scoped adapter ────────────────────────────────────────────────────
 
+async function executeWithTransactionLifecycle<R>(
+  handle: TransactionHandle,
+  txAdapter: An5AdapterTx,
+  fn: (tx: An5AdapterTx) => Promise<R>,
+  timeoutMs?: number,
+): Promise<R> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+
+  try {
+    let result: R;
+    if (timeoutMs !== undefined) {
+      const timeoutErr = new Error(`Transaction timed out after ${timeoutMs}ms`);
+      const fnPromise = Promise.resolve().then(() => fn(txAdapter));
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          txAdapter._abort(timeoutErr.message);
+          reject(timeoutErr);
+        }, timeoutMs);
+        if (typeof (timer as any).unref === 'function') {
+          (timer as any).unref();
+        }
+      });
+      // Prevent unhandled rejection noise if the callback settles after timeout triggers rollback.
+      fnPromise.catch(() => {});
+      result = await Promise.race([fnPromise, timeoutPromise]);
+      if (timedOut) throw timeoutErr;
+    } else {
+      result = await fn(txAdapter);
+    }
+    await handle.commit();
+    return result;
+  } catch (err) {
+    try {
+      await handle.rollback();
+    } catch {
+      // Preserve the original application/commit/timeout error when rollback fails.
+    }
+    throw err;
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export class An5AdapterTx {
   [key: string]: any;
   private closed = false;
@@ -978,6 +985,8 @@ export class An5AdapterTx {
     public readonly dialect: Dialect,
     private readonly parentVectorSupport: SqliteVectorSupport | null = null,
     public readonly vectorStrategy?: VectorStrategyPreference | undefined,
+    private readonly savepointState: { next: number } = { next: 0 },
+    private readonly parentTx?: An5AdapterTx,
   ) {
     return createAdapterProxy(this, (name) => this.table(name));
   }
@@ -1012,6 +1021,49 @@ export class An5AdapterTx {
     return this.$executeRaw(query, ...values);
   }
 
+  /** Nested savepoint transaction sharing the outer connection. */
+  async $transaction<R>(fn: (tx: An5AdapterTx) => Promise<R>, options?: TransactionOptions): Promise<R>;
+  async $transaction<R>(list: Promise<R>[], options?: TransactionOptions): Promise<R[]>;
+  async $transaction(fn: any, options?: TransactionOptions): Promise<any> {
+    this.ensureOpen();
+    const normalized = normalizeTransactionOptions(options, this.dialect);
+    if (normalized.isolationLevel) {
+      throw new Error('Nested savepoint transactions cannot change transaction isolationLevel');
+    }
+    if (Array.isArray(fn)) {
+      return Promise.all(fn);
+    }
+
+    const spHandle = await this.createSavepointHandle();
+    const childTx = new An5AdapterTx(
+      spHandle,
+      this.dialect,
+      this.parentVectorSupport,
+      this.vectorStrategy,
+      this.savepointState,
+      this,
+    );
+    return executeWithTransactionLifecycle(spHandle, childTx, fn, normalized.timeoutMs);
+  }
+
+  /** Interactive nested savepoint returning a scoped handle with $commit / $rollback. */
+  async $begin(options?: TransactionOptions): Promise<An5AdapterTx> {
+    this.ensureOpen();
+    const normalized = normalizeTransactionOptions(options, this.dialect);
+    if (normalized.isolationLevel) {
+      throw new Error('Nested savepoint transactions cannot change transaction isolationLevel');
+    }
+    const spHandle = await this.createSavepointHandle();
+    return new An5AdapterTx(
+      spHandle,
+      this.dialect,
+      this.parentVectorSupport,
+      this.vectorStrategy,
+      this.savepointState,
+      this,
+    );
+  }
+
   async $commit(): Promise<void> {
     this.ensureOpen();
     this.closed = true;
@@ -1038,8 +1090,48 @@ export class An5AdapterTx {
     this.abortReason = reason;
   }
 
-  private ensureOpen(): void {
+  /** @internal */
+  ensureOpen(): void {
+    this.parentTx?.ensureOpen();
     if (this.closed) throw new Error(this.abortReason ?? 'Transaction is already closed');
+  }
+
+  private async createSavepointHandle(): Promise<TransactionHandle> {
+    const savepointName = `an5_sp_${++this.savepointState.next}`;
+    const isMssql = this.dialect === 'mssql';
+    await this.handle.executeRaw(isMssql ? `SAVE TRANSACTION ${savepointName}` : `SAVEPOINT ${savepointName}`);
+    let settled = false;
+
+    return {
+      exec: async <T>(q: string, p?: Record<string, any>) => {
+        this.ensureOpen();
+        return this.handle.exec<T>(q, p);
+      },
+      executeRaw: async (q: string, p?: Record<string, any>) => {
+        this.ensureOpen();
+        return this.handle.executeRaw(q, p);
+      },
+      commit: async () => {
+        if (settled) return;
+        settled = true;
+        if (!isMssql) {
+          await this.handle.executeRaw(`RELEASE SAVEPOINT ${savepointName}`);
+        }
+      },
+      rollback: async () => {
+        if (settled) return;
+        settled = true;
+        if (isMssql) {
+          await this.handle.executeRaw(`ROLLBACK TRANSACTION ${savepointName}`);
+        } else {
+          try {
+            await this.handle.executeRaw(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+          } finally {
+            await this.handle.executeRaw(`RELEASE SAVEPOINT ${savepointName}`).catch(() => {});
+          }
+        }
+      },
+    };
   }
 }
 
