@@ -2534,11 +2534,14 @@ export class AdapterTableClient<T = any> {
     const orderSql = buildGroupOrderBy(args?.orderBy, this.dialect, byFields, this.modelName, whereCtx);
     const hasSkip = args?.skip !== undefined && args?.skip !== null;
     const hasTake = args?.take !== undefined && args?.take !== null;
+    const take = hasTake ? toNonNegativeInt(args?.take, 1) : 0;
+    if (hasTake && take === 0) {
+      return [];
+    }
     if (orderSql) query += ` ${orderSql}`;
     else if (hasSkip || hasTake) query += ` ORDER BY ${byCols}`;
     if (hasSkip || hasTake) {
       const skip = toNonNegativeInt(args?.skip);
-      const take = toNonNegativeInt(args?.take, 1);
       if (this.dialect === 'postgres' || this.dialect === 'mysql' || this.dialect === 'sqlite') {
         const limit = hasTake ? take : (this.dialect === 'sqlite' ? '-1' : this.dialect === 'mysql' ? '18446744073709551615' : 'ALL');
         query += ` LIMIT ${limit} OFFSET ${skip}`;

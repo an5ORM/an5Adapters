@@ -486,6 +486,17 @@ def _selected_aggregate_fields(fields: Any) -> List[str]:
     return []
 
 
+def _resolve_count_field_targets(count_spec: Any) -> Optional[List[str]]:
+    """Extracts per-field `_count` targets when `_count` specifies fields (list, dict, or non-`_all` string)."""
+    if not count_spec:
+        return None
+    if isinstance(count_spec, str):
+        return None if count_spec == "_all" else [count_spec]
+    if isinstance(count_spec, (list, dict)):
+        return _selected_aggregate_fields(count_spec)
+    return None
+
+
 def _normalize_by_fields(by: Any) -> List[str]:
     if isinstance(by, str):
         return [by]
@@ -1978,8 +1989,9 @@ class AdapterTableClient(Generic[T]):
         aggs: List[str] = []
         if always_count_all or _count:
             aggs.append(f"COUNT(*) AS {_quote('_count', dialect)}")
-            if isinstance(_count, (list, dict)):
-                for f in _selected_aggregate_fields(_count):
+            count_targets = _resolve_count_field_targets(_count)
+            if count_targets is not None:
+                for f in count_targets:
                     if f != "_all":
                         alias = f"_count_{_sanitize_param_name(f)}"
                         aggs.append(f"COUNT({_quote(f, dialect)}) AS {_quote(alias, dialect)}")
@@ -2008,9 +2020,10 @@ class AdapterTableClient(Generic[T]):
         result: Dict[str, Any] = {}
         if _count:
             all_count = int(row.get("_count") or 0)
-            if isinstance(_count, (list, dict)):
+            count_targets = _resolve_count_field_targets(_count)
+            if count_targets is not None:
                 result["_count"] = {"_all": all_count}
-                for f in _selected_aggregate_fields(_count):
+                for f in count_targets:
                     if f != "_all":
                         alias = f"_count_{_sanitize_param_name(f)}"
                         result["_count"][f] = int(row.get(alias, all_count))
@@ -2125,6 +2138,9 @@ class AdapterTableClient(Generic[T]):
             query += f" HAVING {having_sql}"
         order_sql = _build_group_order_by(order_by, self._dialect, by_fields=by_fields, model_name=self._model)
         has_take = take is not None
+        final_take = _to_non_negative_int(take, 1) if has_take else 0
+        if has_take and final_take == 0:
+            return []
         has_skip = skip is not None and skip > 0
         if order_sql:
             query += f" {order_sql}"
@@ -2134,7 +2150,7 @@ class AdapterTableClient(Generic[T]):
             final_skip = _to_non_negative_int(skip)
             if self._dialect in (DIALECT_POSTGRES, DIALECT_SQLITE, DIALECT_MYSQL):
                 if has_take:
-                    query += f" LIMIT {_to_non_negative_int(take, 1)}"
+                    query += f" LIMIT {final_take}"
                 elif self._dialect == DIALECT_SQLITE:
                     query += " LIMIT -1"
                 elif self._dialect == DIALECT_MYSQL:
@@ -2145,7 +2161,7 @@ class AdapterTableClient(Generic[T]):
             else:
                 query += f" OFFSET {final_skip} ROWS"
                 if has_take:
-                    query += f" FETCH NEXT {_to_non_negative_int(take, 1)} ROWS ONLY"
+                    query += f" FETCH NEXT {final_take} ROWS ONLY"
 
         rows = self._adapter.exec(query, list(params.values()))
         if not (_sum or _avg or _min or _max or _count):

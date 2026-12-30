@@ -1295,6 +1295,61 @@ class QuerySemantics(unittest.TestCase):
             db.close()
             set_adapter_metadata({})
 
+    def test_string_count_field_selector_and_mssql_group_by_take_zero(self):
+        set_adapter_metadata({
+            "model_to_table": {"Order": "orders"},
+            "model_fields": {
+                "Order": [
+                    {"name": "id", "isId": True},
+                    {"name": "status"},
+                    {"name": "optionalNote"},
+                ]
+            },
+        })
+        db = create_an5_adapter("sqlite::memory:")
+        try:
+            db.execute_raw('CREATE TABLE orders (id TEXT PRIMARY KEY, status TEXT NOT NULL, "optionalNote" TEXT)')
+            orders = db.table("Order")
+            orders.create_many([
+                {"id": "o1", "status": "paid", "optionalNote": "vip"},
+                {"id": "o2", "status": "paid", "optionalNote": None},
+                {"id": "o3", "status": "open", "optionalNote": None},
+            ])
+
+            # String _count selector (with snake_case alias) returns both _all and non-null field count
+            agg_str = orders.aggregate(_count="optional_note")
+            self.assertEqual(agg_str["_count"], {"_all": 3, "optionalNote": 1})
+
+            agg_all = orders.aggregate(_count="_all")
+            self.assertEqual(agg_all["_count"], {"_all": 3})
+
+            grouped_str = orders.group_by(by="status", _count="optional_note", order_by={"status": "asc"})
+            self.assertEqual(
+                [(r["status"], r["_count"]) for r in grouped_str],
+                [("open", {"_all": 1, "optionalNote": 0}), ("paid", {"_all": 2, "optionalNote": 1})],
+            )
+            self.assertEqual(orders.group_by(by="status", _count="_all", order_by={"status": "asc"})[1]["_count"], 2)
+        finally:
+            db.close()
+            set_adapter_metadata({})
+
+        class _NoExecMssqlAdapter:
+            _dialect = DIALECT_MSSQL
+
+            def exec(self, *_args, **_kwargs):
+                raise AssertionError("group_by(take=0) must not execute SQL on MSSQL")
+
+        from table_client import AdapterTableClient
+
+        mssql_orders = AdapterTableClient(_NoExecMssqlAdapter(), "Order")
+        set_adapter_metadata({"model_to_table": {"Order": "orders"}, "model_fields": {"Order": [{"name": "status"}]}})
+        try:
+            self.assertEqual(mssql_orders.group_by(by="status", _count=True, take=0), [])
+            with self.assertRaises(ValueError):
+                mssql_orders.group_by(by="status", order_by={"_bogus": {"status": "asc"}}, take=0)
+        finally:
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()

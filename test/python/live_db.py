@@ -162,6 +162,12 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
         )
         if [(r["authorId"], r["_count"]) for r in grouped_by_count] != [("u1", 2), ("u2", 1)]:
             raise AssertionError(f"{label}: unexpected group_by order_by _count {grouped_by_count!r}")
+        agg_str_count = posts.aggregate(_count="author_id")
+        if agg_str_count.get("_count") != {"_all": 4, "authorId": 3}:
+            raise AssertionError(f"{label}: unexpected aggregate string _count {agg_str_count!r}")
+        grouped_zero = posts.group_by(by=["authorId"], _count="title", take=0)
+        if grouped_zero != []:
+            raise AssertionError(f"{label}: expected group_by take=0 to return [], got {grouped_zero!r}")
 
         view_rows = adapter.view(active_view).find_many(order_by={"name": "asc"})
         if [r["name"] for r in view_rows] != ["Alice", "Bob"]:

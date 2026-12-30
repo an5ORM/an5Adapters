@@ -2826,3 +2826,24 @@ test('update() re-fetches updated records when compound unique where keys overla
   });
   assert.deepEqual(updatedSheet, { tenantId: 't1', email: 'new@sheet.test', role: 'admin' });
 });
+
+test('groupBy() short-circuits take=0 safely without executing invalid MSSQL FETCH NEXT 0', async () => {
+  const { AdapterTableClient } = require('../dist/index.js');
+
+  let executed = false;
+  const mockMssql = new AdapterTableClient({
+    dialect: 'mssql',
+    exec: async () => {
+      executed = true;
+      return [];
+    },
+  }, 'Order');
+
+  assert.deepEqual(await mockMssql.groupBy({ by: 'status', _count: true, take: 0 }), []);
+  assert.equal(executed, false);
+
+  await assert.rejects(
+    () => mockMssql.groupBy({ by: 'status', orderBy: { _bogus: { total: 'desc' } }, take: 0 }),
+    /Unknown orderBy aggregate key/,
+  );
+});

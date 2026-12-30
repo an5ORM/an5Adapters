@@ -174,6 +174,7 @@ async function runDialect(target) {
       orderBy: { _sum: { score: 'desc' } },
     });
     assert.deepStrictEqual(groupedBySumDesc.map((row) => row.category), ['a', null], `${dialect}: groupBy orderBy _sum desc`);
+    assert.deepStrictEqual(await table.groupBy({ by: 'category', _sum: { score: true }, take: 0 }), [], `${dialect}: groupBy take=0`);
 
     const nullsFirst = await table.findMany({
       orderBy: [{ category: { sort: 'asc', nulls: 'first' } }, { id: 'asc' }],
