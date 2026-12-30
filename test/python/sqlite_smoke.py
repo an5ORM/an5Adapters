@@ -197,9 +197,10 @@ def test_crud(url, label):
     try:
         db.catalog.create(data={"id": "c3", "catalogTypeId": "t1", "key": "XF", "label": "trùng",
                                 "position": 9, "enabled": True, "updatedAt": "x"})
-        check("unique blocks a duplicate", "no error raised", "IntegrityError")
+        check("unique blocks a duplicate", "no error raised", "P2002")
     except Exception as exc:
-        check("unique blocks a duplicate", type(exc).__name__, "IntegrityError")
+        check("unique blocks a duplicate", getattr(exc, "code", None), "P2002")
+        check("unique preserves IntegrityError cause", type(getattr(exc, "cause", None)).__name__, "IntegrityError")
 
     try:
         db.query_proc("some_proc")

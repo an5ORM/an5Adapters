@@ -83,12 +83,14 @@ import {
   type VectorStoreProvider,
 } from './vector';
 import {
+  An5DatabaseError,
   An5NotFoundError,
   bindParam,
   buildHaving,
   buildOrderBy,
   normalizeAggregateFields,
   normalizeCursorPagination,
+  normalizeDatabaseError,
   normalizeDistinctFields,
   normalizeOmitFields,
   normalizeTransactionOptions,
@@ -152,6 +154,9 @@ function isSheetsConfig(config: AnyAdapterConfig): config is An5SheetsAdapterCon
 function isDuplicateKeyError(error: unknown, dialect: Dialect): boolean {
   if (!error || typeof error !== 'object') return false;
   const e = error as any;
+  if (e instanceof An5DatabaseError || e.code === 'P2002') {
+    return e.code === 'P2002';
+  }
   if (dialect === 'postgres') return e.code === '23505';
   if (dialect === 'mysql') return e.code === 'ER_DUP_ENTRY' || e.errno === 1062;
   if (dialect === 'sqlite') {
@@ -541,7 +546,11 @@ export class An5Adapter {
 
   async exec<T = any>(query: string, params?: Record<string, any>): Promise<T[]> {
     if (this.sheetsAdapter) return this.sheetsAdapter.exec<T>(query, params);
-    return (await this.requireEngine()).exec<T>(query, params);
+    try {
+      return await (await this.requireEngine()).exec<T>(query, params);
+    } catch (err) {
+      throw normalizeDatabaseError(err, this.dialect);
+    }
   }
 
   /**
@@ -562,7 +571,11 @@ export class An5Adapter {
 
   /** INTERNAL: used by AdapterTableClient for DML statements needing row count */
   async _executeRaw(query: string, params?: Record<string, any>): Promise<number> {
-    return (await this.requireEngine()).executeRaw(query, params);
+    try {
+      return await (await this.requireEngine()).executeRaw(query, params);
+    } catch (err) {
+      throw normalizeDatabaseError(err, this.dialect);
+    }
   }
 
   /** Execute a raw query with positional values → @p_0, @p_1, ... per dialect */
@@ -570,14 +583,22 @@ export class An5Adapter {
     if (this.sheetsAdapter) return this.sheetsAdapter.$queryRawUnsafe<T>(query, ...values);
     const engine = await this.requireEngine();
     const prepared = preparePositionalRawQuery(query, values, this.dialect);
-    return engine.exec<T>(prepared.query, prepared.params);
+    try {
+      return await engine.exec<T>(prepared.query, prepared.params);
+    } catch (err) {
+      throw normalizeDatabaseError(err, this.dialect);
+    }
   }
 
   async $executeRaw(query: string, ...values: any[]): Promise<number> {
     if (this.sheetsAdapter) return this.sheetsAdapter.$executeRaw(query, ...values);
     const engine = await this.requireEngine();
     const prepared = preparePositionalRawQuery(query, values, this.dialect);
-    return engine.executeRaw(prepared.query, prepared.params);
+    try {
+      return await engine.executeRaw(prepared.query, prepared.params);
+    } catch (err) {
+      throw normalizeDatabaseError(err, this.dialect);
+    }
   }
 
   async $executeRawUnsafe(query: string, ...values: any[]): Promise<number> {
@@ -997,24 +1018,40 @@ export class An5AdapterTx {
 
   async exec<T = any>(query: string, params?: Record<string, any>): Promise<T[]> {
     this.ensureOpen();
-    return this.handle.exec<T>(query, params);
+    try {
+      return await this.handle.exec<T>(query, params);
+    } catch (err) {
+      throw normalizeDatabaseError(err, this.dialect);
+    }
   }
 
   async _executeRaw(query: string, params?: Record<string, any>): Promise<number> {
     this.ensureOpen();
-    return this.handle.executeRaw(query, params);
+    try {
+      return await this.handle.executeRaw(query, params);
+    } catch (err) {
+      throw normalizeDatabaseError(err, this.dialect);
+    }
   }
 
   async $queryRawUnsafe<T = any>(query: string, ...values: any[]): Promise<T[]> {
     this.ensureOpen();
     const prepared = preparePositionalRawQuery(query, values, this.dialect);
-    return this.handle.exec<T>(prepared.query, prepared.params);
+    try {
+      return await this.handle.exec<T>(prepared.query, prepared.params);
+    } catch (err) {
+      throw normalizeDatabaseError(err, this.dialect);
+    }
   }
 
   async $executeRaw(query: string, ...values: any[]): Promise<number> {
     this.ensureOpen();
     const prepared = preparePositionalRawQuery(query, values, this.dialect);
-    return this.handle.executeRaw(prepared.query, prepared.params);
+    try {
+      return await this.handle.executeRaw(prepared.query, prepared.params);
+    } catch (err) {
+      throw normalizeDatabaseError(err, this.dialect);
+    }
   }
 
   async $executeRawUnsafe(query: string, ...values: any[]): Promise<number> {

@@ -13,6 +13,7 @@ from .metadata import (
     resolve_relation_key,
 )
 from .sql import (
+    An5DatabaseError,
     An5NotFoundError,
     _quote,
     _parse_where,
@@ -22,6 +23,7 @@ from .sql import (
     _quote_table,
     describe_relation_direction,
     normalize_cursor_pagination,
+    normalize_database_error,
     normalize_distinct_fields,
     normalize_omit_fields,
     normalize_transaction_options,

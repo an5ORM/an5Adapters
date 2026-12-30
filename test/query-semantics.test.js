@@ -2115,3 +2115,74 @@ nodeTest('Nested relation writes (connect, connectOrCreate, set, update[], upser
     await sqliteDb.$disconnect();
   }
 });
+
+nodeTest('normalizeDatabaseError maps PG/MySQL/MSSQL/SQLite constraint errors to P2002/P2003/P2011/P2000', async () => {
+  const { An5Adapter, An5DatabaseError, normalizeDatabaseError, setAdapterMetadata } = require('../dist/index.js');
+
+  const pgDup = Object.assign(new Error('duplicate key value violates unique constraint "users_email_key"'), {
+    code: '23505',
+    constraint: 'users_email_key',
+    table: 'users',
+  });
+  const normPgDup = normalizeDatabaseError(pgDup, 'postgres');
+  assert.ok(normPgDup instanceof An5DatabaseError);
+  assert.equal(normPgDup.code, 'P2002');
+  assert.equal(normPgDup.driverCode, '23505');
+  assert.equal(normPgDup.meta.constraint, 'users_email_key');
+  assert.equal(normPgDup.meta.table, 'users');
+  assert.equal(normPgDup.cause, pgDup);
+
+  assert.equal(normalizeDatabaseError({ code: '23503', message: 'fk' }, 'postgres').code, 'P2003');
+  assert.equal(normalizeDatabaseError({ code: '23502', message: 'nn' }, 'postgres').code, 'P2011');
+  assert.equal(normalizeDatabaseError({ code: '22001', message: 'long' }, 'postgres').code, 'P2000');
+
+  assert.equal(normalizeDatabaseError({ code: 'ER_DUP_ENTRY', errno: 1062, message: 'dup' }, 'mysql').code, 'P2002');
+  assert.equal(normalizeDatabaseError({ errno: 1452, message: 'fk' }, 'mysql').code, 'P2003');
+  assert.equal(normalizeDatabaseError({ errno: 1048, message: 'nn' }, 'mysql').code, 'P2011');
+  assert.equal(normalizeDatabaseError({ errno: 1406, message: 'long' }, 'mysql').code, 'P2000');
+
+  assert.equal(normalizeDatabaseError({ number: 2627, message: 'dup' }, 'mssql').code, 'P2002');
+  assert.equal(normalizeDatabaseError({ originalError: { info: { number: 2601 } }, message: 'dup' }, 'mssql').code, 'P2002');
+  assert.equal(normalizeDatabaseError({ number: 547, message: 'fk' }, 'mssql').code, 'P2003');
+  assert.equal(normalizeDatabaseError({ number: 515, message: 'nn' }, 'mssql').code, 'P2011');
+  assert.equal(normalizeDatabaseError({ number: 8152, message: 'trunc' }, 'mssql').code, 'P2000');
+
+  const connReset = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+  assert.equal(normalizeDatabaseError(connReset, 'postgres'), connReset);
+
+  const sqliteDb = new An5Adapter({ connectionString: 'sqlite::memory:' });
+  setAdapterMetadata({
+    modelToTable: { ErrParent: 'err_parents', ErrChild: 'err_children' },
+    modelFields: {
+      ErrParent: { id: { ts: 'string', isId: true }, name: { ts: 'string' } },
+      ErrChild: { id: { ts: 'string', isId: true }, parentId: { ts: 'string' } },
+    },
+  });
+  try {
+    await sqliteDb.$executeRaw('PRAGMA foreign_keys = ON');
+    await sqliteDb.$executeRaw('CREATE TABLE err_parents (id TEXT PRIMARY KEY, name TEXT NOT NULL)');
+    await sqliteDb.$executeRaw('CREATE TABLE err_children (id TEXT PRIMARY KEY, parentId TEXT NOT NULL REFERENCES err_parents(id))');
+
+    await sqliteDb.table('ErrParent').create({ data: { id: 'p1', name: 'One' } });
+
+    await assert.rejects(
+      () => sqliteDb.table('ErrParent').create({ data: { id: 'p1', name: 'Dup' } }),
+      (err) => err instanceof An5DatabaseError && err.code === 'P2002' && err.dialect === 'sqlite',
+    );
+    await assert.rejects(
+      () => sqliteDb.table('ErrChild').create({ data: { id: 'c1', parentId: 'missing' } }),
+      (err) => err instanceof An5DatabaseError && err.code === 'P2003' && err.dialect === 'sqlite',
+    );
+    await assert.rejects(
+      () => sqliteDb.$executeRaw('INSERT INTO err_parents (id, name) VALUES (?, ?)', 'p2', null),
+      (err) => err instanceof An5DatabaseError && err.code === 'P2011' && err.dialect === 'sqlite',
+    );
+    await assert.rejects(
+      () => sqliteDb.$transaction((tx) => tx.table('ErrParent').create({ data: { id: 'p1', name: 'TxDup' } })),
+      (err) => err instanceof An5DatabaseError && err.code === 'P2002',
+    );
+  } finally {
+    setAdapterMetadata({});
+    await sqliteDb.$disconnect();
+  }
+});

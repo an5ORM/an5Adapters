@@ -398,8 +398,8 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
           data: { id: 'c_bad_fk', parent_id: 'does_not_exist' },
         });
       }),
-      /foreign key|23503/i,
-      'postgres: FK violation rejected inside transaction'
+      (err) => err?.code === 'P2003' && /foreign key|23503/i.test(String(err?.message || '')),
+      'postgres: FK violation normalized to P2003 and rolled back inside transaction'
     );
 
     const rolledBackParent = await parents.findUnique({ where: { id: 'p_rollback' } });
@@ -455,8 +455,8 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
         data: [{ id: 'p_bad_null', amount: null, occurred_at: '2026-06-15T07:30:00.000Z', note: 'bad' }],
         skipDuplicates: true,
       }),
-      /not-null|null value|23502/i,
-      'postgres: skipDuplicates must not swallow NOT NULL violations'
+      (err) => err?.code === 'P2011' && /not-null|null value|23502/i.test(String(err?.message || '')),
+      'postgres: skipDuplicates must normalize and propagate NOT NULL violations (P2011)'
     );
 
     // skipDuplicates inside an interactive PostgreSQL transaction must not trigger 25P02 aborted state

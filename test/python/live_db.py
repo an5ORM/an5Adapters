@@ -470,7 +470,7 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                     adapter.transaction(_fk_fail_tx)
                 except Exception as exc:
                     msg = str(exc).lower()
-                    if "foreign key" in msg or "23503" in msg:
+                    if getattr(exc, "code", None) == "P2003" and ("foreign key" in msg or "23503" in msg):
                         fk_failed = True
                     else:
                         raise
@@ -510,7 +510,7 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
                     )
                 except Exception as exc:
                     msg = str(exc).lower()
-                    if "not-null" in msg or "null value" in msg or "23502" in msg:
+                    if getattr(exc, "code", None) == "P2011" and ("not-null" in msg or "null value" in msg or "23502" in msg):
                         not_null_raised = True
                     else:
                         raise

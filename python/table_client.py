@@ -628,6 +628,8 @@ _AUTO_STRING_ID_TYPES = frozenset({
 
 def _is_duplicate_key_error(err: Exception, dialect: str) -> bool:
     """Match only unique/primary-key constraint violations for skip_duplicates."""
+    if getattr(err, "code", None) == "P2002":
+        return True
     msg = str(err).lower()
     if dialect == DIALECT_POSTGRES:
         code = getattr(err, "pgcode", None) or getattr(err, "sqlstate", None)

@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "python"))
 
-from an5_adapter import An5Adapter, create_an5_adapter  # noqa: E402
+from an5_adapter import An5Adapter, An5DatabaseError, create_an5_adapter, normalize_database_error  # noqa: E402
 from base import (  # noqa: E402
     DIALECT_MSSQL,
     DIALECT_MYSQL,
@@ -1114,6 +1114,58 @@ class PythonTransactionSafetyTest(unittest.TestCase):
                 ("autocommit", False),
             ],
         )
+
+    def test_database_error_normalization_across_dialects_and_sqlite(self):
+        class _FakePgDiag:
+            constraint_name = "users_email_key"
+            table_name = "users"
+            column_name = "email"
+            message_detail = "Key (email)=(a@b) already exists."
+
+        class _FakePgErr(Exception):
+            pgcode = "23505"
+            diag = _FakePgDiag()
+
+        raw_pg = _FakePgErr("duplicate key value violates unique constraint")
+        norm_pg = normalize_database_error(raw_pg, DIALECT_POSTGRES)
+        self.assertIsInstance(norm_pg, An5DatabaseError)
+        self.assertEqual(norm_pg.code, "P2002")
+        self.assertEqual(norm_pg.driver_code, "23505")
+        self.assertEqual(norm_pg.meta.get("constraint"), "users_email_key")
+        self.assertIs(norm_pg.cause, raw_pg)
+
+        class _FakeMyErr(Exception):
+            errno = 1452
+
+        self.assertEqual(normalize_database_error(_FakeMyErr("fk"), DIALECT_MYSQL).code, "P2003")
+
+        class _FakeMsErr(Exception):
+            pass
+
+        self.assertEqual(normalize_database_error(_FakeMsErr("2627 duplicate key"), DIALECT_MSSQL).code, "P2002")
+        self.assertEqual(normalize_database_error(_FakeMsErr("515 cannot insert the value NULL"), DIALECT_MSSQL).code, "P2011")
+
+        plain = RuntimeError("network timeout")
+        self.assertIs(normalize_database_error(plain, DIALECT_POSTGRES), plain)
+
+        with create_an5_adapter("sqlite::memory:") as db:
+            db.execute_raw("PRAGMA foreign_keys = ON")
+            db.execute_raw("CREATE TABLE err_p (id TEXT PRIMARY KEY, name TEXT NOT NULL)")
+            db.execute_raw("CREATE TABLE err_c (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL REFERENCES err_p(id))")
+            db.execute_raw("INSERT INTO err_p (id, name) VALUES (?, ?)", "p1", "Ok")
+
+            with self.assertRaises(An5DatabaseError) as dup_ctx:
+                db.execute_raw("INSERT INTO err_p (id, name) VALUES (?, ?)", "p1", "Dup")
+            self.assertEqual(dup_ctx.exception.code, "P2002")
+            self.assertIsNotNone(dup_ctx.exception.cause)
+
+            with self.assertRaises(An5DatabaseError) as fk_ctx:
+                db.execute_raw("INSERT INTO err_c (id, parent_id) VALUES (?, ?)", "c1", "missing")
+            self.assertEqual(fk_ctx.exception.code, "P2003")
+
+            with self.assertRaises(An5DatabaseError) as nn_ctx:
+                db.transaction(lambda tx: tx.execute_raw("INSERT INTO err_p (id, name) VALUES (?, ?)", "p2", None))
+            self.assertEqual(nn_ctx.exception.code, "P2011")
 
 
 if __name__ == "__main__":

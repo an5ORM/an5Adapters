@@ -975,6 +975,132 @@ export class An5NotFoundError extends Error {
   }
 }
 
+export type An5DatabaseErrorCode = 'P2002' | 'P2003' | 'P2011' | 'P2000';
+
+export interface An5DatabaseErrorOptions {
+  code: An5DatabaseErrorCode;
+  driverCode?: string | number | undefined;
+  dialect?: Dialect | undefined;
+  meta?: Record<string, any> | undefined;
+  cause?: unknown;
+}
+
+/** Normalized database constraint/value error (`P2002`, `P2003`, `P2011`, `P2000`). */
+export class An5DatabaseError extends Error {
+  public readonly code: An5DatabaseErrorCode;
+  public readonly driverCode?: string | number | undefined;
+  public readonly dialect?: Dialect | undefined;
+  public readonly meta?: Record<string, any> | undefined;
+  public readonly cause?: unknown;
+
+  constructor(message: string, options: An5DatabaseErrorOptions) {
+    super(message);
+    this.name = 'An5DatabaseError';
+    Object.setPrototypeOf(this, new.target.prototype);
+    this.code = options.code;
+    if (options.driverCode !== undefined) this.driverCode = options.driverCode;
+    if (options.dialect !== undefined) this.dialect = options.dialect;
+    if (options.meta !== undefined) this.meta = options.meta;
+    if (options.cause !== undefined) this.cause = options.cause;
+  }
+}
+
+function classifySqlError(error: any, dialect?: Dialect): { code: An5DatabaseErrorCode; driverCode?: string | number } | null {
+  const code = typeof error?.code === 'string' || typeof error?.code === 'number' ? error.code : undefined;
+  const errno = typeof error?.errno === 'number' ? error.errno : undefined;
+  const errcode = typeof error?.errcode === 'number' ? error.errcode : undefined;
+  const mssqlNumber = typeof error?.number === 'number'
+    ? error.number
+    : typeof error?.originalError?.info?.number === 'number'
+      ? error.originalError.info.number
+      : undefined;
+
+  if (dialect === 'postgres' || (!dialect && typeof code === 'string' && /^(?:23505|23503|23502|22001)$/.test(code))) {
+    if (code === '23505') return { code: 'P2002', driverCode: code };
+    if (code === '23503') return { code: 'P2003', driverCode: code };
+    if (code === '23502') return { code: 'P2011', driverCode: code };
+    if (code === '22001') return { code: 'P2000', driverCode: code };
+  }
+
+  if (dialect === 'mysql' || (!dialect && (typeof errno === 'number' || (typeof code === 'string' && code.startsWith('ER_'))))) {
+    if (code === 'ER_DUP_ENTRY' || errno === 1062) return { code: 'P2002', driverCode: code ?? errno };
+    if (
+      code === 'ER_NO_REFERENCED_ROW'
+      || code === 'ER_NO_REFERENCED_ROW_2'
+      || code === 'ER_ROW_IS_REFERENCED'
+      || code === 'ER_ROW_IS_REFERENCED_2'
+      || errno === 1216
+      || errno === 1217
+      || errno === 1451
+      || errno === 1452
+    ) {
+      return { code: 'P2003', driverCode: code ?? errno };
+    }
+    if (code === 'ER_BAD_NULL_ERROR' || code === 'ER_NO_DEFAULT_FOR_FIELD' || errno === 1048 || errno === 1364) {
+      return { code: 'P2011', driverCode: code ?? errno };
+    }
+    if (code === 'ER_DATA_TOO_LONG' || errno === 1406) {
+      return { code: 'P2000', driverCode: code ?? errno };
+    }
+  }
+
+  if (dialect === 'sqlite' || (!dialect && (String(code || '').startsWith('SQLITE_CONSTRAINT') || errcode !== undefined))) {
+    if (code === 'SQLITE_CONSTRAINT_UNIQUE' || code === 'SQLITE_CONSTRAINT_PRIMARYKEY' || errcode === 2067 || errcode === 1555) {
+      return { code: 'P2002', driverCode: errcode ?? code };
+    }
+    if (code === 'SQLITE_CONSTRAINT_FOREIGNKEY' || errcode === 787) {
+      return { code: 'P2003', driverCode: errcode ?? code };
+    }
+    if (code === 'SQLITE_CONSTRAINT_NOTNULL' || errcode === 1299) {
+      return { code: 'P2011', driverCode: errcode ?? code };
+    }
+  }
+
+  if (dialect === 'mssql' || (!dialect && mssqlNumber !== undefined)) {
+    if (mssqlNumber === 2601 || mssqlNumber === 2627) return { code: 'P2002', driverCode: mssqlNumber };
+    if (mssqlNumber === 547) return { code: 'P2003', driverCode: mssqlNumber };
+    if (mssqlNumber === 515) return { code: 'P2011', driverCode: mssqlNumber };
+    if (mssqlNumber === 2628 || mssqlNumber === 8152) return { code: 'P2000', driverCode: mssqlNumber };
+  }
+
+  return null;
+}
+
+/** Map known SQL driver constraint/truncation errors to `An5DatabaseError` while preserving the original message and cause. */
+export function normalizeDatabaseError(error: unknown, dialect?: Dialect, extraMeta?: Record<string, any>): Error {
+  if (error instanceof An5DatabaseError || error instanceof An5NotFoundError) {
+    return error;
+  }
+  if (!error || typeof error !== 'object') {
+    return error instanceof Error ? error : new Error(String(error));
+  }
+  const errObj = error as Record<string, any>;
+  const match = classifySqlError(errObj, dialect);
+  if (!match) {
+    return error instanceof Error ? error : new Error(String(error));
+  }
+
+  const meta: Record<string, any> = {
+    ...(extraMeta ?? {}),
+    ...(dialect ? { dialect } : {}),
+    ...(match.driverCode !== undefined ? { driverCode: match.driverCode } : {}),
+  };
+  for (const field of ['constraint', 'table', 'column', 'detail'] as const) {
+    if (typeof errObj[field] === 'string' && errObj[field]) {
+      meta[field] = errObj[field];
+    }
+  }
+
+  const message = typeof errObj.message === 'string' && errObj.message ? errObj.message : `Database error (${match.code})`;
+  return new An5DatabaseError(message, {
+    code: match.code,
+    driverCode: match.driverCode,
+    dialect,
+    meta,
+    cause: error,
+  });
+}
+
 export interface NormalizedCursorOptions {
   hasCursor: boolean;
   skip: number;

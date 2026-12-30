@@ -6,12 +6,14 @@ from typing import Dict, List, Optional, Any
 
 try:
     from .base import (
+        An5DatabaseError,
         An5NotFoundError,
         DIALECT_MSSQL,
         DIALECT_MYSQL,
         DIALECT_POSTGRES,
         DIALECT_SQLITE,
         detect_dialect,
+        normalize_database_error,
         normalize_transaction_options,
         prepare_raw_query,
         set_adapter_metadata,
@@ -34,12 +36,14 @@ try:
     from .table_client import AdapterTableClient, ViewClient
 except ImportError:
     from base import (
+        An5DatabaseError,
         An5NotFoundError,
         DIALECT_MSSQL,
         DIALECT_MYSQL,
         DIALECT_POSTGRES,
         DIALECT_SQLITE,
         detect_dialect,
+        normalize_database_error,
         normalize_transaction_options,
         prepare_raw_query,
         set_adapter_metadata,
@@ -306,6 +310,9 @@ class An5Adapter:
             return reader(cursor)
         except Exception as exc:
             broken = bool(getattr(conn, "closed", 0)) or _is_connection_error(exc)
+            normalized = normalize_database_error(exc, self._dialect)
+            if normalized is not exc:
+                raise normalized from exc
             raise
         finally:
             if cursor is not None:
@@ -528,7 +535,9 @@ def create_an5_adapter(
 
 __all__ = [
     "An5Adapter",
+    "An5DatabaseError",
     "An5NotFoundError",
+    "normalize_database_error",
     "encode_vector",
     "decode_vector",
     "vector_distance",

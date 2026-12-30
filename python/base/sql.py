@@ -602,6 +602,117 @@ class An5NotFoundError(LookupError):
         self.meta = {"modelName": model_name} if model_name else {}
 
 
+class An5DatabaseError(Exception):
+    """Normalized database constraint/value error (`P2002`, `P2003`, `P2011`, `P2000`)."""
+
+    def __init__(
+        self,
+        message: str,
+        code: str,
+        driver_code: Optional[Any] = None,
+        dialect: Optional[str] = None,
+        meta: Optional[Dict[str, Any]] = None,
+        cause: Optional[BaseException] = None,
+    ):
+        super().__init__(message)
+        self.code = code
+        self.driver_code = driver_code
+        self.dialect = dialect
+        self.meta = dict(meta or {})
+        self.cause = cause
+
+
+def _classify_sql_error(exc: BaseException, dialect: Optional[str] = None) -> Tuple[Optional[str], Optional[Any]]:
+    pgcode = getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None)
+    errno = getattr(exc, "errno", None)
+    if errno is None:
+        args = getattr(exc, "args", ())
+        if args and isinstance(args[0], int):
+            errno = args[0]
+    sqlite_code = getattr(exc, "sqlite_errorcode", None)
+    sqlite_name = getattr(exc, "sqlite_errorname", None)
+    msg = str(exc).lower()
+
+    if dialect == DIALECT_POSTGRES or (not dialect and pgcode in ("23505", "23503", "23502", "22001")):
+        if pgcode == "23505" or "duplicate key value violates unique constraint" in msg:
+            return "P2002", pgcode or "23505"
+        if pgcode == "23503":
+            return "P2003", pgcode
+        if pgcode == "23502":
+            return "P2011", pgcode
+        if pgcode == "22001":
+            return "P2000", pgcode
+
+    if dialect == DIALECT_MYSQL or (not dialect and errno in (1062, 1216, 1217, 1451, 1452, 1048, 1364, 1406)):
+        if errno == 1062 or "duplicate entry" in msg:
+            return "P2002", errno or 1062
+        if errno in (1216, 1217, 1451, 1452) or "foreign key constraint" in msg:
+            return "P2003", errno
+        if errno in (1048, 1364) or "cannot be null" in msg:
+            return "P2011", errno
+        if errno == 1406 or "data too long" in msg:
+            return "P2000", errno
+
+    if dialect == DIALECT_SQLITE or (not dialect and (sqlite_code is not None or sqlite_name is not None)):
+        if sqlite_code in (1555, 2067) or sqlite_name in ("SQLITE_CONSTRAINT_PRIMARYKEY", "SQLITE_CONSTRAINT_UNIQUE") or "unique constraint failed" in msg:
+            return "P2002", sqlite_code or sqlite_name
+        if sqlite_code == 787 or sqlite_name == "SQLITE_CONSTRAINT_FOREIGNKEY" or "foreign key constraint failed" in msg:
+            return "P2003", sqlite_code or sqlite_name
+        if sqlite_code == 1299 or sqlite_name == "SQLITE_CONSTRAINT_NOTNULL" or "not null constraint failed" in msg:
+            return "P2011", sqlite_code or sqlite_name
+
+    if dialect == DIALECT_MSSQL:
+        if "2601" in msg or "2627" in msg or "cannot insert duplicate key" in msg or "violation of primary key constraint" in msg or "violation of unique key constraint" in msg:
+            return "P2002", 2627 if "2627" in msg else 2601
+        if "547" in msg or "foreign key constraint" in msg or "reference constraint" in msg:
+            return "P2003", 547
+        if "515" in msg or "cannot insert the value null" in msg:
+            return "P2011", 515
+        if "2628" in msg or "8152" in msg or "string or binary data would be truncated" in msg:
+            return "P2000", 2628 if "2628" in msg else 8152
+
+    return None, None
+
+
+def normalize_database_error(
+    exc: BaseException,
+    dialect: Optional[str] = None,
+    extra_meta: Optional[Dict[str, Any]] = None,
+) -> BaseException:
+    """Map known SQL driver constraint errors into `An5DatabaseError`, preserving original message and cause."""
+    if isinstance(exc, (An5DatabaseError, An5NotFoundError)):
+        return exc
+    code, driver_code = _classify_sql_error(exc, dialect)
+    if code is None:
+        return exc
+
+    meta: Dict[str, Any] = dict(extra_meta or {})
+    if dialect:
+        meta["dialect"] = dialect
+    if driver_code is not None:
+        meta["driverCode"] = driver_code
+    diag = getattr(exc, "diag", None)
+    if diag is not None:
+        for attr, key in (
+            ("constraint_name", "constraint"),
+            ("table_name", "table"),
+            ("column_name", "column"),
+            ("message_detail", "detail"),
+        ):
+            val = getattr(diag, attr, None)
+            if isinstance(val, str) and val:
+                meta[key] = val
+
+    return An5DatabaseError(
+        str(exc) or f"Database error ({code})",
+        code=code,
+        driver_code=driver_code,
+        dialect=dialect,
+        meta=meta,
+        cause=exc,
+    )
+
+
 def normalize_cursor_pagination(cursor: Any, skip: Any = 0, take: Any = None) -> Dict[str, Any]:
     """Validates cursor, skip, and integer take (including negative backward take with cursor)."""
     has_cursor = cursor is not None
