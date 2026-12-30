@@ -158,6 +158,13 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
         if [r["name"] for r in view_rows] != ["Alice", "Bob"]:
             raise AssertionError(f"{label}: unexpected view rows {view_rows!r}")
 
+        nulls_first = posts.find_many(order_by=[{"authorId": {"sort": "asc", "nulls": "first"}}, {"id": "asc"}])
+        if [r["id"] for r in nulls_first] != ["p4", "p1", "p2", "p3"]:
+            raise AssertionError(f"{label}: unexpected nulls first order {[r['id'] for r in nulls_first]!r}")
+        nulls_last = posts.find_many(order_by=[{"authorId": {"sort": "desc", "nulls": "last"}}, {"id": "asc"}])
+        if [r["id"] for r in nulls_last] != ["p3", "p1", "p2", "p4"]:
+            raise AssertionError(f"{label}: unexpected nulls last order {[r['id'] for r in nulls_last]!r}")
+
         distinct_posts = posts.find_many(distinct="authorId", where={"authorId": {"not": None}}, order_by={"published": "desc"})
         if sorted(r["authorId"] for r in distinct_posts) != ["u1", "u2"] or len(distinct_posts) != 2:
             raise AssertionError(f"{label}: unexpected distinct posts {distinct_posts!r}")

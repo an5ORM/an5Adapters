@@ -2,6 +2,13 @@ import type { SqliteVectorSupport, VectorStrategyPreference } from '../sqlite/ve
 
 export type Dialect = 'mssql' | 'postgres' | 'mysql' | 'sqlite' | 'googlesheets';
 
+export type NullsOrder = 'first' | 'last';
+
+export interface SortOrderInput {
+  sort: 'asc' | 'desc';
+  nulls?: NullsOrder;
+}
+
 export interface An5AdapterConfig {
   connectionString?: string;
   /**

@@ -2380,3 +2380,137 @@ test('parseWhere and AdapterTableClient escape SQL LIKE wildcards (%, _, !, [) a
     await db.$disconnect();
   }
 });
+
+test('buildOrderBy and Adapters support SortOrderInput nulls first/last across SQL dialects and Google Sheets', async () => {
+  const { createAn5Adapter, setAdapterMetadata, buildOrderBy, SheetsTableClient } = require('../dist/index.js');
+
+  assert.equal(buildOrderBy({ score: 'desc' }, 'postgres'), 'ORDER BY "score" DESC');
+  assert.equal(buildOrderBy({ score: undefined, id: 'asc' }, 'postgres'), 'ORDER BY "id" ASC');
+  assert.equal(
+    buildOrderBy([{ score: { sort: 'asc', nulls: 'first' } }, { id: 'asc' }], 'postgres'),
+    'ORDER BY "score" ASC NULLS FIRST, "id" ASC',
+  );
+  assert.equal(
+    buildOrderBy({ score: { sort: 'desc', nulls: 'last' } }, 'sqlite'),
+    'ORDER BY [score] DESC NULLS LAST',
+  );
+  assert.equal(
+    buildOrderBy({ score: { sort: 'asc', nulls: 'first' } }, 'mysql'),
+    'ORDER BY CASE WHEN `score` IS NULL THEN 0 ELSE 1 END ASC, `score` ASC',
+  );
+  assert.equal(
+    buildOrderBy({ score: { sort: 'desc', nulls: 'last' } }, 'mssql'),
+    'ORDER BY CASE WHEN [score] IS NULL THEN 1 ELSE 0 END ASC, [score] DESC',
+  );
+  assert.throws(() => buildOrderBy({ score: 'sideways' }, 'postgres'), /Invalid sort direction/);
+  assert.throws(() => buildOrderBy({ score: { sort: 'asc', nulls: 'middle' } }, 'postgres'), /Invalid orderBy nulls/);
+  assert.throws(() => buildOrderBy({ score: { sort: 'asc', extra: true } }, 'postgres'), /Unknown orderBy option/);
+
+  setAdapterMetadata({
+    modelToTable: { Item: 'items' },
+    modelFields: {
+      Item: {
+        id: { isId: true, sqlType: 'TEXT' },
+        group: { sqlType: 'TEXT' },
+        score: { sqlType: 'INTEGER' },
+      },
+    },
+  });
+  const db = createAn5Adapter({ connectionString: 'sqlite::memory:' });
+  try {
+    await db.exec('CREATE TABLE items (id TEXT PRIMARY KEY, "group" TEXT, score INTEGER)');
+    await db.table('Item').createMany({
+      data: [
+        { id: 'i1', group: 'a', score: 10 },
+        { id: 'i2', group: 'b', score: null },
+        { id: 'i3', group: null, score: 30 },
+        { id: 'i4', group: 'a', score: 20 },
+      ],
+    });
+
+    const ascFirst = await db.table('Item').findMany({
+      orderBy: [{ score: { sort: 'asc', nulls: 'first' } }, { id: 'asc' }],
+    });
+    assert.deepEqual(ascFirst.map(r => r.id), ['i2', 'i1', 'i4', 'i3']);
+
+    const ascLast = await db.table('Item').findMany({
+      orderBy: [{ score: { sort: 'asc', nulls: 'last' } }, { id: 'asc' }],
+    });
+    assert.deepEqual(ascLast.map(r => r.id), ['i1', 'i4', 'i3', 'i2']);
+
+    const descFirst = await db.table('Item').findMany({
+      orderBy: [{ score: { sort: 'desc', nulls: 'first' } }, { id: 'asc' }],
+    });
+    assert.deepEqual(descFirst.map(r => r.id), ['i2', 'i3', 'i4', 'i1']);
+
+    const descLast = await db.table('Item').findMany({
+      orderBy: [{ score: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }],
+    });
+    assert.deepEqual(descLast.map(r => r.id), ['i3', 'i4', 'i1', 'i2']);
+
+    const cursorAfterNull = await db.table('Item').findMany({
+      orderBy: [{ score: { sort: 'asc', nulls: 'first' } }, { id: 'asc' }],
+      cursor: { id: 'i2' },
+      skip: 1,
+      take: 2,
+    });
+    assert.deepEqual(cursorAfterNull.map(r => r.id), ['i1', 'i4']);
+
+    const groupedLast = await db.table('Item').groupBy({
+      by: 'group',
+      _count: true,
+      orderBy: { group: { sort: 'asc', nulls: 'last' } },
+    });
+    assert.deepEqual(groupedLast.map(r => r.group), ['a', 'b', null]);
+  } finally {
+    setAdapterMetadata({});
+    await db.$disconnect();
+  }
+
+  // Google Sheets parity
+  setAdapterMetadata({
+    modelToTable: { SheetItem: 'SheetItems' },
+    modelFields: {
+      SheetItem: {
+        id: { isId: true, sqlType: 'TEXT' },
+        score: { sqlType: 'INTEGER' },
+      },
+    },
+  });
+  const sheetRows = [
+    ['id', 'score'],
+    ['s1', 20],
+    ['s2', ''],
+    ['s3', 10],
+  ];
+  const fakeSheets = {
+    spreadsheets: {
+      get: async () => ({
+        data: {
+          properties: { title: 'Test' },
+          sheets: [{ properties: { title: 'SheetItems', sheetId: 1, gridProperties: { rowCount: 100 } } }],
+        },
+      }),
+      values: {
+        get: async () => ({ data: { values: sheetRows } }),
+      },
+    },
+  };
+  const sheetClient = new SheetsTableClient({
+    config: { spreadsheetId: 'spreadsheet-123' },
+    getSheets: async () => fakeSheets,
+  }, 'SheetItem');
+  try {
+    const sFirst = await sheetClient.findMany({
+      orderBy: [{ score: { sort: 'desc', nulls: 'first' } }, { id: 'asc' }],
+    });
+    assert.deepEqual(sFirst.map(r => r.id), ['s2', 's1', 's3']);
+
+    const sLast = await sheetClient.findMany({
+      orderBy: [{ score: { sort: 'asc', nulls: 'last' } }, { id: 'asc' }],
+    });
+    assert.deepEqual(sLast.map(r => r.id), ['s3', 's1', 's2']);
+  } finally {
+    setAdapterMetadata({});
+  }
+});

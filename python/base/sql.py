@@ -77,8 +77,30 @@ def _format_pattern_condition(
     return f"LOWER({expr}) LIKE LOWER({placeholder}){escape_clause}"
 
 
-def _normalize_sort_direction(direction: Any) -> str:
-    return "DESC" if isinstance(direction, str) and direction.upper() == "DESC" else "ASC"
+def _normalize_sort_spec(direction: Any) -> Tuple[str, Optional[str]]:
+    if isinstance(direction, str):
+        upper = direction.strip().upper()
+        if upper not in ("ASC", "DESC"):
+            raise ValueError(f"Invalid sort direction '{direction}'. Expected 'asc' or 'desc'.")
+        return upper, None
+    if isinstance(direction, dict):
+        unknown = [k for k in direction.keys() if k not in ("sort", "nulls")]
+        if unknown:
+            raise ValueError(
+                f"Unknown order_by option '{unknown[0]}'. Supported keys are 'sort' and 'nulls'."
+            )
+        raw_sort = direction.get("sort")
+        if not isinstance(raw_sort, str) or raw_sort.strip().upper() not in ("ASC", "DESC"):
+            raise ValueError(f"Invalid order_by sort direction '{raw_sort}'. Expected 'asc' or 'desc'.")
+        sort_dir = raw_sort.strip().upper()
+        raw_nulls = direction.get("nulls")
+        nulls_opt: Optional[str] = None
+        if raw_nulls is not None:
+            if not isinstance(raw_nulls, str) or raw_nulls.strip().upper() not in ("FIRST", "LAST"):
+                raise ValueError(f"Invalid order_by nulls option '{raw_nulls}'. Expected 'first' or 'last'.")
+            nulls_opt = raw_nulls.strip().upper()
+        return sort_dir, nulls_opt
+    raise ValueError("Invalid order_by direction. Expected 'asc', 'desc', or {'sort', 'nulls'}.")
 
 
 # ─── Connection helpers live in provider modules ────────────────────────────────
@@ -540,14 +562,27 @@ def _build_order_by(order_by: Any, dialect: str, model_name: Optional[str] = Non
         return ""
     entries = order_by if isinstance(order_by, list) else [order_by]
     parts: List[str] = []
-    for entry in entries:
-        if is_dataclass(entry) and not isinstance(entry, type):
-            entry = _normalize_dataclass_dict(entry)
+    for raw_entry in entries:
+        entry = _normalize_dataclass_dict(raw_entry)
         if not entry:
             continue
+        if not isinstance(entry, dict):
+            raise ValueError("order_by entries must be mappings or OrderByInput dataclasses")
         for col, direction in entry.items():
+            if direction is None:
+                continue
             resolved_col = resolve_field_name(model_name, col, strict=True) if model_name else col
-            parts.append(f"{_quote(resolved_col, dialect)} {_normalize_sort_direction(direction)}")
+            col_sql = _quote(resolved_col, dialect)
+            sort_dir, nulls_opt = _normalize_sort_spec(direction)
+            if nulls_opt is None:
+                parts.append(f"{col_sql} {sort_dir}")
+            elif dialect in (DIALECT_POSTGRES, DIALECT_SQLITE):
+                parts.append(f"{col_sql} {sort_dir} NULLS {nulls_opt}")
+            else:
+                null_rank, non_null_rank = (0, 1) if nulls_opt == "FIRST" else (1, 0)
+                parts.append(
+                    f"CASE WHEN {col_sql} IS NULL THEN {null_rank} ELSE {non_null_rank} END ASC, {col_sql} {sort_dir}"
+                )
     return f"ORDER BY {', '.join(parts)}" if parts else ""
 
 

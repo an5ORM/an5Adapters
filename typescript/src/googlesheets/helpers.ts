@@ -1,5 +1,6 @@
 import { getModelToTable, resolveModelRelation, resolveRelationKeys } from '../base/metadata';
 import { joinKeyToken } from '../base/relations';
+import { normalizeSortSpec } from '../base/sql';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -561,8 +562,14 @@ export function buildOrderBy(orderBy: any): string {
   const entries = Array.isArray(orderBy) ? orderBy : [orderBy];
   const parts: string[] = [];
   for (const entry of entries) {
-    for (const [key, dir] of Object.entries(entry)) {
-      parts.push(`${key} ${String(dir || 'asc').toUpperCase()}`);
+    if (!entry) continue;
+    if (!isPlainObject(entry)) {
+      throw new Error('orderBy entries must be plain objects');
+    }
+    for (const [key, rawDir] of Object.entries(entry)) {
+      if (rawDir === undefined || rawDir === null) continue;
+      const spec = normalizeSortSpec(rawDir);
+      parts.push(spec.nulls ? `${key} ${spec.dir} NULLS ${spec.nulls}` : `${key} ${spec.dir}`);
     }
   }
   return parts.join(', ');
@@ -570,17 +577,29 @@ export function buildOrderBy(orderBy: any): string {
 
 export function sortRows(rows: Record<string, any>[], orderBy: string): Record<string, any>[] {
   if (!orderBy) return rows;
-  const clauses = orderBy.split(',').map(c => c.trim());
+  const clauses = orderBy.split(',').map(c => c.trim()).filter(Boolean);
   return [...rows].sort((a, b) => {
     for (const clause of clauses) {
-      const [field, dir] = clause.split(/\s+/);
+      const match = clause.match(/^(.*?)\s+(ASC|DESC)(?:\s+NULLS\s+(FIRST|LAST))?$/i);
+      const [fallbackField, fallbackDir] = clause.split(/\s+/);
+      const field = match ? match[1] : fallbackField;
+      const dir = match ? match[2] : fallbackDir;
+      const nullsOrder = match?.[3]?.toUpperCase() as 'FIRST' | 'LAST' | undefined;
       if (field === undefined) continue;
       const direction = dir?.toUpperCase() === 'DESC' ? -1 : 1;
       const aVal = a[field];
       const bVal = b[field];
       if (aVal == null && bVal == null) continue;
-      if (aVal == null) return 1 * direction;
-      if (bVal == null) return -1 * direction;
+      if (nullsOrder === 'FIRST') {
+        if (aVal == null) return -1;
+        if (bVal == null) return 1;
+      } else if (nullsOrder === 'LAST') {
+        if (aVal == null) return 1;
+        if (bVal == null) return -1;
+      } else {
+        if (aVal == null) return 1 * direction;
+        if (bVal == null) return -1 * direction;
+      }
       if (aVal < bVal) return -1 * direction;
       if (aVal > bVal) return 1 * direction;
     }

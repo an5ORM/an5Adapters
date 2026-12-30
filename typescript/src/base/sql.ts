@@ -328,8 +328,48 @@ export function bindParam(params: Record<string, any>, name: string, value: any)
   return candidate;
 }
 
-function normalizeSortDirection(dir: unknown): 'ASC' | 'DESC' {
-  return typeof dir === 'string' && dir.toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
+export interface NormalizedSortSpec {
+  dir: 'ASC' | 'DESC';
+  nulls?: 'FIRST' | 'LAST';
+}
+
+/** Validate and normalize an orderBy field direction (`'asc' | 'desc'` or `{ sort, nulls? }`). */
+export function normalizeSortSpec(spec: unknown): NormalizedSortSpec {
+  if (typeof spec === 'string') {
+    const upper = spec.trim().toUpperCase();
+    if (upper !== 'ASC' && upper !== 'DESC') {
+      throw new Error(`Invalid sort direction '${spec}'. Expected 'asc' or 'desc'.`);
+    }
+    return { dir: upper };
+  }
+  if (isPlainObject(spec)) {
+    for (const key of Object.keys(spec)) {
+      if (key !== 'sort' && key !== 'nulls') {
+        throw new Error(`Unknown orderBy option '${key}'. Supported keys are 'sort' and 'nulls'.`);
+      }
+    }
+    const rawSort = spec.sort;
+    if (typeof rawSort !== 'string') {
+      throw new Error("Invalid orderBy sort direction. Expected 'asc' or 'desc'.");
+    }
+    const upperSort = rawSort.trim().toUpperCase();
+    if (upperSort !== 'ASC' && upperSort !== 'DESC') {
+      throw new Error(`Invalid orderBy sort direction '${rawSort}'. Expected 'asc' or 'desc'.`);
+    }
+    const rawNulls = spec.nulls;
+    if (rawNulls !== undefined && rawNulls !== null) {
+      if (typeof rawNulls !== 'string') {
+        throw new Error("Invalid orderBy nulls option. Expected 'first' or 'last'.");
+      }
+      const upperNulls = rawNulls.trim().toUpperCase();
+      if (upperNulls !== 'FIRST' && upperNulls !== 'LAST') {
+        throw new Error(`Invalid orderBy nulls option '${rawNulls}'. Expected 'first' or 'last'.`);
+      }
+      return { dir: upperSort, nulls: upperNulls };
+    }
+    return { dir: upperSort };
+  }
+  throw new Error('Invalid orderBy direction. Expected "asc", "desc", or { sort, nulls? }.');
 }
 
 // ─── Where clause builder ──────────────────────────────────────────────────────────
@@ -890,8 +930,24 @@ export function buildOrderBy(orderBy: any, dialect: Dialect): string {
   const entries = Array.isArray(orderBy) ? orderBy : [orderBy];
   const parts: string[] = [];
   for (const entry of entries) {
-    for (const [key, dir] of Object.entries(entry)) {
-      parts.push(`${quote(key, dialect)} ${normalizeSortDirection(dir)}`);
+    if (!entry) continue;
+    if (!isPlainObject(entry)) {
+      throw new Error('orderBy entries must be plain objects');
+    }
+    for (const [key, rawSpec] of Object.entries(entry)) {
+      if (rawSpec === undefined || rawSpec === null) continue;
+      const spec = normalizeSortSpec(rawSpec);
+      const col = quote(key, dialect);
+      if (!spec.nulls) {
+        parts.push(`${col} ${spec.dir}`);
+      } else if (dialect === 'postgres' || dialect === 'sqlite') {
+        parts.push(`${col} ${spec.dir} NULLS ${spec.nulls}`);
+      } else {
+        // MySQL and SQL Server lack NULLS FIRST/LAST; sort an explicit IS NULL key first.
+        const nullRank = spec.nulls === 'FIRST' ? 0 : 1;
+        const nonNullRank = spec.nulls === 'FIRST' ? 1 : 0;
+        parts.push(`CASE WHEN ${col} IS NULL THEN ${nullRank} ELSE ${nonNullRank} END ASC, ${col} ${spec.dir}`);
+      }
     }
   }
   return parts.length > 0 ? `ORDER BY ${parts.join(', ')}` : '';

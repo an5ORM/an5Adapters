@@ -1061,6 +1061,87 @@ class QuerySemantics(unittest.TestCase):
             db.close()
             set_adapter_metadata({})
 
+    def test_sort_order_nulls_across_dialects_and_sqlite(self):
+        from dataclasses import dataclass
+        from base.sql import _build_order_by
+
+        @dataclass
+        class SortOrderInput:
+            sort: str = "asc"
+            nulls: Optional[str] = None
+
+        @dataclass
+        class ItemOrderByInput:
+            score: Optional[Union[str, SortOrderInput, Dict[str, Any]]] = None
+            id: Optional[str] = None
+
+        self.assertEqual(
+            _build_order_by([{"score": {"sort": "asc", "nulls": "first"}}, {"id": "asc"}], DIALECT_POSTGRES),
+            'ORDER BY "score" ASC NULLS FIRST, "id" ASC',
+        )
+        self.assertEqual(
+            _build_order_by({"score": {"sort": "desc", "nulls": "last"}}, DIALECT_MYSQL),
+            "ORDER BY CASE WHEN `score` IS NULL THEN 1 ELSE 0 END ASC, `score` DESC",
+        )
+        self.assertEqual(
+            _build_order_by({"score": {"sort": "asc", "nulls": "first"}}, DIALECT_MSSQL),
+            "ORDER BY CASE WHEN [score] IS NULL THEN 0 ELSE 1 END ASC, [score] ASC",
+        )
+        with self.assertRaises(ValueError):
+            _build_order_by({"score": "sideways"}, DIALECT_POSTGRES)
+        with self.assertRaises(ValueError):
+            _build_order_by({"score": {"sort": "asc", "nulls": "center"}}, DIALECT_POSTGRES)
+        with self.assertRaises(ValueError):
+            _build_order_by({"score": {"sort": "asc", "bogus": 1}}, DIALECT_POSTGRES)
+
+        set_adapter_metadata({
+            "model_to_table": {"Item": "items"},
+            "model_fields": {
+                "Item": [
+                    {"name": "id", "isId": True},
+                    {"name": "group"},
+                    {"name": "score"},
+                ]
+            },
+        })
+        db = create_an5_adapter("sqlite::memory:")
+        try:
+            db.execute_raw('CREATE TABLE items (id TEXT PRIMARY KEY, "group" TEXT, score INTEGER)')
+            db.table("Item").create_many([
+                {"id": "i1", "group": "a", "score": 10},
+                {"id": "i2", "group": "b", "score": None},
+                {"id": "i3", "group": None, "score": 30},
+                {"id": "i4", "group": "a", "score": 20},
+            ])
+
+            asc_first = db.table("Item").find_many(
+                order_by=[ItemOrderByInput(score=SortOrderInput(sort="asc", nulls="first")), {"id": "asc"}]
+            )
+            self.assertEqual([r["id"] for r in asc_first], ["i2", "i1", "i4", "i3"])
+
+            desc_last = db.table("Item").find_many(
+                order_by=[{"score": {"sort": "desc", "nulls": "last"}}, {"id": "asc"}]
+            )
+            self.assertEqual([r["id"] for r in desc_last], ["i3", "i4", "i1", "i2"])
+
+            cursor_rows = db.table("Item").find_many(
+                order_by=[{"score": {"sort": "asc", "nulls": "first"}}, {"id": "asc"}],
+                cursor={"id": "i2"},
+                skip=1,
+                take=2,
+            )
+            self.assertEqual([r["id"] for r in cursor_rows], ["i1", "i4"])
+
+            grouped = db.table("Item").group_by(
+                by="group",
+                _count=True,
+                order_by={"group": {"sort": "asc", "nulls": "last"}},
+            )
+            self.assertEqual([r["group"] for r in grouped], ["a", "b", None])
+        finally:
+            db.close()
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()

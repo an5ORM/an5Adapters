@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- **Cross-dialect `SortOrderInput` (`sort` + `nulls: 'first' | 'last'`) across TypeScript SQL, Google Sheets, and Python (`typescript/src/{base/types.ts,base/sql.ts,index.ts,browser.ts,googlesheets/helpers.ts}`, `python/base/sql.py`)**: Exported `NullsOrder` / `SortOrderInput` and upgraded `buildOrderBy()`, Google Sheets `sortRows()`, and Python `_build_order_by()` (including `SortOrderInput` dataclasses) to support explicit `NULLS FIRST` / `NULLS LAST` ordering—emitting native `NULLS FIRST`/`NULLS LAST` on PostgreSQL and SQLite, deterministic `CASE WHEN ... IS NULL` prefix ordering on MySQL and SQL Server, and explicit null placement in Google Sheets—while validating sort directions and `nulls` values strictly across `findMany`, `findFirst`, `cursor`, `distinct`, `include`, and `groupBy`; verified in `test/query-semantics.test.js`, `test/python/query_semantics.py`, `test/live-db.integration.test.js`, and `test/python/live_db.py`.
+
 ### Fixed
 - **Literal SQL wildcard escaping in `contains`, `startsWith`, and `endsWith` filters across TypeScript and Python (`typescript/src/base/sql.ts`, `python/base/sql.py`)**: Escaped SQL `LIKE`/`ILIKE` wildcards (`%`, `_`, `!`, plus `[` on SQL Server and `\` protection on MySQL via `ESCAPE '!'` only when special characters are present) across `parseWhere`, `buildHaving`, and Python `_parse_where` / `_build_having` so inputs containing `%`, `_`, `[`, or `\` match literally across PostgreSQL, MySQL, SQL Server, and SQLite instead of acting as unbounded wildcards; verified in `test/query-semantics.test.js`, `test/python/query_semantics.py`, `test/live-db.integration.test.js`, and `test/python/live_db.py`.
 

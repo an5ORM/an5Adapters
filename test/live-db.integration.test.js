@@ -154,6 +154,16 @@ async function runDialect(target) {
     assert.strictEqual(groupByCategory.a, 35, `${dialect}: groupBy category a`);
     assert.strictEqual(groupByCategory.null, 20, `${dialect}: groupBy category null`);
 
+    const nullsFirst = await table.findMany({
+      orderBy: [{ category: { sort: 'asc', nulls: 'first' } }, { id: 'asc' }],
+    });
+    assert.deepStrictEqual(nullsFirst.map((row) => row.id), ['i3', 'i1', 'i2'], `${dialect}: orderBy nulls first`);
+
+    const nullsLast = await table.findMany({
+      orderBy: [{ category: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }],
+    });
+    assert.deepStrictEqual(nullsLast.map((row) => row.id), ['i1', 'i2', 'i3'], `${dialect}: orderBy nulls last`);
+
     const distinctByCategory = await table.findMany({
       distinct: 'category',
       orderBy: [{ score: 'desc' }, { id: 'asc' }],

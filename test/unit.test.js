@@ -225,7 +225,7 @@ test('TypeScript adapter uses dialect-aware quoting', () => {
   assertIncludes(content, 'replace(/`/g, \'``\')');
   assertIncludes(content, 'replace(/\\]/g, \']]\')');
   assertIncludes(content, 'function sanitizeParamName');
-  assertIncludes(content, 'function normalizeSortDirection');
+  assertIncludes(content, 'function normalizeSortSpec');
   assertIncludes(tableContent, 'LIMIT');
   assertIncludes(tableContent, 'OFFSET');
 });
