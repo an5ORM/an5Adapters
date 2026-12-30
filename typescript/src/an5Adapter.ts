@@ -89,6 +89,7 @@ import {
   buildHaving,
   buildOrderBy,
   buildGroupOrderBy,
+  flattenWhereCompoundKeys,
   normalizeAggregateFields,
   normalizeCursorPagination,
   normalizeDatabaseError,
@@ -191,18 +192,26 @@ function encodeJsonColumnValue(value: unknown): unknown {
 
 const WHERE_LOGICAL_KEYS = new Set(['AND', 'OR', 'NOT']);
 
-/** Recursively collects field names referenced by a `where` filter. */
-function collectWhereColumns(where: unknown, out = new Set<string>(), seen = new Set<object>()): Set<string> {
+/** Recursively collects scalar/field names referenced by a `where` filter, flattening compound keys. */
+function collectWhereColumns(
+  where: unknown,
+  modelName = '',
+  ctx?: WhereContext,
+  out = new Set<string>(),
+  seen = new Set<object>(),
+): Set<string> {
   if (!where || typeof where !== 'object') return out;
   if (seen.has(where)) return out;
   seen.add(where);
   if (Array.isArray(where)) {
-    for (const item of where) collectWhereColumns(item, out, seen);
+    for (const item of where) collectWhereColumns(item, modelName, ctx, out, seen);
     return out;
   }
-  for (const [key, value] of Object.entries(where)) {
+  const flattened = flattenWhereCompoundKeys(modelName, where as Record<string, any>, ctx);
+  for (const [key, value] of Object.entries(flattened)) {
+    if (value === undefined) continue;
     if (WHERE_LOGICAL_KEYS.has(key)) {
-      collectWhereColumns(value, out, seen);
+      collectWhereColumns(value, modelName, ctx, out, seen);
     } else {
       out.add(key);
     }
@@ -2173,7 +2182,9 @@ export class AdapterTableClient<T = any> {
 
     const hasRelationWrites = Object.keys(relationWrites).length > 0;
     const setColsInitial = Object.keys(rawData).filter(k => rawData[k] !== undefined);
-    const whereColsLower = new Set(Array.from(collectWhereColumns(args.where), col => col.toLowerCase()));
+    const whereColsLower = new Set(
+      Array.from(collectWhereColumns(args.where, this.modelName, this.whereContext()), col => col.toLowerCase()),
+    );
     const whereOverlapsUpdate = setColsInitial.some(col => whereColsLower.has(col.toLowerCase()));
 
     // Pre-fetch existing row before UPDATE when `where` overlaps `data` or parent-FK
@@ -2224,23 +2235,7 @@ export class AdapterTableClient<T = any> {
           refetchWhere = { [idFieldName]: existingBefore[idFieldName] };
         }
       } else {
-        const fallbackWhere: Record<string, any> = {};
-        for (const [col, prevVal] of Object.entries(existingBefore)) {
-          if (prevVal === undefined || modelRelations[col]) continue;
-          if (isJsonFieldDef(fields[col]) || isVectorField(fields[col])) continue;
-          if (Buffer.isBuffer(prevVal) || prevVal instanceof Uint8Array || Array.isArray(prevVal)) continue;
-          if (typeof prevVal === 'object' && prevVal !== null && !(prevVal instanceof Date)) continue;
-          if (rawData[col] !== undefined) {
-            const postVal = resolvePostUpdateScalar(prevVal, rawData[col]);
-            if (postVal.resolved && postVal.value !== undefined && !Array.isArray(postVal.value)
-              && !Buffer.isBuffer(postVal.value) && !(postVal.value instanceof Uint8Array)
-              && !(typeof postVal.value === 'object' && postVal.value !== null && !(postVal.value instanceof Date))) {
-              fallbackWhere[col] = postVal.value;
-            }
-          } else {
-            fallbackWhere[col] = prevVal;
-          }
-        }
+        const fallbackWhere = this.buildPostUpdateRowFilter(existingBefore, rawData, fields, modelRelations);
         if (Object.keys(fallbackWhere).length > 0) {
           refetchWhere = fallbackWhere;
         }

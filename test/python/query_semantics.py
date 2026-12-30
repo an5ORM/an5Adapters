@@ -1248,6 +1248,53 @@ class QuerySemantics(unittest.TestCase):
             db.close()
             set_adapter_metadata({})
 
+    def test_update_refetch_compound_unique_snake_case_and_none(self):
+        set_adapter_metadata({
+            "model_to_table": {"Membership": "memberships"},
+            "model_fields": {
+                "Membership": [
+                    {"name": "tenantId"},
+                    {"name": "email"},
+                    {"name": "isActive"},
+                    {"name": "bio"},
+                ]
+            },
+        })
+        db = create_an5_adapter("sqlite::memory:")
+        try:
+            db.execute_raw(
+                'CREATE TABLE memberships ("tenantId" TEXT NOT NULL, email TEXT NOT NULL, "isActive" INTEGER NOT NULL, bio TEXT, UNIQUE ("tenantId", email))'
+            )
+            members = db.table("Membership")
+            members.create({"tenant_id": "t1", "email": "old@example.com", "is_active": 1, "bio": "initial"})
+
+            # Compound unique snake_case selector where one component field changes
+            updated_compound = members.update(
+                where={"tenant_id_email": {"tenant_id": "t1", "email": "old@example.com"}},
+                data={"email": "new@example.com"},
+            )
+            self.assertIsNotNone(updated_compound)
+            self.assertEqual(updated_compound["email"], "new@example.com")
+
+            # snake_case scalar filter updated via snake_case field
+            updated_snake = members.update(
+                where={"is_active": 1},
+                data={"is_active": 0},
+            )
+            self.assertIsNotNone(updated_snake)
+            self.assertEqual(updated_snake["isActive"], 0)
+
+            # Explicit None in dict sets filtered column to NULL and re-fetches cleanly
+            updated_null = members.update(
+                where={"bio": "initial"},
+                data={"bio": None},
+            )
+            self.assertIsNotNone(updated_null)
+            self.assertIsNone(updated_null["bio"])
+        finally:
+            db.close()
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()

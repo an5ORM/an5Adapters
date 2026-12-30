@@ -16,6 +16,7 @@ from .sql import (
     An5DatabaseError,
     An5NotFoundError,
     _quote,
+    _flatten_where_keys,
     _parse_where,
     _build_having,
     _build_order_by,

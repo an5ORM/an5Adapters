@@ -246,6 +246,14 @@ async function runDialect(target) {
     const afterCommit = await table.findUnique({ where: { id: 'i1' } });
     assert.strictEqual(Number(afterCommit.score), 13, `${dialect}: transaction commit`);
 
+    const compoundUpdated = await table.update({
+      where: { category_name: { category: 'a', name: 'Beta' } },
+      data: { name: 'BetaUpdated' },
+    });
+    assert.strictEqual(compoundUpdated?.id, 'i2', `${dialect}: compound unique overlap update returns row`);
+    assert.strictEqual(compoundUpdated?.name, 'BetaUpdated', `${dialect}: compound unique update applied`);
+    await table.update({ where: { category_name: { category: 'a', name: 'BetaUpdated' } }, data: { name: 'Beta' } });
+
     const vectorRows = await table.vectorSearch({ vector: [1, 0, 0], take: 2, vectorField: 'embedding' });
     assert.deepStrictEqual(vectorRows.map((row) => row.id), ['i1', 'i3'], `${dialect}: vector fallback ranking`);
     assert.ok(vectorRows.every((row) => typeof row.distance === 'number'), `${dialect}: vector distances`);

@@ -2750,3 +2750,79 @@ test('in and notIn handle null membership safely across SQL dialects, SQLite, Go
     setAdapterMetadata({});
   }
 });
+
+test('update() re-fetches updated records when compound unique where keys overlap mutated columns', async () => {
+  const { createAn5Adapter, setAdapterMetadata, SheetsTableClient } = require('../dist/index.js');
+
+  setAdapterMetadata({
+    modelToTable: {
+      Membership: 'memberships',
+      User: 'users',
+    },
+    modelFields: {
+      Membership: {
+        tenantId: { sqlType: 'TEXT' },
+        email: { sqlType: 'TEXT' },
+        role: { sqlType: 'TEXT' },
+      },
+      User: {
+        id: { isId: true, sqlType: 'TEXT' },
+        tenantId: { sqlType: 'TEXT' },
+        email: { sqlType: 'TEXT' },
+      },
+    },
+  });
+  const db = createAn5Adapter({ connectionString: 'sqlite::memory:' });
+  try {
+    await db.exec('CREATE TABLE memberships (tenantId TEXT NOT NULL, email TEXT NOT NULL, role TEXT NOT NULL, UNIQUE (tenantId, email))');
+    await db.exec('CREATE TABLE users (id TEXT PRIMARY KEY, tenantId TEXT NOT NULL, email TEXT NOT NULL, UNIQUE (tenantId, email))');
+
+    await db.table('Membership').create({ data: { tenantId: 't1', email: 'old@example.com', role: 'member' } });
+    const updatedMembership = await db.table('Membership').update({
+      where: { tenantId_email: { tenantId: 't1', email: 'old@example.com' } },
+      data: { email: 'new@example.com' },
+    });
+    assert.deepEqual(updatedMembership, {
+      tenantId: 't1',
+      email: 'new@example.com',
+      role: 'member',
+    });
+
+    await db.table('User').create({ data: { id: 'u1', tenantId: 't1', email: 'a@example.com' } });
+    const updatedUser = await db.table('User').update({
+      where: { AND: [{ tenantId_email: { tenantId: 't1', email: 'a@example.com' } }] },
+      data: { email: 'b@example.com' },
+    });
+    assert.deepEqual(updatedUser, {
+      id: 'u1',
+      tenantId: 't1',
+      email: 'b@example.com',
+    });
+  } finally {
+    setAdapterMetadata({});
+    await db.$disconnect();
+  }
+
+  // Google Sheets compound unique update parity
+  const sheetRows = [['tenantId', 'email', 'role'], ['t1', 'old@sheet.test', 'member']];
+  const sheetMembership = new SheetsTableClient({
+    config: { spreadsheetId: 'compound-update-sheet' },
+    writeRange: async (range, values) => {
+      const match = /!A(\d+)$/.exec(range);
+      if (match) sheetRows[Number(match[1]) - 1] = [...values[0]];
+    },
+    getSheets: async () => ({
+      spreadsheets: {
+        get: async () => ({ data: { sheets: [{ properties: { title: 'Membership', sheetId: 1 } }] } }),
+        values: {
+          get: async () => ({ data: { values: sheetRows.map(r => [...r]) } }),
+        },
+      },
+    }),
+  }, 'Membership');
+  const updatedSheet = await sheetMembership.update({
+    where: { tenantId_email: { tenantId: 't1', email: 'old@sheet.test' } },
+    data: { email: 'new@sheet.test', role: 'admin' },
+  });
+  assert.deepEqual(updatedSheet, { tenantId: 't1', email: 'new@sheet.test', role: 'admin' });
+});

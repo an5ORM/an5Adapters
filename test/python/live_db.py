@@ -240,6 +240,11 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
             raise AssertionError(f"{label}: expected nested author connect to set authorId='u2', got {post_via_connect!r}")
         posts.delete(where={"id": "p_rel_connect"})
 
+        reassigned = posts.update(where={"author_id": "u2", "id": "p3"}, data={"author_id": "u1"})
+        if reassigned is None or reassigned.get("authorId") != "u1":
+            raise AssertionError(f"{label}: snake_case overlap update failed: {reassigned!r}")
+        posts.update(where={"author_id": "u1", "id": "p3"}, data={"author_id": "u2"})
+
         # 4b. Portable raw SQL placeholders across live SQLite, PostgreSQL, MySQL, and MSSQL.
         raw_q = adapter.query_raw(
             f"SELECT {q('id')}, {q('name')} FROM {q_users} WHERE {q('score')} >= ? AND {q('name')} LIKE '%i%' ORDER BY {q('name')} ASC",

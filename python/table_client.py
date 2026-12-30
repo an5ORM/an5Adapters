@@ -10,12 +10,12 @@ import threading
 import uuid
 from typing import Any, Dict, Generic, List, Optional, Tuple, TypeVar
 try:
-    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_group_order_by, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, describe_relation_direction, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_group_order_by, _build_having, _build_order_by, _flatten_where_keys, _parse_where, _quote, _quote_table, _resolve_table, describe_relation_direction, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from .base.sql import _normalize_dataclass_dict, _sanitize_param_name, run_middleware_chain
     from .base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from .base.vector_providers import VectorProviderError
 except ImportError:
-    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_group_order_by, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, describe_relation_direction, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
+    from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_group_order_by, _build_having, _build_order_by, _flatten_where_keys, _parse_where, _quote, _quote_table, _resolve_table, describe_relation_direction, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
     from base.sql import _normalize_dataclass_dict, _sanitize_param_name, run_middleware_chain
     from base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from base.vector_providers import VectorProviderError
@@ -556,8 +556,8 @@ def _is_unsupported_native_vector_error(err: Exception, dialect: str) -> bool:
     return False
 
 
-def _collect_where_columns(where: Any, out: Optional[set] = None, seen: Optional[set] = None) -> set:
-    """Recursively collects field names referenced by a `where` filter."""
+def _collect_where_columns(where: Any, model_name: str = "", out: Optional[set] = None, seen: Optional[set] = None) -> set:
+    """Recursively collects canonical scalar field names referenced by a `where` filter."""
     if out is None:
         out = set()
     if seen is None:
@@ -572,14 +572,18 @@ def _collect_where_columns(where: Any, out: Optional[set] = None, seen: Optional
     seen.add(obj_id)
     if isinstance(where, (list, tuple)):
         for item in where:
-            _collect_where_columns(item, out, seen)
+            _collect_where_columns(item, model_name=model_name, out=out, seen=seen)
         return out
     if isinstance(where, dict):
-        for key, value in where.items():
+        clean_where = _flatten_where_keys(model_name, where) if model_name else where
+        for key, value in clean_where.items():
             if key in ("AND", "OR", "NOT"):
-                _collect_where_columns(value, out, seen)
+                _collect_where_columns(value, model_name=model_name, out=out, seen=seen)
+            elif model_name and resolve_relation_key(model_name, str(key)) is not None:
+                continue
             else:
-                out.add(str(key))
+                resolved = resolve_field_name(model_name, str(key), strict=False) if model_name else str(key)
+                out.add(str(resolved))
     return out
 
 
@@ -1673,8 +1677,10 @@ class AdapterTableClient(Generic[T]):
             raise ValueError("update requires a non-empty where filter")
         data = _normalize_write_data(self._model, data)
         data, relation_writes = _split_relation_writes(self._model, data)
-        where_cols_lower = {c.lower() for c in _collect_where_columns(where)}
-        initial_scalar_keys = [k for k, v in data.items() if v is not None]
+        where_cols_lower = {c.lower() for c in _collect_where_columns(where, model_name=self._model)}
+        # Unset dataclass fields (None) are already omitted by _normalize_write_data;
+        # explicit None entries in dicts mutate columns to NULL and must trigger pre-fetch.
+        initial_scalar_keys = list(data.keys())
         where_overlaps_update = any(str(col).lower() in where_cols_lower for col in initial_scalar_keys)
         existing_before: Optional[Dict[str, Any]] = None
         if where_overlaps_update or relation_writes:

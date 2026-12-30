@@ -441,20 +441,9 @@ def _parse_logical_group(key: str, value: Any, recurse_fn: Any, prefix: str) -> 
     return f"({' AND '.join(sub)})"
 
 
-def _parse_where(model_name: str, where: Optional[Any], params: Dict, dialect: str, prefix: str = "", self_ref: str = "", col_prefix: str = "") -> str:
-    if where is None:
-        return ""
-    if _is_dataclass_instance(where):
-        where = _normalize_dataclass_dict(where)
-    if not isinstance(where, dict):
-        raise ValueError("Where clause must be a mapping or filter dataclass")
-    if not where:
-        return ""
-    conditions: List[str] = []
-
-    field_map = get_field_map_for_model(model_name)
-    model_relations = get_relations_for_model(model_name)
-
+def _flatten_where_keys(model_name: str, where: Dict[str, Any]) -> Dict[str, Any]:
+    """Expand valid compound-unique key objects (e.g. `tenantId_email`) into scalar filter keys."""
+    field_map = get_field_map_for_model(model_name) if model_name else {}
     clean_where: Dict[str, Any] = {}
     for key, raw_value in where.items():
         val = _normalize_dataclass_dict(raw_value) if _is_dataclass_instance(raw_value) else raw_value
@@ -471,6 +460,21 @@ def _parse_where(model_name: str, where: Optional[Any], params: Dict, dialect: s
             clean_where.update(val)
         else:
             clean_where[key] = val
+    return clean_where
+
+
+def _parse_where(model_name: str, where: Optional[Any], params: Dict, dialect: str, prefix: str = "", self_ref: str = "", col_prefix: str = "") -> str:
+    if where is None:
+        return ""
+    if _is_dataclass_instance(where):
+        where = _normalize_dataclass_dict(where)
+    if not isinstance(where, dict):
+        raise ValueError("Where clause must be a mapping or filter dataclass")
+    if not where:
+        return ""
+    conditions: List[str] = []
+
+    clean_where = _flatten_where_keys(model_name, where)
 
     for key, value in clean_where.items():
         if key == "OR" or key == "AND" or key == "NOT":
@@ -487,6 +491,7 @@ def _parse_where(model_name: str, where: Optional[Any], params: Dict, dialect: s
             if rel_key is not None:
                 if not isinstance(value, dict):
                     raise ValueError(f"Relation filter for '{rel_key}' must be a mapping or filter object")
+                model_relations = get_relations_for_model(model_name)
                 rel_sql = _parse_relation_filter(model_name, model_relations[rel_key], value, params, dialect, f"{prefix}{rel_key}_", self_ref=self_ref)
                 if rel_sql:
                     conditions.append(rel_sql)

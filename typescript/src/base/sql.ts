@@ -611,30 +611,17 @@ function buildExpressionConditions(
   return conditions;
 }
 
-/**
- * Build a WHERE clause. Supports scalar fields, operators and relation filters
- * (`some`/`none`/`every` for to-many, `is`/`isNot` for to-one) via EXISTS
- * subqueries when `ctx.relationMap` is provided.
- */
-export function parseWhere(
+/** Expand valid compound-unique objects (e.g. `tenantId_email`) into scalar filter fields. */
+export function flattenWhereCompoundKeys(
   modelName: string,
-  where: any,
-  params: Record<string, any>,
-  dialect: Dialect,
-  prefix = '',
+  where: Record<string, any>,
   ctx?: WhereContext,
-): string {
-  if (where === null || where === undefined) return '';
-  if (!isPlainObject(where)) {
-    throw new Error('Where clause must be a plain object');
-  }
-  const conditions: string[] = [];
-
+): Record<string, any> {
   const relMap = ctx?.relationMap || {};
   const modelFields = ctx?.modelFields || {};
   const hasModelFields = Boolean(modelName) && modelHasFields(modelName, modelFields);
-
   const cleanWhere: Record<string, any> = {};
+
   for (const [key, value] of Object.entries(where)) {
     if (
       key !== 'OR' &&
@@ -660,6 +647,34 @@ export function parseWhere(
     }
     cleanWhere[key] = value;
   }
+
+  return cleanWhere;
+}
+
+/**
+ * Build a WHERE clause. Supports scalar fields, operators and relation filters
+ * (`some`/`none`/`every` for to-many, `is`/`isNot` for to-one) via EXISTS
+ * subqueries when `ctx.relationMap` is provided.
+ */
+export function parseWhere(
+  modelName: string,
+  where: any,
+  params: Record<string, any>,
+  dialect: Dialect,
+  prefix = '',
+  ctx?: WhereContext,
+): string {
+  if (where === null || where === undefined) return '';
+  if (!isPlainObject(where)) {
+    throw new Error('Where clause must be a plain object');
+  }
+  const conditions: string[] = [];
+
+  const relMap = ctx?.relationMap || {};
+  const modelFields = ctx?.modelFields || {};
+  const hasModelFields = Boolean(modelName) && modelHasFields(modelName, modelFields);
+
+  const cleanWhere = flattenWhereCompoundKeys(modelName, where, ctx);
 
   const colPrefix = ctx?.colPrefix || '';
 
