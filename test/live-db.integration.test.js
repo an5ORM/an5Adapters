@@ -279,6 +279,14 @@ async function runPostgresTier1EdgeCases(adapter, suffix) {
         parent_id: { ts: 'string', sql: 'TEXT' },
       },
     },
+    relationMap: {
+      pgParent: {
+        children: { modelName: 'pgChild', relationType: 'many', foreignKey: 'parent_id', localKey: 'id' },
+      },
+      pgChild: {
+        parent: { modelName: 'pgParent', relationType: 'one', foreignKey: 'parent_id', localKey: 'id' },
+      },
+    },
   });
 
   const parents = adapter.table('pgParent');
