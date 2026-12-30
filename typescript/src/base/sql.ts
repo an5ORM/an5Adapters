@@ -373,15 +373,33 @@ function resolveTable(modelName: string, ctx?: WhereContext): string {
   return resolveModelEntry(ctx?.modelToTable, modelName) || modelName;
 }
 
+function escapeLikePattern(raw: string, dialect: Dialect): { value: string; escaped: boolean } {
+  const needsEscape =
+    raw.includes('%')
+    || raw.includes('_')
+    || (dialect === 'mssql' && raw.includes('['))
+    || (dialect === 'mysql' && raw.includes('\\'));
+  if (!needsEscape) {
+    return { value: raw, escaped: false };
+  }
+  let escaped = raw.replace(/!/g, '!!').replace(/%/g, '!%').replace(/_/g, '!_');
+  if (dialect === 'mssql') {
+    escaped = escaped.replace(/\[/g, '![');
+  }
+  return { value: escaped, escaped: true };
+}
+
 function formatPatternCondition(
   col: string,
   paramRef: string,
   dialect: Dialect,
   insensitive: boolean,
+  hasEscape = false,
 ): string {
-  if (!insensitive) return `${col} LIKE @${paramRef}`;
-  if (dialect === 'postgres') return `${col} ILIKE @${paramRef}`;
-  return `LOWER(${col}) LIKE LOWER(@${paramRef})`;
+  const escapeClause = hasEscape ? " ESCAPE '!'" : '';
+  if (!insensitive) return `${col} LIKE @${paramRef}${escapeClause}`;
+  if (dialect === 'postgres') return `${col} ILIKE @${paramRef}${escapeClause}`;
+  return `LOWER(${col}) LIKE LOWER(@${paramRef})${escapeClause}`;
 }
 
 function buildExpressionConditions(
@@ -462,26 +480,20 @@ function buildExpressionConditions(
         }
       }
     }
-    if (v.contains !== undefined) {
-      if (typeof v.contains !== 'string') {
-        throw new Error(`Filter operator 'contains' on field '${fieldLabel}' must be a string`);
+    for (const [op, suffix, leadWild, trailWild] of [
+      ['contains', 'co', true, true],
+      ['startsWith', 'sw', false, true],
+      ['endsWith', 'ew', true, false],
+    ] as const) {
+      if (v[op] !== undefined) {
+        if (typeof v[op] !== 'string') {
+          throw new Error(`Filter operator '${op}' on field '${fieldLabel}' must be a string`);
+        }
+        const escaped = escapeLikePattern(v[op], dialect);
+        const pattern = `${leadWild ? '%' : ''}${escaped.value}${trailWild ? '%' : ''}`;
+        const p = bindParam(params, `${paramBase}_${suffix}`, pattern);
+        conditions.push(formatPatternCondition(expr, p, dialect, insensitive, escaped.escaped));
       }
-      const p = bindParam(params, `${paramBase}_co`, `%${v.contains}%`);
-      conditions.push(formatPatternCondition(expr, p, dialect, insensitive));
-    }
-    if (v.startsWith !== undefined) {
-      if (typeof v.startsWith !== 'string') {
-        throw new Error(`Filter operator 'startsWith' on field '${fieldLabel}' must be a string`);
-      }
-      const p = bindParam(params, `${paramBase}_sw`, `${v.startsWith}%`);
-      conditions.push(formatPatternCondition(expr, p, dialect, insensitive));
-    }
-    if (v.endsWith !== undefined) {
-      if (typeof v.endsWith !== 'string') {
-        throw new Error(`Filter operator 'endsWith' on field '${fieldLabel}' must be a string`);
-      }
-      const p = bindParam(params, `${paramBase}_ew`, `%${v.endsWith}`);
-      conditions.push(formatPatternCondition(expr, p, dialect, insensitive));
     }
     for (const [op, sqlOp, suffix] of [
       ['gte', '>=', 'gte'],

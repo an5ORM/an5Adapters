@@ -114,6 +114,18 @@ async function runDialect(target) {
     });
     assert.deepStrictEqual(filtered.map((row) => row.id), ['i1', 'i3'], `${dialect}: filtered order`);
 
+    await table.createMany({
+      data: [
+        { id: 'w1', name: 'Deal 50%_!off', category: 'wild', score: 1, embedding: '[0,0,1]' },
+        { id: 'w2', name: 'Deal 500Xoff', category: 'wild', score: 2, embedding: '[0,0,1]' },
+      ],
+    });
+    const literalWild = await table.findMany({
+      where: { category: 'wild', name: { contains: '50%_!off', mode: 'insensitive' } },
+    });
+    assert.deepStrictEqual(literalWild.map((row) => row.id), ['w1'], `${dialect}: literal LIKE wildcard escaping`);
+    await table.deleteMany({ where: { category: 'wild' } });
+
     const nullRows = await table.findMany({ where: { category: null } });
     assert.deepStrictEqual(nullRows.map((row) => row.id), ['i3'], `${dialect}: null filter`);
 

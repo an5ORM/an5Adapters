@@ -88,6 +88,11 @@ def run_live_suite(label: str, conn_str: str, expected_dialect: str):
         # Non-transactional writes must persist immediately (proves autocommit=True on PostgreSQL).
         users.create({"id": "u1", "name": "Alice", "score": 100})
         users.create({"id": "u2", "name": "Bob", "score": 50})
+        users.create({"id": "uw1", "name": "Deal 50%_!off", "score": 1})
+        users.create({"id": "uw2", "name": "Deal 500Xoff", "score": 2})
+        wild_matches = users.find_many(where={"id": {"in": ["uw1", "uw2"]}, "name": {"contains": "50%_!off", "mode": "insensitive"}})
+        _assert_names(f"{label}: literal LIKE wildcard escaping", wild_matches, "id", ["uw1"])
+        users.delete_many(where={"id": {"in": ["uw1", "uw2"]}})
         users.create({"id": "u3", "name": "Charlie", "score": 10})
         profiles.create({"id": "pr1", "bio": "Systems engineer", "userId": "u1"})
         profiles.create({"id": "pr2", "bio": "Draft writer", "userId": "u2"})

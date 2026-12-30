@@ -2304,3 +2304,79 @@ nodeTest('An5Adapter.$use middlewares and $on(query/error) events run non-reentr
     await db.$disconnect();
   }
 });
+
+test('parseWhere and AdapterTableClient escape SQL LIKE wildcards (%, _, !, [) across dialects', async () => {
+  const { createAn5Adapter, setAdapterMetadata, parseWhere, buildHaving } = require('../dist/index.js');
+
+  const pgParams = {};
+  const pgSql = parseWhere('Promo', { code: { contains: '50%_!off', mode: 'insensitive' } }, pgParams, 'postgres');
+  assert.equal(pgSql, '"code" ILIKE @code_co ESCAPE \'!\'');
+  assert.equal(pgParams.code_co, '%50!%!_!!off%');
+
+  const plainParams = {};
+  assert.equal(parseWhere('Promo', { code: { contains: 'spring', mode: 'insensitive' } }, plainParams, 'postgres'), '"code" ILIKE @code_co');
+  assert.equal(plainParams.code_co, '%spring%');
+
+  const mssqlParams = {};
+  const mssqlSql = parseWhere('Promo', { code: { startsWith: 'v[1]_' } }, mssqlParams, 'mssql');
+  assert.equal(mssqlSql, '[code] LIKE @code_sw ESCAPE \'!\'');
+  assert.equal(mssqlParams.code_sw, 'v![1]!_%');
+
+  const mysqlParams = {};
+  const mysqlSql = parseWhere('Promo', { path: { endsWith: '\\bin' } }, mysqlParams, 'mysql');
+  assert.equal(mysqlSql, '`path` LIKE @path_ew ESCAPE \'!\'');
+  assert.equal(mysqlParams.path_ew, '%\\bin');
+
+  const havingParams = {};
+  const havingSql = buildHaving({ _min: { code: { contains: '100%' } } }, havingParams, 'postgres', ['tier']);
+  assert.equal(havingSql, 'MIN("code") LIKE @having__min_code_co ESCAPE \'!\'');
+  assert.equal(havingParams.having__min_code_co, '%100!%%');
+
+  setAdapterMetadata({
+    modelToTable: { Promo: 'promos' },
+    modelFields: {
+      Promo: {
+        id: { isId: true, sqlType: 'TEXT' },
+        code: { sqlType: 'TEXT' },
+      },
+    },
+  });
+  const db = createAn5Adapter({ connectionString: 'sqlite::memory:' });
+  try {
+    await db.exec('CREATE TABLE promos (id TEXT PRIMARY KEY, code TEXT NOT NULL)');
+    await db.table('Promo').createMany({
+      data: [
+        { id: 'p1', code: 'Save 50% now' },
+        { id: 'p2', code: 'Save 500 now' },
+        { id: 'p3', code: 'admin_root' },
+        { id: 'p4', code: 'adminXroot' },
+        { id: 'p5', code: 'bang!alert' },
+        { id: 'p6', code: 'v[1]_tag' },
+      ],
+    });
+
+    const pct = await db.table('Promo').findMany({ where: { code: { contains: '50%' } }, orderBy: { id: 'asc' } });
+    assert.deepEqual(pct.map(r => r.id), ['p1']);
+
+    const pctInsensitive = await db.table('Promo').findMany({
+      where: { code: { contains: 'SAVE 50%', mode: 'insensitive' } },
+      orderBy: { id: 'asc' },
+    });
+    assert.deepEqual(pctInsensitive.map(r => r.id), ['p1']);
+
+    const underscoreStart = await db.table('Promo').findMany({ where: { code: { startsWith: 'admin_' } } });
+    assert.deepEqual(underscoreStart.map(r => r.id), ['p3']);
+
+    const bangEnd = await db.table('Promo').findMany({ where: { code: { endsWith: '!alert' } } });
+    assert.deepEqual(bangEnd.map(r => r.id), ['p5']);
+
+    const bracketEnd = await db.table('Promo').findMany({ where: { code: { startsWith: 'v[1]_' } } });
+    assert.deepEqual(bracketEnd.map(r => r.id), ['p6']);
+
+    const notPct = await db.table('Promo').findMany({ where: { code: { not: { contains: '%' } } }, orderBy: { id: 'asc' } });
+    assert.deepEqual(notPct.map(r => r.id), ['p2', 'p3', 'p4', 'p5', 'p6']);
+  } finally {
+    setAdapterMetadata({});
+    await db.$disconnect();
+  }
+});

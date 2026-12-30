@@ -47,12 +47,34 @@ def _bind_param(params: Dict[str, Any], name: str, value: Any) -> str:
     return candidate
 
 
-def _format_pattern_condition(expr: str, placeholder: str, dialect: str, insensitive: bool) -> str:
+def _escape_like_pattern(raw: str, dialect: str) -> Tuple[str, bool]:
+    needs_escape = (
+        "%" in raw
+        or "_" in raw
+        or (dialect == DIALECT_MSSQL and "[" in raw)
+        or (dialect == DIALECT_MYSQL and "\\" in raw)
+    )
+    if not needs_escape:
+        return raw, False
+    escaped = raw.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    if dialect == DIALECT_MSSQL:
+        escaped = escaped.replace("[", "![")
+    return escaped, True
+
+
+def _format_pattern_condition(
+    expr: str,
+    placeholder: str,
+    dialect: str,
+    insensitive: bool,
+    has_escape: bool = False,
+) -> str:
+    escape_clause = " ESCAPE '!'" if has_escape else ""
     if not insensitive:
-        return f"{expr} LIKE {placeholder}"
+        return f"{expr} LIKE {placeholder}{escape_clause}"
     if dialect == DIALECT_POSTGRES:
-        return f"{expr} ILIKE {placeholder}"
-    return f"LOWER({expr}) LIKE LOWER({placeholder})"
+        return f"{expr} ILIKE {placeholder}{escape_clause}"
+    return f"LOWER({expr}) LIKE LOWER({placeholder}){escape_clause}"
 
 
 def _normalize_sort_direction(direction: Any) -> str:
@@ -293,23 +315,17 @@ def _build_expr_conditions(
                 else:
                     conditions.append(f"{expr} = {placeholder}")
 
-        if "contains" in value:
-            if not isinstance(value["contains"], str):
-                raise ValueError(f"Filter operator 'contains' on field '{field_label}' must be a string")
-            _bind_param(params, f"{param_base}_co", f"%{value['contains']}%")
-            conditions.append(_format_pattern_condition(expr, placeholder, dialect, insensitive))
-
-        if "startsWith" in value:
-            if not isinstance(value["startsWith"], str):
-                raise ValueError(f"Filter operator 'startsWith' on field '{field_label}' must be a string")
-            _bind_param(params, f"{param_base}_sw", f"{value['startsWith']}%")
-            conditions.append(_format_pattern_condition(expr, placeholder, dialect, insensitive))
-
-        if "endsWith" in value:
-            if not isinstance(value["endsWith"], str):
-                raise ValueError(f"Filter operator 'endsWith' on field '{field_label}' must be a string")
-            _bind_param(params, f"{param_base}_ew", f"%{value['endsWith']}")
-            conditions.append(_format_pattern_condition(expr, placeholder, dialect, insensitive))
+        for op, suffix, lead_wild, trail_wild in (
+            ("contains", "co", "%", "%"),
+            ("startsWith", "sw", "", "%"),
+            ("endsWith", "ew", "%", ""),
+        ):
+            if op in value:
+                if not isinstance(value[op], str):
+                    raise ValueError(f"Filter operator '{op}' on field '{field_label}' must be a string")
+                escaped_val, has_escape = _escape_like_pattern(value[op], dialect)
+                _bind_param(params, f"{param_base}_{suffix}", f"{lead_wild}{escaped_val}{trail_wild}")
+                conditions.append(_format_pattern_condition(expr, placeholder, dialect, insensitive, has_escape))
 
         for op, sql_op, suffix in (("gte", ">=", "gte"), ("lte", "<=", "lte"), ("gt", ">", "gt"), ("lt", "<", "lt")):
             if op in value:

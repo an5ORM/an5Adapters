@@ -9,6 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
 from an5_adapter import An5NotFoundError, create_an5_adapter  # noqa: E402
+from base.dialects import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES  # noqa: E402
 from base.metadata import set_adapter_metadata  # noqa: E402
 from base.sql import _parse_where, _build_having  # noqa: E402
 
@@ -1014,6 +1015,48 @@ class QuerySemantics(unittest.TestCase):
             )
             self.assertIsNone(detached_fk["userId"])
             self.assertIsNone(db.user.find_unique(where={"id": "u_fk_new"}))
+        finally:
+            db.close()
+            set_adapter_metadata({})
+
+    def test_like_wildcard_escaping_across_dialects_and_sqlite(self):
+        pg_params = {}
+        pg_sql = _parse_where("Promo", {"code": {"contains": "50%_!off", "mode": "insensitive"}}, pg_params, DIALECT_POSTGRES)
+        self.assertEqual(pg_sql, '"code" ILIKE %s ESCAPE \'!\'')
+        self.assertEqual(list(pg_params.values()), ["%50!%!_!!off%"])
+
+        mssql_params = {}
+        mssql_sql = _parse_where("Promo", {"code": {"startsWith": "v[1]_"}}, mssql_params, DIALECT_MSSQL)
+        self.assertEqual(mssql_sql, "[code] LIKE ? ESCAPE '!'")
+        self.assertEqual(list(mssql_params.values()), ["v![1]!_%"])
+
+        mysql_params = {}
+        mysql_sql = _parse_where("Promo", {"path": {"endsWith": "\\bin"}}, mysql_params, DIALECT_MYSQL)
+        self.assertEqual(mysql_sql, "`path` LIKE %s ESCAPE '!'")
+        self.assertEqual(list(mysql_params.values()), ["%\\bin"])
+
+        set_adapter_metadata({
+            "model_to_table": {"Promo": "promos"},
+            "model_fields": {"Promo": [{"name": "id", "isId": True}, {"name": "code"}]},
+        })
+        db = create_an5_adapter("sqlite::memory:")
+        try:
+            db.execute_raw("CREATE TABLE promos (id TEXT PRIMARY KEY, code TEXT NOT NULL)")
+            db.table("Promo").create_many([
+                {"id": "p1", "code": "Save 50% now"},
+                {"id": "p2", "code": "Save 500 now"},
+                {"id": "p3", "code": "admin_root"},
+                {"id": "p4", "code": "adminXroot"},
+                {"id": "p5", "code": "bang!alert"},
+            ])
+            pct = db.table("Promo").find_many(where={"code": {"contains": "50%"}})
+            self.assertEqual([r["id"] for r in pct], ["p1"])
+            pct_ins = db.table("Promo").find_many(where={"code": {"contains": "SAVE 50%", "mode": "insensitive"}})
+            self.assertEqual([r["id"] for r in pct_ins], ["p1"])
+            sw = db.table("Promo").find_many(where={"code": {"starts_with": "admin_"}})
+            self.assertEqual([r["id"] for r in sw], ["p3"])
+            ew = db.table("Promo").find_many(where={"code": {"ends_with": "!alert"}})
+            self.assertEqual([r["id"] for r in ew], ["p5"])
         finally:
             db.close()
             set_adapter_metadata({})
