@@ -129,6 +129,20 @@ async function runDialect(target) {
     const nullRows = await table.findMany({ where: { category: null } });
     assert.deepStrictEqual(nullRows.map((row) => row.id), ['i3'], `${dialect}: null filter`);
 
+    const inWithNull = await table.findMany({
+      where: { category: { in: ['a', null] } },
+      orderBy: { id: 'asc' },
+    });
+    assert.deepStrictEqual(inWithNull.map((row) => row.id), ['i1', 'i2', 'i3'], `${dialect}: in with null`);
+
+    const notInNullOnly = await table.findMany({
+      where: { category: { notIn: [null] } },
+      orderBy: { id: 'asc' },
+    });
+    assert.deepStrictEqual(notInNullOnly.map((row) => row.id), ['i1', 'i2'], `${dialect}: notIn [null]`);
+
+    assert.deepStrictEqual(await table.findMany({ skip: 1, take: 0 }), [], `${dialect}: skip with take=0`);
+
     const updated = await table.updateMany({
       where: { category: 'a' },
       data: { score: { increment: 5 } },

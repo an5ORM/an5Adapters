@@ -1202,6 +1202,52 @@ class QuerySemantics(unittest.TestCase):
             db.close()
             set_adapter_metadata({})
 
+    def test_in_and_not_in_null_membership_safety(self):
+        p_in = {}
+        self.assertEqual(
+            _parse_where("Item", {"tag": {"in": ["a", None]}}, p_in, DIALECT_POSTGRES),
+            '("tag" IN (%s) OR "tag" IS NULL)',
+        )
+        self.assertEqual(list(p_in.values()), ["a"])
+
+        p_not_in = {}
+        self.assertEqual(
+            _parse_where("Item", {"tag": {"not_in": ["a", None], "mode": "insensitive"}}, p_not_in, DIALECT_MYSQL),
+            "(LOWER(`tag`) NOT IN (LOWER(%s)) AND `tag` IS NOT NULL)",
+        )
+        self.assertEqual(list(p_not_in.values()), ["a"])
+
+        p_only_null = {}
+        self.assertEqual(_parse_where("Item", {"tag": {"in": [None]}}, p_only_null, DIALECT_POSTGRES), '"tag" IS NULL')
+        self.assertEqual(_parse_where("Item", {"tag": {"not_in": [None]}}, p_only_null, DIALECT_POSTGRES), '"tag" IS NOT NULL')
+
+        set_adapter_metadata({
+            "model_to_table": {"Item": "items"},
+            "model_fields": {"Item": [{"name": "id", "isId": True}, {"name": "tag"}]},
+        })
+        db = create_an5_adapter("sqlite::memory:")
+        try:
+            db.execute_raw("CREATE TABLE items (id TEXT PRIMARY KEY, tag TEXT)")
+            db.table("Item").create_many([
+                {"id": "1", "tag": "alpha"},
+                {"id": "2", "tag": "beta"},
+                {"id": "3", "tag": None},
+            ])
+            in_rows = db.table("Item").find_many(
+                where={"tag": {"in": ["ALPHA", None], "mode": "insensitive"}},
+                order_by={"id": "asc"},
+            )
+            self.assertEqual([r["id"] for r in in_rows], ["1", "3"])
+
+            not_in_rows = db.table("Item").find_many(
+                where={"tag": {"not_in": ["alpha", None]}},
+                order_by={"id": "asc"},
+            )
+            self.assertEqual([r["id"] for r in not_in_rows], ["2"])
+        finally:
+            db.close()
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()

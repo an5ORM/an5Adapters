@@ -264,6 +264,41 @@ def _parse_relation_filter(model_name: str, relation: Dict[str, str], value: Any
     return " AND ".join(parts) if parts else None
 
 
+def _append_membership_condition(
+    conditions: List[str],
+    expr: str,
+    vals: Any,
+    negate: bool,
+    params: Dict[str, Any],
+    param_base: str,
+    placeholder: str,
+    insensitive: bool,
+) -> None:
+    if not vals:
+        conditions.append("1=1" if negate else "1=0")
+        return
+    has_null = any(v is None for v in vals)
+    non_null = [v for v in vals if v is not None]
+    if not non_null:
+        conditions.append(f"{expr} IS NOT NULL" if negate else f"{expr} IS NULL")
+        return
+    lower = insensitive and any(isinstance(x, str) for x in non_null)
+    suffix = "notin" if negate else "in"
+    item_placeholders: List[str] = []
+    for i, v in enumerate(non_null):
+        _bind_param(params, f"{param_base}_{suffix}{i}", v)
+        item_placeholders.append(f"LOWER({placeholder})" if lower and isinstance(v, str) else placeholder)
+    lhs = f"LOWER({expr})" if lower else expr
+    sql_op = "NOT IN" if negate else "IN"
+    list_pred = f"{lhs} {sql_op} ({', '.join(item_placeholders)})"
+    if has_null:
+        joiner = "AND" if negate else "OR"
+        null_pred = f"{expr} IS NOT NULL" if negate else f"{expr} IS NULL"
+        conditions.append(f"({list_pred} {joiner} {null_pred})")
+    else:
+        conditions.append(list_pred)
+
+
 def _build_expr_conditions(
     expr: str,
     field_label: str,
@@ -361,31 +396,13 @@ def _build_expr_conditions(
             vals = value["in"]
             if not isinstance(vals, (list, tuple)):
                 raise ValueError(f"Filter operator 'in' on field '{field_label}' must be a list or tuple")
-            if vals:
-                lower = insensitive and any(isinstance(x, str) for x in vals)
-                in_placeholders: List[str] = []
-                for i, v in enumerate(vals):
-                    _bind_param(params, f"{param_base}_in{i}", v)
-                    in_placeholders.append(f"LOWER({placeholder})" if lower and isinstance(v, str) else placeholder)
-                lhs = f"LOWER({expr})" if lower else expr
-                conditions.append(f"{lhs} IN ({', '.join(in_placeholders)})")
-            else:
-                conditions.append("1=0")
+            _append_membership_condition(conditions, expr, vals, False, params, param_base, placeholder, insensitive)
 
         if "notIn" in value:
             vals = value["notIn"]
             if not isinstance(vals, (list, tuple)):
                 raise ValueError(f"Filter operator 'notIn' on field '{field_label}' must be a list or tuple")
-            if vals:
-                lower = insensitive and any(isinstance(x, str) for x in vals)
-                notin_placeholders: List[str] = []
-                for i, v in enumerate(vals):
-                    _bind_param(params, f"{param_base}_notin{i}", v)
-                    notin_placeholders.append(f"LOWER({placeholder})" if lower and isinstance(v, str) else placeholder)
-                lhs = f"LOWER({expr})" if lower else expr
-                conditions.append(f"{lhs} NOT IN ({', '.join(notin_placeholders)})")
-            else:
-                conditions.append("1=1")
+            _append_membership_condition(conditions, expr, vals, True, params, param_base, placeholder, insensitive)
 
         return conditions
 

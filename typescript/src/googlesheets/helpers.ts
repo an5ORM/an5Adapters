@@ -168,17 +168,23 @@ function matchScalarFilter(
         if (!cmp(Number(cellVal), Number(v[op]))) return false;
       }
     }
+    const matchesList = (list: any[]) =>
+      list.some((item: any) =>
+        cellVal === null || cellVal === undefined
+          ? item === null
+          : item !== null && item !== undefined && normalize(item) == normalize(cellVal),
+      );
     if (v.in !== undefined) {
       if (!Array.isArray(v.in)) {
         throw new Error(`Filter operator 'in' on field '${fieldLabel}' must be an array`);
       }
-      if (!v.in.some((item: any) => normalize(item) == normalize(cellVal))) return false;
+      if (!matchesList(v.in)) return false;
     }
     if (v.notIn !== undefined) {
       if (!Array.isArray(v.notIn)) {
         throw new Error(`Filter operator 'notIn' on field '${fieldLabel}' must be an array`);
       }
-      if (v.notIn.some((item: any) => normalize(item) == normalize(cellVal))) return false;
+      if (matchesList(v.notIn)) return false;
     }
     return true;
   }

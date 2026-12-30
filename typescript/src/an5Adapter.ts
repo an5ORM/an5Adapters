@@ -1642,6 +1642,10 @@ export class AdapterTableClient<T = any> {
     const take = args?.take;
     const skip = args?.skip;
 
+    if (!cursorMeta && take === 0) {
+      return [];
+    }
+
     let cols = "*";
     const hasInclude = Boolean(args?.include && typeof args.include === 'object' && Object.keys(args.include).length > 0);
     if (args?.select && typeof args.select === "object") {

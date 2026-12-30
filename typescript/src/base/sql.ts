@@ -442,6 +442,44 @@ function formatPatternCondition(
   return `LOWER(${col}) LIKE LOWER(@${paramRef})${escapeClause}`;
 }
 
+function appendMembershipCondition(
+  conditions: string[],
+  expr: string,
+  values: any[],
+  negate: boolean,
+  params: Record<string, any>,
+  paramBase: string,
+  insensitive: boolean,
+): void {
+  if (values.length === 0) {
+    conditions.push(negate ? '1=1' : '1=0');
+    return;
+  }
+  const hasNull = values.some(x => x === null);
+  const nonNull = values.filter(x => x !== null && x !== undefined);
+  if (nonNull.length === 0) {
+    if (hasNull) {
+      conditions.push(negate ? `${expr} IS NOT NULL` : `${expr} IS NULL`);
+    } else {
+      conditions.push(negate ? '1=1' : '1=0');
+    }
+    return;
+  }
+  const lower = insensitive && nonNull.some(x => typeof x === 'string');
+  const suffix = negate ? 'notin' : 'in';
+  const ps = nonNull.map((x, i) => {
+    const p = bindParam(params, `${paramBase}_${suffix}${i}`, x);
+    return lower && typeof x === 'string' ? `LOWER(@${p})` : `@${p}`;
+  });
+  const op = negate ? 'NOT IN' : 'IN';
+  const listPred = `${lower ? `LOWER(${expr})` : expr} ${op} (${ps.join(', ')})`;
+  if (hasNull) {
+    conditions.push(negate ? `(${listPred} AND ${expr} IS NOT NULL)` : `(${listPred} OR ${expr} IS NULL)`);
+  } else {
+    conditions.push(listPred);
+  }
+}
+
 function buildExpressionConditions(
   expr: string,
   fieldLabel: string,
@@ -553,31 +591,13 @@ function buildExpressionConditions(
       if (!Array.isArray(v.in)) {
         throw new Error(`Filter operator 'in' on field '${fieldLabel}' must be an array`);
       }
-      if (v.in.length > 0) {
-        const lower = insensitive && v.in.some((x: any) => typeof x === 'string');
-        const ps = v.in.map((x: any, i: number) => {
-          const p = bindParam(params, `${paramBase}_in${i}`, x);
-          return lower && typeof x === 'string' ? `LOWER(@${p})` : `@${p}`;
-        });
-        conditions.push(`${lower ? `LOWER(${expr})` : expr} IN (${ps.join(', ')})`);
-      } else {
-        conditions.push('1=0');
-      }
+      appendMembershipCondition(conditions, expr, v.in, false, params, paramBase, insensitive);
     }
     if (v.notIn !== undefined) {
       if (!Array.isArray(v.notIn)) {
         throw new Error(`Filter operator 'notIn' on field '${fieldLabel}' must be an array`);
       }
-      if (v.notIn.length > 0) {
-        const lower = insensitive && v.notIn.some((x: any) => typeof x === 'string');
-        const ps = v.notIn.map((x: any, i: number) => {
-          const p = bindParam(params, `${paramBase}_notin${i}`, x);
-          return lower && typeof x === 'string' ? `LOWER(@${p})` : `@${p}`;
-        });
-        conditions.push(`${lower ? `LOWER(${expr})` : expr} NOT IN (${ps.join(', ')})`);
-      } else {
-        conditions.push('1=1');
-      }
+      appendMembershipCondition(conditions, expr, v.notIn, true, params, paramBase, insensitive);
     }
     return conditions;
   }

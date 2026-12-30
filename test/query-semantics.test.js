@@ -2645,3 +2645,108 @@ test('groupBy orderBy supports _count, _sum, _avg, _min, _max, and nulls placeme
     setAdapterMetadata({});
   }
 });
+
+test('in and notIn handle null membership safely across SQL dialects, SQLite, Google Sheets, and MSSQL take=0', async () => {
+  const { createAn5Adapter, setAdapterMetadata, parseWhere, AdapterTableClient, SheetsTableClient } = require('../dist/index.js');
+
+  const pIn = {};
+  assert.equal(parseWhere('Item', { tag: { in: ['a', null] } }, pIn, 'postgres'), '("tag" IN (@tag_in0) OR "tag" IS NULL)');
+  assert.deepEqual(pIn, { tag_in0: 'a' });
+
+  const pOnlyNull = {};
+  assert.equal(parseWhere('Item', { tag: { in: [null] } }, pOnlyNull, 'postgres'), '"tag" IS NULL');
+  assert.deepEqual(pOnlyNull, {});
+
+  const pNotIn = {};
+  assert.equal(
+    parseWhere('Item', { tag: { notIn: ['a', null], mode: 'insensitive' } }, pNotIn, 'mysql'),
+    '(LOWER(`tag`) NOT IN (LOWER(@tag_notin0)) AND `tag` IS NOT NULL)',
+  );
+  assert.deepEqual(pNotIn, { tag_notin0: 'a' });
+
+  const pNotNull = {};
+  assert.equal(parseWhere('Item', { tag: { notIn: [null] } }, pNotNull, 'mssql'), '[tag] IS NOT NULL');
+
+  // Guard take: 0 with skip on MSSQL so FETCH NEXT 0 ROWS ONLY is never executed.
+  let mssqlExecuted = false;
+  const mockMssql = new AdapterTableClient({
+    dialect: 'mssql',
+    exec: async () => {
+      mssqlExecuted = true;
+      return [];
+    },
+  }, 'Item');
+  assert.deepEqual(await mockMssql.findMany({ skip: 1, take: 0 }), []);
+  assert.equal(mssqlExecuted, false);
+
+  setAdapterMetadata({
+    modelToTable: { Item: 'items' },
+    modelFields: {
+      Item: {
+        id: { isId: true, sqlType: 'TEXT' },
+        tag: { sqlType: 'TEXT' },
+      },
+    },
+  });
+  const db = createAn5Adapter({ connectionString: 'sqlite::memory:' });
+  try {
+    await db.exec('CREATE TABLE items (id TEXT PRIMARY KEY, tag TEXT)');
+    await db.table('Item').createMany({
+      data: [
+        { id: '1', tag: 'alpha' },
+        { id: '2', tag: 'beta' },
+        { id: '3', tag: null },
+      ],
+    });
+    const inWithNull = await db.table('Item').findMany({
+      where: { tag: { in: ['ALPHA', null], mode: 'insensitive' } },
+      orderBy: { id: 'asc' },
+    });
+    assert.deepEqual(inWithNull.map(r => r.id), ['1', '3']);
+
+    const notInWithNull = await db.table('Item').findMany({
+      where: { tag: { notIn: ['alpha', null] } },
+      orderBy: { id: 'asc' },
+    });
+    assert.deepEqual(notInWithNull.map(r => r.id), ['2']);
+  } finally {
+    setAdapterMetadata({});
+    await db.$disconnect();
+  }
+
+  // Google Sheets list equality parity (0 must not match empty/null cell)
+  setAdapterMetadata({
+    modelToTable: { Item: 'Items' },
+    modelFields: { Item: { id: { ts: 'string', isId: true, sqlType: 'TEXT' }, tag: { ts: 'string', sqlType: 'TEXT' }, score: { ts: 'number', sqlType: 'INTEGER' } } },
+  });
+  const sheetClient = new SheetsTableClient({
+    config: { spreadsheetId: 'null-in-sheet' },
+    getSheets: async () => ({
+      spreadsheets: {
+        values: {
+          get: async () => ({
+            data: {
+              values: [
+                ['id', 'tag', 'score'],
+                ['s1', 'alpha', 10],
+                ['s2', 'beta', 20],
+                ['s3', '', ''],
+                ['s4', 'zero', 0],
+              ],
+            },
+          }),
+        },
+      },
+    }),
+  }, 'Item');
+  try {
+    const sIn = await sheetClient.findMany({ where: { tag: { in: ['alpha', null] } }, orderBy: { id: 'asc' } });
+    assert.deepEqual(sIn.map(r => r.id), ['s1', 's3']);
+    const sNotIn = await sheetClient.findMany({ where: { tag: { notIn: ['alpha', null] } }, orderBy: { id: 'asc' } });
+    assert.deepEqual(sNotIn.map(r => r.id), ['s2', 's4']);
+    const sZero = await sheetClient.findMany({ where: { score: { in: [0] } }, orderBy: { id: 'asc' } });
+    assert.deepEqual(sZero.map(r => r.id), ['s4']);
+  } finally {
+    setAdapterMetadata({});
+  }
+});
