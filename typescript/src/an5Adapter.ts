@@ -386,6 +386,96 @@ function isAutoStringIdField(fields: Record<string, any>, idFieldName?: string):
 
 // ─── An5Adapter ────────────────────────────────────────────────────────────────────
 
+export interface An5MiddlewareParams {
+  model?: string;
+  action: string;
+  args: any;
+  run: (args?: any) => Promise<any>;
+}
+
+export type An5Middleware = (params: An5MiddlewareParams) => Promise<any>;
+
+export interface An5QueryEvent {
+  timestamp: Date;
+  query: string;
+  params?: Record<string, any>;
+  duration: number;
+  dialect: Dialect;
+}
+
+export interface An5ErrorEvent {
+  timestamp: Date;
+  query: string;
+  params?: Record<string, any>;
+  duration: number;
+  dialect: Dialect;
+  error: Error;
+  message: string;
+}
+
+async function runMiddlewareChain<R>(
+  middlewares: readonly An5Middleware[],
+  model: string | undefined,
+  action: string,
+  initialArgs: any,
+  terminal: (finalArgs: any) => Promise<R>,
+): Promise<R> {
+  if (middlewares.length === 0) return terminal(initialArgs);
+  let idx = 0;
+  const step = async (currentArgs: any): Promise<any> => {
+    if (idx >= middlewares.length) {
+      return terminal(currentArgs);
+    }
+    const mw = middlewares[idx++]!;
+    return mw({
+      ...(model !== undefined ? { model } : {}),
+      action,
+      args: currentArgs,
+      run: (nextArgs = currentArgs) => step(nextArgs),
+    });
+  };
+  return step(initialArgs);
+}
+
+async function runInstrumentedSql<R>(
+  dialect: Dialect,
+  emitter: { _hasListeners?: (event: string) => boolean; $emit?: (event: string, ...args: any[]) => void },
+  query: string,
+  params: Record<string, any> | undefined,
+  execFn: () => Promise<R>,
+): Promise<R> {
+  const trackQuery = emitter._hasListeners?.('query') ?? false;
+  const trackError = emitter._hasListeners?.('error') ?? false;
+  const startedAt = trackQuery || trackError ? Date.now() : 0;
+  try {
+    const result = await execFn();
+    if (trackQuery) {
+      emitter.$emit?.('query', {
+        timestamp: new Date(),
+        query,
+        ...(params !== undefined ? { params } : {}),
+        duration: Date.now() - startedAt,
+        dialect,
+      } satisfies An5QueryEvent);
+    }
+    return result;
+  } catch (err) {
+    const normalized = normalizeDatabaseError(err, dialect);
+    if (trackError) {
+      emitter.$emit?.('error', {
+        timestamp: new Date(),
+        query,
+        ...(params !== undefined ? { params } : {}),
+        duration: Date.now() - startedAt,
+        dialect,
+        error: normalized,
+        message: normalized.message,
+      } satisfies An5ErrorEvent);
+    }
+    throw normalized;
+  }
+}
+
 export class An5Adapter {
   [key: string]: any;
   private _engine: QueryEngine | null = null;
@@ -546,11 +636,9 @@ export class An5Adapter {
 
   async exec<T = any>(query: string, params?: Record<string, any>): Promise<T[]> {
     if (this.sheetsAdapter) return this.sheetsAdapter.exec<T>(query, params);
-    try {
-      return await (await this.requireEngine()).exec<T>(query, params);
-    } catch (err) {
-      throw normalizeDatabaseError(err, this.dialect);
-    }
+    return runInstrumentedSql(this.dialect, this, query, params, async () =>
+      (await this.requireEngine()).exec<T>(query, params),
+    );
   }
 
   /**
@@ -571,34 +659,48 @@ export class An5Adapter {
 
   /** INTERNAL: used by AdapterTableClient for DML statements needing row count */
   async _executeRaw(query: string, params?: Record<string, any>): Promise<number> {
-    try {
-      return await (await this.requireEngine()).executeRaw(query, params);
-    } catch (err) {
-      throw normalizeDatabaseError(err, this.dialect);
-    }
+    return runInstrumentedSql(this.dialect, this, query, params, async () =>
+      (await this.requireEngine()).executeRaw(query, params),
+    );
   }
 
   /** Execute a raw query with positional values → @p_0, @p_1, ... per dialect */
   async $queryRawUnsafe<T = any>(query: string, ...values: any[]): Promise<T[]> {
     if (this.sheetsAdapter) return this.sheetsAdapter.$queryRawUnsafe<T>(query, ...values);
-    const engine = await this.requireEngine();
-    const prepared = preparePositionalRawQuery(query, values, this.dialect);
-    try {
-      return await engine.exec<T>(prepared.query, prepared.params);
-    } catch (err) {
-      throw normalizeDatabaseError(err, this.dialect);
-    }
+    return runMiddlewareChain(
+      this._middlewares ?? [],
+      undefined,
+      'queryRaw',
+      { query, values },
+      async (nextArgs) => {
+        const engine = await this.requireEngine();
+        const rawQuery = nextArgs?.query ?? query;
+        const rawValues = Array.isArray(nextArgs?.values) ? nextArgs.values : values;
+        const prepared = preparePositionalRawQuery(rawQuery, rawValues, this.dialect);
+        return runInstrumentedSql(this.dialect, this, prepared.query, prepared.params, () =>
+          engine.exec<T>(prepared.query, prepared.params),
+        );
+      },
+    );
   }
 
   async $executeRaw(query: string, ...values: any[]): Promise<number> {
     if (this.sheetsAdapter) return this.sheetsAdapter.$executeRaw(query, ...values);
-    const engine = await this.requireEngine();
-    const prepared = preparePositionalRawQuery(query, values, this.dialect);
-    try {
-      return await engine.executeRaw(prepared.query, prepared.params);
-    } catch (err) {
-      throw normalizeDatabaseError(err, this.dialect);
-    }
+    return runMiddlewareChain(
+      this._middlewares ?? [],
+      undefined,
+      'executeRaw',
+      { query, values },
+      async (nextArgs) => {
+        const engine = await this.requireEngine();
+        const rawQuery = nextArgs?.query ?? query;
+        const rawValues = Array.isArray(nextArgs?.values) ? nextArgs.values : values;
+        const prepared = preparePositionalRawQuery(rawQuery, rawValues, this.dialect);
+        return runInstrumentedSql(this.dialect, this, prepared.query, prepared.params, () =>
+          engine.executeRaw(prepared.query, prepared.params),
+        );
+      },
+    );
   }
 
   async $executeRawUnsafe(query: string, ...values: any[]): Promise<number> {
@@ -720,7 +822,15 @@ export class An5Adapter {
 
     const engine = await this.requireEngine();
     const handle = await engine.beginTransaction(engineOptions);
-    const txAdapter = new An5AdapterTx(handle, this.dialect, engine.vectorSupport ?? null, this.vectorStrategy);
+    const txAdapter = new An5AdapterTx(
+      handle,
+      this.dialect,
+      engine.vectorSupport ?? null,
+      this.vectorStrategy,
+      { next: 0 },
+      undefined,
+      this,
+    );
     return executeWithTransactionLifecycle(handle, txAdapter, fn, normalized.timeoutMs);
   }
 
@@ -742,6 +852,9 @@ export class An5Adapter {
       this.dialect,
       engine.vectorSupport ?? null,
       this.vectorStrategy,
+      { next: 0 },
+      undefined,
+      this,
     );
   }
 
@@ -751,7 +864,17 @@ export class An5Adapter {
   }
 
   private _listeners: Record<string, ((...args: any[]) => void)[]> = {};
-  private _middlewares: ((params: any) => Promise<any>)[] = [];
+  private _middlewares: An5Middleware[] = [];
+
+  /** @internal */
+  _getMiddlewares(): readonly An5Middleware[] {
+    return this._middlewares ?? [];
+  }
+
+  /** @internal */
+  _hasListeners(event: string): boolean {
+    return Boolean(this._listeners?.[event]?.length);
+  }
 
   $on(event: 'query' | 'error' | 'warn' | 'info' | string, callback: (...args: any[]) => void): this {
     if (!this._listeners[event]) this._listeners[event] = [];
@@ -773,7 +896,7 @@ export class An5Adapter {
     }
   }
 
-  $use(middleware: (params: { model?: string; action: string; args: any; run: (args: any) => Promise<any> }) => Promise<any>): this {
+  $use(middleware: An5Middleware): this {
     this._middlewares.push(middleware);
     return this;
   }
@@ -1008,8 +1131,23 @@ export class An5AdapterTx {
     public readonly vectorStrategy?: VectorStrategyPreference | undefined,
     private readonly savepointState: { next: number } = { next: 0 },
     private readonly parentTx?: An5AdapterTx,
+    private readonly rootAdapter?: An5Adapter,
   ) {
     return createAdapterProxy(this, (name) => this.table(name));
+  }
+
+  /** @internal */
+  _getMiddlewares(): readonly An5Middleware[] {
+    return this.rootAdapter?._getMiddlewares() ?? [];
+  }
+
+  /** @internal */
+  _hasListeners(event: string): boolean {
+    return this.rootAdapter?._hasListeners(event) ?? false;
+  }
+
+  $emit(event: string, ...args: any[]): void {
+    this.rootAdapter?.$emit(event, ...args);
   }
 
   async sqliteVectorSupport(): Promise<SqliteVectorSupport | null> {
@@ -1018,40 +1156,48 @@ export class An5AdapterTx {
 
   async exec<T = any>(query: string, params?: Record<string, any>): Promise<T[]> {
     this.ensureOpen();
-    try {
-      return await this.handle.exec<T>(query, params);
-    } catch (err) {
-      throw normalizeDatabaseError(err, this.dialect);
-    }
+    return runInstrumentedSql(this.dialect, this, query, params, () => this.handle.exec<T>(query, params));
   }
 
   async _executeRaw(query: string, params?: Record<string, any>): Promise<number> {
     this.ensureOpen();
-    try {
-      return await this.handle.executeRaw(query, params);
-    } catch (err) {
-      throw normalizeDatabaseError(err, this.dialect);
-    }
+    return runInstrumentedSql(this.dialect, this, query, params, () => this.handle.executeRaw(query, params));
   }
 
   async $queryRawUnsafe<T = any>(query: string, ...values: any[]): Promise<T[]> {
     this.ensureOpen();
-    const prepared = preparePositionalRawQuery(query, values, this.dialect);
-    try {
-      return await this.handle.exec<T>(prepared.query, prepared.params);
-    } catch (err) {
-      throw normalizeDatabaseError(err, this.dialect);
-    }
+    return runMiddlewareChain(
+      this._getMiddlewares(),
+      undefined,
+      'queryRaw',
+      { query, values },
+      async (nextArgs) => {
+        const rawQuery = nextArgs?.query ?? query;
+        const rawValues = Array.isArray(nextArgs?.values) ? nextArgs.values : values;
+        const prepared = preparePositionalRawQuery(rawQuery, rawValues, this.dialect);
+        return runInstrumentedSql(this.dialect, this, prepared.query, prepared.params, () =>
+          this.handle.exec<T>(prepared.query, prepared.params),
+        );
+      },
+    );
   }
 
   async $executeRaw(query: string, ...values: any[]): Promise<number> {
     this.ensureOpen();
-    const prepared = preparePositionalRawQuery(query, values, this.dialect);
-    try {
-      return await this.handle.executeRaw(prepared.query, prepared.params);
-    } catch (err) {
-      throw normalizeDatabaseError(err, this.dialect);
-    }
+    return runMiddlewareChain(
+      this._getMiddlewares(),
+      undefined,
+      'executeRaw',
+      { query, values },
+      async (nextArgs) => {
+        const rawQuery = nextArgs?.query ?? query;
+        const rawValues = Array.isArray(nextArgs?.values) ? nextArgs.values : values;
+        const prepared = preparePositionalRawQuery(rawQuery, rawValues, this.dialect);
+        return runInstrumentedSql(this.dialect, this, prepared.query, prepared.params, () =>
+          this.handle.executeRaw(prepared.query, prepared.params),
+        );
+      },
+    );
   }
 
   async $executeRawUnsafe(query: string, ...values: any[]): Promise<number> {
@@ -1079,6 +1225,7 @@ export class An5AdapterTx {
       this.vectorStrategy,
       this.savepointState,
       this,
+      this.rootAdapter,
     );
     return executeWithTransactionLifecycle(spHandle, childTx, fn, normalized.timeoutMs);
   }
@@ -1098,6 +1245,7 @@ export class An5AdapterTx {
       this.vectorStrategy,
       this.savepointState,
       this,
+      this.rootAdapter,
     );
   }
 
@@ -1384,7 +1532,25 @@ export class AdapterTableClient<T = any> {
     return query;
   }
 
+  private invokeInternal<R>(methodName: string, internalFn: (args: any) => Promise<R>, args?: any): Promise<R> {
+    return Object.prototype.hasOwnProperty.call(this, methodName)
+      ? (this as any)[methodName](args)
+      : internalFn.call(this, args);
+  }
+
+  private withMiddleware<R>(action: string, args: any, handler: (finalArgs: any) => Promise<R>): Promise<R> {
+    const middlewares = this.adapter._getMiddlewares?.() ?? [];
+    if (middlewares.length === 0) {
+      return handler(args);
+    }
+    return runMiddlewareChain(middlewares, this.modelName, action, args, handler);
+  }
+
   async findMany(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; take?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T[]> {
+    return this.withMiddleware('findMany', args, (nextArgs) => this._findMany(nextArgs));
+  }
+
+  private async _findMany(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; take?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T[]> {
     const params: Record<string, any> = {};
     const fields = getFieldsForModel(this.modelName);
     const distinctCols = normalizeDistinctFields(args?.distinct, this.modelName, fields);
@@ -1509,12 +1675,20 @@ export class AdapterTableClient<T = any> {
   }
 
   async findFirst(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T | null> {
-    const rows = await this.findMany({ ...args, take: 1 });
+    return this.withMiddleware('findFirst', args, (nextArgs) => this._findFirst(nextArgs));
+  }
+
+  private async _findFirst(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T | null> {
+    const rows = await this._findMany({ ...args, take: 1 });
     return rows[0] ?? null;
   }
 
   async findFirstOrThrow(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T> {
-    const row = await this.findFirst(args);
+    return this.withMiddleware('findFirstOrThrow', args, (nextArgs) => this._findFirstOrThrow(nextArgs));
+  }
+
+  private async _findFirstOrThrow(args?: { where?: any; orderBy?: any; cursor?: any; skip?: number; select?: any; omit?: any; include?: any; distinct?: string | string[] }): Promise<T> {
+    const row = await this._findFirst(args);
     if (row === null) {
       throw new An5NotFoundError(`No ${this.modelName} record found`, this.modelName);
     }
@@ -1522,11 +1696,19 @@ export class AdapterTableClient<T = any> {
   }
 
   async findUnique(args: { where: any; select?: any; omit?: any; include?: any }): Promise<T | null> {
-    return this.findFirst({ where: args.where, select: args.select, omit: args.omit, include: args.include });
+    return this.withMiddleware('findUnique', args, (nextArgs) => this._findUnique(nextArgs));
+  }
+
+  private async _findUnique(args: { where: any; select?: any; omit?: any; include?: any }): Promise<T | null> {
+    return this._findFirst({ where: args.where, select: args.select, omit: args.omit, include: args.include });
   }
 
   async findUniqueOrThrow(args: { where: any; select?: any; omit?: any; include?: any }): Promise<T> {
-    const row = await this.findUnique(args);
+    return this.withMiddleware('findUniqueOrThrow', args, (nextArgs) => this._findUniqueOrThrow(nextArgs));
+  }
+
+  private async _findUniqueOrThrow(args: { where: any; select?: any; omit?: any; include?: any }): Promise<T> {
+    const row = await this._findUnique(args);
     if (row === null) {
       throw new An5NotFoundError(`No ${this.modelName} record found`, this.modelName);
     }
@@ -1534,6 +1716,10 @@ export class AdapterTableClient<T = any> {
   }
 
   async count(args?: { where?: any }): Promise<number> {
+    return this.withMiddleware('count', args, (nextArgs) => this._count(nextArgs));
+  }
+
+  private async _count(args?: { where?: any }): Promise<number> {
     const params: Record<string, any> = {};
     const whereSql = parseWhere(this.modelName, args?.where, params, this.dialect, '', this.whereContext());
     let query = `SELECT COUNT(*) AS ${quote('cnt', this.dialect)} FROM ${this.tableName}${this.nolock}`;
@@ -1604,6 +1790,10 @@ export class AdapterTableClient<T = any> {
   }
 
   async create(args: { data: Partial<T> | any; include?: any; select?: any; omit?: any }): Promise<T> {
+    return this.withMiddleware('create', args, (nextArgs) => this._create(nextArgs));
+  }
+
+  private async _create(args: { data: Partial<T> | any; include?: any; select?: any; omit?: any }): Promise<T> {
     const fields = getFieldsForModel(this.modelName);
     const omittedCols = normalizeOmitFields(args.omit, this.modelName, fields, args.select);
     const modelRelations = getRelationsForModel(this.modelName);
@@ -1648,7 +1838,7 @@ export class AdapterTableClient<T = any> {
     let createdRecord: any = null;
     if (hasExplicitOrGeneratedId) {
       await this.doExec(baseInsertSql, params);
-      createdRecord = (await this.findFirst({ where: { [idFieldName!]: data[idFieldName!] } })) as any;
+      createdRecord = (await this._findFirst({ where: { [idFieldName!]: data[idFieldName!] } })) as any;
     } else if (this.dialect === 'postgres' || this.dialect === 'sqlite') {
       const rows = this.decodeVectorFields(await this.doExec<any>(`${baseInsertSql} RETURNING *`, params));
       if (Array.isArray(rows) && rows.length > 0 && rows[0]) {
@@ -1674,7 +1864,7 @@ export class AdapterTableClient<T = any> {
       const insertId = execRes && !Array.isArray(execRes) ? execRes.insertId : undefined;
       const hasInsertId = insertId !== undefined && insertId !== null && (typeof insertId === 'bigint' ? insertId !== 0n : Number(insertId) !== 0);
       if (idFieldName && hasInsertId) {
-        createdRecord = (await this.findFirst({ where: { [idFieldName]: insertId } })) as any;
+        createdRecord = (await this._findFirst({ where: { [idFieldName]: insertId } })) as any;
       }
     } else {
       await this.doExec(baseInsertSql, params);
@@ -1689,7 +1879,7 @@ export class AdapterTableClient<T = any> {
           fallbackWhere[col] = val;
         }
       }
-      createdRecord = (await this.findFirst({
+      createdRecord = (await this._findFirst({
         where: Object.keys(fallbackWhere).length > 0 ? fallbackWhere : undefined,
         ...(idFieldName ? { orderBy: { [idFieldName]: 'desc' } } : {}),
       })) as any;
@@ -1705,6 +1895,10 @@ export class AdapterTableClient<T = any> {
   }
 
   async createMany(args: { data: Partial<T>[]; skipDuplicates?: boolean }): Promise<{ count: number }> {
+    return this.withMiddleware('createMany', args, (nextArgs) => this._createMany(nextArgs));
+  }
+
+  private async _createMany(args: { data: Partial<T>[]; skipDuplicates?: boolean }): Promise<{ count: number }> {
     if (args.data.length === 0) return { count: 0 };
 
     const { hasRelationWrites, preparedRows, firstCols, sameColumns } = this.prepareCreateManyBatch(args.data);
@@ -1751,7 +1945,7 @@ export class AdapterTableClient<T = any> {
       if (usePostgresSavepoint) {
         await this.doExecuteRaw('SAVEPOINT an5_skip_dup');
         try {
-          await this.create({ data: row });
+          await this.invokeInternal('create', this._create, { data: row });
           await this.doExecuteRaw('RELEASE SAVEPOINT an5_skip_dup');
           count++;
         } catch (e) {
@@ -1763,7 +1957,7 @@ export class AdapterTableClient<T = any> {
           await this.doExecuteRaw('RELEASE SAVEPOINT an5_skip_dup');
         }
       } else {
-        try { await this.create({ data: row }); count++; }
+        try { await this.invokeInternal('create', this._create, { data: row }); count++; }
         catch (e) { if (!args.skipDuplicates || !isDuplicateKeyError(e, this.dialect)) throw e; }
       }
     }
@@ -1771,6 +1965,16 @@ export class AdapterTableClient<T = any> {
   }
 
   async createManyAndReturn(args: {
+    data: Partial<T>[];
+    skipDuplicates?: boolean;
+    include?: any;
+    select?: any;
+    omit?: any;
+  }): Promise<T[]> {
+    return this.withMiddleware('createManyAndReturn', args, (nextArgs) => this._createManyAndReturn(nextArgs));
+  }
+
+  private async _createManyAndReturn(args: {
     data: Partial<T>[];
     skipDuplicates?: boolean;
     include?: any;
@@ -1844,7 +2048,7 @@ export class AdapterTableClient<T = any> {
         if (usePostgresSavepoint) {
           await this.doExecuteRaw('SAVEPOINT an5_skip_dup');
           try {
-            const created = await this.create({ data: row });
+            const created = await this.invokeInternal('create', this._create, { data: row });
             await this.doExecuteRaw('RELEASE SAVEPOINT an5_skip_dup');
             if (created) createdRows.push(created);
           } catch (e) {
@@ -1857,7 +2061,7 @@ export class AdapterTableClient<T = any> {
           }
         } else {
           try {
-            const created = await this.create({ data: row });
+            const created = await this.invokeInternal('create', this._create, { data: row });
             if (created) createdRows.push(created);
           } catch (e) {
             if (!args.skipDuplicates || !isDuplicateKeyError(e, this.dialect)) throw e;
@@ -1870,6 +2074,10 @@ export class AdapterTableClient<T = any> {
   }
 
   async update(args: { where: any; data: Partial<T> | any; include?: any; select?: any; omit?: any }): Promise<T> {
+    return this.withMiddleware('update', args, (nextArgs) => this._update(nextArgs));
+  }
+
+  private async _update(args: { where: any; data: Partial<T> | any; include?: any; select?: any; omit?: any }): Promise<T> {
     const fields = getFieldsForModel(this.modelName);
     const omittedCols = normalizeOmitFields(args.omit, this.modelName, fields, args.select);
     const params: Record<string, any> = {};
@@ -1898,7 +2106,7 @@ export class AdapterTableClient<T = any> {
     // relation writes inspect/delete the currently linked record.
     let existingBefore: any = null;
     if (whereOverlapsUpdate || hasRelationWrites) {
-      existingBefore = await this.findFirst({ where: args.where });
+      existingBefore = await this._findFirst({ where: args.where });
       if (!existingBefore) {
         return null as unknown as T;
       }
@@ -1965,7 +2173,7 @@ export class AdapterTableClient<T = any> {
       }
     }
 
-    const updatedRecord = (await this.findFirst({ where: refetchWhere })) as any;
+    const updatedRecord = (await this._findFirst({ where: refetchWhere })) as any;
     if (!updatedRecord) {
       return null as unknown as T;
     }
@@ -2038,7 +2246,7 @@ export class AdapterTableClient<T = any> {
         const fetchedById = new Map<any, any>();
         for (let i = 0; i < postIds.length; i += 500) {
           const chunk = postIds.slice(i, i + 500);
-          const batch = await this.findMany({ where: { [idFieldName]: { in: chunk } } });
+          const batch = await this._findMany({ where: { [idFieldName]: { in: chunk } } });
           for (const row of batch as Record<string, any>[]) {
             fetchedById.set(row[idFieldName], row);
           }
@@ -2054,13 +2262,17 @@ export class AdapterTableClient<T = any> {
     const results: any[] = [];
     for (let i = 0; i < rowFilters.length; i += 50) {
       const chunk = rowFilters.slice(i, i + 50);
-      const batch = await this.findMany({ where: chunk.length === 1 ? chunk[0] : { OR: chunk } });
+      const batch = await this._findMany({ where: chunk.length === 1 ? chunk[0] : { OR: chunk } });
       results.push(...batch);
     }
     return results;
   }
 
   async updateMany(args: { where?: any; data: Partial<T> }): Promise<{ count: number }> {
+    return this.withMiddleware('updateMany', args, (nextArgs) => this._updateMany(nextArgs));
+  }
+
+  private async _updateMany(args: { where?: any; data: Partial<T> }): Promise<{ count: number }> {
     const params: Record<string, any> = {};
     const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, 'w_', this.whereContext());
     const data = this.encodeVectorFields(args.data as Record<string, any>, true);
@@ -2079,6 +2291,16 @@ export class AdapterTableClient<T = any> {
   }
 
   async updateManyAndReturn(args: {
+    where?: any;
+    data: Partial<T> | any;
+    include?: any;
+    select?: any;
+    omit?: any;
+  }): Promise<T[]> {
+    return this.withMiddleware('updateManyAndReturn', args, (nextArgs) => this._updateManyAndReturn(nextArgs));
+  }
+
+  private async _updateManyAndReturn(args: {
     where?: any;
     data: Partial<T> | any;
     include?: any;
@@ -2123,7 +2345,7 @@ export class AdapterTableClient<T = any> {
       }
     }
 
-    const existingRows = (await this.findMany({ where: args.where })) as Record<string, any>[];
+    const existingRows = (await this._findMany({ where: args.where })) as Record<string, any>[];
     if (existingRows.length === 0) return [];
     const execQuery = `UPDATE ${this.tableName} SET ${sets.join(', ')}${whereSql ? ` WHERE ${whereSql}` : ''}`;
     await this.doExecuteRaw(execQuery, params);
@@ -2132,12 +2354,16 @@ export class AdapterTableClient<T = any> {
   }
 
   async delete(args: { where: any; include?: any; select?: any; omit?: any }): Promise<T> {
+    return this.withMiddleware('delete', args, (nextArgs) => this._delete(nextArgs));
+  }
+
+  private async _delete(args: { where: any; include?: any; select?: any; omit?: any }): Promise<T> {
     const params: Record<string, any> = {};
     const whereSql = parseWhere(this.modelName, args.where, params, this.dialect, '', this.whereContext());
     if (!whereSql) {
       throw new Error('delete requires a non-empty where filter');
     }
-    const existing = await this.findFirst({
+    const existing = await this._findFirst({
       where: args.where,
       ...(args.include ? { include: args.include } : {}),
       ...(args.select ? { select: args.select } : {}),
@@ -2148,6 +2374,10 @@ export class AdapterTableClient<T = any> {
   }
 
   async deleteMany(args?: { where?: any }): Promise<{ count: number }> {
+    return this.withMiddleware('deleteMany', args, (nextArgs) => this._deleteMany(nextArgs));
+  }
+
+  private async _deleteMany(args?: { where?: any }): Promise<{ count: number }> {
     const params: Record<string, any> = {};
     const whereSql = parseWhere(this.modelName, args?.where, params, this.dialect, '', this.whereContext());
     const query = `DELETE FROM ${this.tableName}${whereSql ? ` WHERE ${whereSql}` : ''}`;
@@ -2156,6 +2386,10 @@ export class AdapterTableClient<T = any> {
   }
 
   async upsert(args: { where: any; create: Partial<T> | any; update: Partial<T> | any; include?: any; select?: any; omit?: any }): Promise<T> {
+    return this.withMiddleware('upsert', args, (nextArgs) => this._upsert(nextArgs));
+  }
+
+  private async _upsert(args: { where: any; create: Partial<T> | any; update: Partial<T> | any; include?: any; select?: any; omit?: any }): Promise<T> {
     normalizeOmitFields(args.omit, this.modelName, getFieldsForModel(this.modelName), args.select);
     const checkParams: Record<string, any> = {};
     if (!parseWhere(this.modelName, args.where, checkParams, this.dialect, '', this.whereContext())) {
@@ -2166,9 +2400,9 @@ export class AdapterTableClient<T = any> {
       ...(args.select ? { select: args.select } : {}),
       ...(args.omit ? { omit: args.omit } : {}),
     };
-    const existing = await this.findFirst({ where: args.where });
+    const existing = await this._findFirst({ where: args.where });
     if (existing) {
-      const updated = await this.update({ where: args.where, data: args.update, ...projections });
+      const updated = await this._update({ where: args.where, data: args.update, ...projections });
       if (updated) return updated;
     }
 
@@ -2177,7 +2411,7 @@ export class AdapterTableClient<T = any> {
       await this.doExecuteRaw('SAVEPOINT an5_upsert');
     }
     try {
-      const created = await this.create({ data: args.create, ...projections });
+      const created = await this._create({ data: args.create, ...projections });
       if (usePostgresSavepoint) {
         await this.doExecuteRaw('RELEASE SAVEPOINT an5_upsert');
       }
@@ -2190,7 +2424,7 @@ export class AdapterTableClient<T = any> {
         }
       }
       if (isDuplicateKeyError(err, this.dialect)) {
-        const raced = await this.update({ where: args.where, data: args.update, ...projections });
+        const raced = await this._update({ where: args.where, data: args.update, ...projections });
         if (raced) return raced;
       }
       throw err;
@@ -2198,6 +2432,10 @@ export class AdapterTableClient<T = any> {
   }
 
   async aggregate(args: any): Promise<any> {
+    return this.withMiddleware('aggregate', args, (nextArgs) => this._aggregate(nextArgs));
+  }
+
+  private async _aggregate(args: any): Promise<any> {
     const params: Record<string, any> = {};
     const whereSql = parseWhere(this.modelName, args?.where, params, this.dialect, '', this.whereContext());
     const aggs = buildAggregateSelectClauses(args, this.dialect, 'cnt_all', '', false);
@@ -2211,6 +2449,10 @@ export class AdapterTableClient<T = any> {
   }
 
   async groupBy(args: any): Promise<any[]> {
+    return this.withMiddleware('groupBy', args, (nextArgs) => this._groupBy(nextArgs));
+  }
+
+  private async _groupBy(args: any): Promise<any[]> {
     const params: Record<string, any> = {};
     const whereCtx = this.whereContext();
     const whereSql = parseWhere(this.modelName, args?.where, params, this.dialect, '', whereCtx);
@@ -2483,7 +2725,7 @@ export class AdapterTableClient<T = any> {
     const targetClient = scopeName ? nbase.client.collection(scopeName) : nbase.client;
     const batchSize = args.batchSize ?? 200;
     const pk = this.primaryKeyColumn();
-    const rows = await this.findMany({ ...(args.where ? { where: args.where } : {}), ...(args.take ? { take: args.take } : {}) });
+    const rows = await this._findMany({ ...(args.where ? { where: args.where } : {}), ...(args.take ? { take: args.take } : {}) });
 
     let indexed = 0;
     for (let i = 0; i < rows.length; i += batchSize) {
@@ -2539,6 +2781,19 @@ export class AdapterTableClient<T = any> {
     namespace?: string;
     upsert?: boolean;
   } = {}): Promise<{ indexed: number }> {
+    return this.withMiddleware('indexVectors', args, (nextArgs) => this._indexVectors(nextArgs ?? {}));
+  }
+
+  private async _indexVectors(args: {
+    vectorField?: string;
+    textField?: string;
+    where?: any;
+    take?: number;
+    batchSize?: number;
+    collection?: string;
+    namespace?: string;
+    upsert?: boolean;
+  } = {}): Promise<{ indexed: number }> {
     const store = this.adapter.vectorStore?.() ?? null;
     if (!store) {
       if (this.adapter.nbaseClient?.()) {
@@ -2556,7 +2811,7 @@ export class AdapterTableClient<T = any> {
     const vectorField = args.vectorField || 'embedding';
     const batchSize = args.batchSize ?? 200;
     const pk = this.primaryKeyColumn();
-    const rows = await this.findMany({ ...(args.where ? { where: args.where } : {}), ...(args.take ? { take: args.take } : {}) });
+    const rows = await this._findMany({ ...(args.where ? { where: args.where } : {}), ...(args.take ? { take: args.take } : {}) });
 
     let indexed = 0;
     for (let i = 0; i < rows.length; i += batchSize) {
@@ -2677,6 +2932,30 @@ export class AdapterTableClient<T = any> {
   }
 
   async vectorSearch(args: {
+    vector?: number[];
+    text?: string;
+    take?: number;
+    where?: any;
+    vectorField?: string;
+    distanceMetric?: 'cosine' | 'euclidean' | 'dot';
+    vectorElementType?: 'float32' | 'float16' | 'uint8';
+    vectorStrategy?: VectorStrategyPreference;
+    collection?: string;
+    namespace?: string;
+    efSearch?: number;
+    maxDistance?: number;
+    includeText?: boolean;
+    rerank?: boolean;
+    rerankingMethod?: string;
+    rerankLambda?: number;
+    rerankWeights?: Record<string, number>;
+    alpha?: number;
+    rrfK?: number;
+  }): Promise<(T & { distance: number })[]> {
+    return this.withMiddleware('vectorSearch', args, (nextArgs) => this._vectorSearch(nextArgs));
+  }
+
+  private async _vectorSearch(args: {
     vector?: number[];
     text?: string;
     take?: number;
@@ -2859,7 +3138,7 @@ export class AdapterTableClient<T = any> {
     vectorField = 'embedding',
     maxDistance?: number,
   ): Promise<(T & { distance: number })[]> {
-    const rows = await this.findMany({ where: args.where });
+    const rows = await this._findMany({ where: args.where });
 
     const scored: { row: T; dist: number }[] = [];
     for (const row of rows) {

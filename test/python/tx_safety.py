@@ -1167,6 +1167,91 @@ class PythonTransactionSafetyTest(unittest.TestCase):
                 db.transaction(lambda tx: tx.execute_raw("INSERT INTO err_p (id, name) VALUES (?, ?)", "p2", None))
             self.assertEqual(nn_ctx.exception.code, "P2011")
 
+    def test_python_middleware_and_query_error_events(self):
+        set_adapter_metadata(
+            {
+                "model_to_table": {"PyMw": "py_mw"},
+                "model_fields": {
+                    "PyMw": [
+                        {"name": "id", "sql": "TEXT", "isId": True},
+                        {"name": "label", "sql": "TEXT"},
+                        {"name": "score", "sql": "INTEGER"},
+                    ]
+                },
+            }
+        )
+        mw_trace = []
+        query_events = []
+        error_events = []
+        try:
+            with create_an5_adapter("sqlite::memory:") as db:
+                db.execute_raw("CREATE TABLE py_mw (id TEXT PRIMARY KEY, label TEXT NOT NULL UNIQUE, score INTEGER NOT NULL)")
+                db.on("query", query_events.append)
+                db.on("error", error_events.append)
+
+                def _mw1(params):
+                    mw_trace.append(f"mw1:{params['model'] or 'raw'}.{params['action']}")
+                    if params["model"] == "PyMw" and params["action"] == "create":
+                        data = dict(params["args"]["data"])
+                        data["score"] = int(data["score"]) + 10
+                        params["args"]["data"] = data
+                    if params["model"] == "PyMw" and params["action"] == "find_many" and (params["args"].get("where") or {}).get("short_circuit"):
+                        return [{"id": "cached", "label": "mw", "score": 99}]
+                    return params["run"](params["args"])
+
+                def _mw2(params):
+                    mw_trace.append(f"mw2:{params['model'] or 'raw'}.{params['action']}")
+                    res = params["run"](params["args"])
+                    if params["model"] == "PyMw" and params["action"] == "find_first_or_throw" and isinstance(res, dict):
+                        res = dict(res)
+                        res["via_mw"] = True
+                    return res
+
+                db.use(_mw1).use(_mw2)
+
+                created = db.table("PyMw").create({"id": "p1", "label": "one", "score": 5})
+                self.assertEqual(created["score"], 15)
+                self.assertEqual(mw_trace, ["mw1:PyMw.create", "mw2:PyMw.create"])
+
+                mw_trace.clear()
+                upserted = db.table("PyMw").upsert(
+                    where={"id": "p1"},
+                    create={"id": "p1", "label": "one", "score": 1},
+                    update={"score": 25},
+                )
+                self.assertEqual(upserted["score"], 25)
+                self.assertEqual(mw_trace, ["mw1:PyMw.upsert", "mw2:PyMw.upsert"])
+
+                mw_trace.clear()
+                found = db.table("PyMw").find_first_or_throw(where={"id": "p1"})
+                self.assertTrue(found.get("via_mw"))
+                self.assertEqual(mw_trace, ["mw1:PyMw.find_first_or_throw", "mw2:PyMw.find_first_or_throw"])
+
+                mw_trace.clear()
+                q_count_before = len(query_events)
+                cached = db.table("PyMw").find_many(where={"short_circuit": True})
+                self.assertEqual(cached, [{"id": "cached", "label": "mw", "score": 99}])
+                self.assertEqual(len(query_events), q_count_before)
+                self.assertEqual(mw_trace, ["mw1:PyMw.find_many"])
+
+                mw_trace.clear()
+                db.execute_raw("UPDATE py_mw SET score = score + 1 WHERE id = ?", "p1")
+                self.assertEqual(mw_trace, ["mw1:raw.execute_raw", "mw2:raw.execute_raw"])
+                self.assertTrue(any(evt["dialect"] == "sqlite" and evt["duration"] >= 0 for evt in query_events))
+
+                with self.assertRaises(An5DatabaseError) as dup_ctx:
+                    db.table("PyMw").create({"id": "p2", "label": "one", "score": 1})
+                self.assertEqual(dup_ctx.exception.code, "P2002")
+                self.assertEqual(len(error_events), 1)
+                self.assertEqual(error_events[0]["error"].code, "P2002")
+
+                db.off("query", query_events.append)
+                before_off = len(query_events)
+                db.table("PyMw").count()
+                self.assertEqual(len(query_events), before_off)
+        finally:
+            set_adapter_metadata({})
+
 
 if __name__ == "__main__":
     unittest.main()

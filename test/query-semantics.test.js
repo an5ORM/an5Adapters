@@ -2186,3 +2186,121 @@ nodeTest('normalizeDatabaseError maps PG/MySQL/MSSQL/SQLite constraint errors to
     await sqliteDb.$disconnect();
   }
 });
+
+nodeTest('An5Adapter.$use middlewares and $on(query/error) events run non-reentrantly across CRUD, transactions, views, and raw SQL', async () => {
+  const { An5Adapter, An5DatabaseError, setAdapterMetadata } = require('../dist/index.js');
+  const db = new An5Adapter({ connectionString: 'sqlite::memory:' });
+  setAdapterMetadata({
+    modelToTable: { MwItem: 'mw_items', MwView: 'mw_view' },
+    modelFields: {
+      MwItem: { id: { ts: 'string', isId: true }, label: { ts: 'string' }, score: { ts: 'number' } },
+      MwView: { id: { ts: 'string', isId: true }, label: { ts: 'string' } },
+    },
+  });
+
+  const mwTrace = [];
+  const queryEvents = [];
+  const errorEvents = [];
+
+  try {
+    await db.$executeRaw('CREATE TABLE mw_items (id TEXT PRIMARY KEY, label TEXT NOT NULL UNIQUE, score INTEGER NOT NULL)');
+    await db.$executeRaw('CREATE VIEW mw_view AS SELECT id, label FROM mw_items');
+
+    const onQuery = (evt) => queryEvents.push(evt);
+    const onError = (evt) => errorEvents.push(evt);
+    db.$on('query', onQuery);
+    db.$on('error', onError);
+    db.$on('query', () => { throw new Error('listener errors must not break queries'); });
+
+    db.$use(async (params) => {
+      mwTrace.push(`mw1:${params.model ?? 'raw'}.${params.action}`);
+      if (params.model === 'MwItem' && params.action === 'create' && params.args?.data) {
+        return params.run({
+          ...params.args,
+          data: { ...params.args.data, score: Number(params.args.data.score ?? 0) + 10 },
+        });
+      }
+      if (params.model === 'MwItem' && params.action === 'findMany' && params.args?.where?.shortCircuit) {
+        return [{ id: 'cached', label: 'from_mw', score: 999 }];
+      }
+      return params.run(params.args);
+    });
+
+    db.$use(async (params) => {
+      mwTrace.push(`mw2:${params.model ?? 'raw'}.${params.action}`);
+      const res = await params.run(params.args);
+      if (params.model === 'MwItem' && params.action === 'findFirstOrThrow' && res) {
+        return { ...res, viaMiddleware: true };
+      }
+      return res;
+    });
+
+    // create runs mw1 -> mw2 exactly once (internal findFirst does not re-trigger middleware)
+    const created = await db.table('MwItem').create({ data: { id: 'm1', label: 'alpha', score: 5 } });
+    assert.equal(created.score, 15);
+    assert.deepEqual(mwTrace, ['mw1:MwItem.create', 'mw2:MwItem.create']);
+
+    // upsert must trigger middleware once ('upsert'), not internal findFirst/update/create
+    mwTrace.length = 0;
+    const upserted = await db.table('MwItem').upsert({
+      where: { id: 'm1' },
+      create: { id: 'm1', label: 'alpha', score: 1 },
+      update: { score: 25 },
+    });
+    assert.equal(upserted.score, 25);
+    assert.deepEqual(mwTrace, ['mw1:MwItem.upsert', 'mw2:MwItem.upsert']);
+
+    // findFirstOrThrow transforms result via mw2 once
+    mwTrace.length = 0;
+    const fetched = await db.table('MwItem').findFirstOrThrow({ where: { id: 'm1' } });
+    assert.equal(fetched.viaMiddleware, true);
+    assert.deepEqual(mwTrace, ['mw1:MwItem.findFirstOrThrow', 'mw2:MwItem.findFirstOrThrow']);
+
+    // Short-circuit skips DB query completely
+    mwTrace.length = 0;
+    const qCountBefore = queryEvents.length;
+    const cached = await db.table('MwItem').findMany({ where: { shortCircuit: true } });
+    assert.deepEqual(cached, [{ id: 'cached', label: 'from_mw', score: 999 }]);
+    assert.equal(queryEvents.length, qCountBefore);
+    assert.deepEqual(mwTrace, ['mw1:MwItem.findMany']);
+
+    // ViewClient and $transaction / nested savepoint inherit parent $use and $on listeners
+    mwTrace.length = 0;
+    const viewRows = await db.view('MwView').findMany({ orderBy: { id: 'asc' } });
+    assert.equal(viewRows.length, 1);
+    assert.deepEqual(mwTrace, ['mw1:MwView.findMany', 'mw2:MwView.findMany']);
+
+    mwTrace.length = 0;
+    await db.$transaction(async (tx) => {
+      await tx.$transaction(async (innerTx) => {
+        await innerTx.table('MwItem').create({ data: { id: 'm2', label: 'beta', score: 2 } });
+      });
+      await tx.$executeRaw('UPDATE mw_items SET score = score + 1 WHERE id = ?', 'm2');
+    });
+    assert.deepEqual(mwTrace, [
+      'mw1:MwItem.create',
+      'mw2:MwItem.create',
+      'mw1:raw.executeRaw',
+      'mw2:raw.executeRaw',
+    ]);
+    assert.ok(queryEvents.some((e) => e.dialect === 'sqlite' && typeof e.duration === 'number' && e.query.includes('mw_items')));
+
+    // Normalized error events fire cleanly on constraint failures
+    await assert.rejects(
+      () => db.table('MwItem').create({ data: { id: 'm3', label: 'alpha', score: 1 } }),
+      (err) => err instanceof An5DatabaseError && err.code === 'P2002',
+    );
+    assert.equal(errorEvents.length, 1);
+    assert.ok(errorEvents[0].error instanceof An5DatabaseError);
+    assert.equal(errorEvents[0].error.code, 'P2002');
+
+    // $off detaches listener
+    db.$off('query', onQuery);
+    const afterOff = queryEvents.length;
+    await db.table('MwItem').count();
+    assert.equal(queryEvents.length, afterOff);
+  } finally {
+    setAdapterMetadata({});
+    await db.$disconnect();
+  }
+});

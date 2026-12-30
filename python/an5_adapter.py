@@ -1,5 +1,6 @@
 """Standalone Python runtime adapter for AN5 ORM."""
 
+from datetime import datetime, timezone
 import threading
 import time
 from typing import Dict, List, Optional, Any
@@ -18,6 +19,7 @@ try:
         prepare_raw_query,
         set_adapter_metadata,
     )
+    from .base.sql import run_middleware_chain
     from .base.vectors import decode_vector, encode_vector, vector_distance
     from .base.vector_providers import (
         VectorProviderError,
@@ -48,6 +50,7 @@ except ImportError:
         prepare_raw_query,
         set_adapter_metadata,
     )
+    from base.sql import run_middleware_chain
     from base.vectors import decode_vector, encode_vector, vector_distance
     from base.vector_providers import (
         VectorProviderError,
@@ -114,6 +117,38 @@ class An5Adapter:
         # Long-lived connection for in-memory databases, because `:memory:` is
         # gone as soon as every connection is closed.
         self._conn = None
+        self._listeners: Dict[str, List[Any]] = {}
+        self._middlewares: List[Any] = []
+
+    def on(self, event: str, callback) -> "An5Adapter":
+        listeners = self.__dict__.get("_listeners")
+        if listeners is None:
+            listeners = {}
+            self._listeners = listeners
+        listeners.setdefault(event, []).append(callback)
+        return self
+
+    def off(self, event: str, callback) -> "An5Adapter":
+        listeners = self.__dict__.get("_listeners")
+        if listeners and event in listeners:
+            listeners[event] = [cb for cb in listeners[event] if cb != callback]
+        return self
+
+    def emit(self, event: str, *args) -> None:
+        listeners = self.__dict__.get("_listeners") or {}
+        for cb in list(listeners.get(event, ())):
+            try:
+                cb(*args)
+            except Exception:
+                pass
+
+    def use(self, middleware) -> "An5Adapter":
+        middlewares = self.__dict__.get("_middlewares")
+        if middlewares is None:
+            middlewares = []
+            self._middlewares = middlewares
+        middlewares.append(middleware)
+        return self
 
     def vector_store(self) -> Optional[VectorStoreProvider]:
         """Returns the configured external vector store provider, if any."""
@@ -301,16 +336,45 @@ class An5Adapter:
         return []
 
     def _run_cursor(self, query: str, params: Optional[List], reader):
+        listeners = self.__dict__.get("_listeners") or {}
+        track_query = bool(listeners.get("query"))
+        track_error = bool(listeners.get("error"))
+        started_at = time.monotonic() if (track_query or track_error) else 0.0
         conn, owned, pool = self._acquire_connection()
         cursor = None
         broken = False
         try:
             cursor = conn.cursor()
             cursor.execute(query, params or [])
-            return reader(cursor)
+            result = reader(cursor)
+            if track_query:
+                self.emit(
+                    "query",
+                    {
+                        "timestamp": datetime.now(timezone.utc),
+                        "query": query,
+                        "params": params or [],
+                        "duration": (time.monotonic() - started_at) * 1000.0,
+                        "dialect": self._dialect,
+                    },
+                )
+            return result
         except Exception as exc:
             broken = bool(getattr(conn, "closed", 0)) or _is_connection_error(exc)
             normalized = normalize_database_error(exc, self._dialect)
+            if track_error:
+                self.emit(
+                    "error",
+                    {
+                        "timestamp": datetime.now(timezone.utc),
+                        "query": query,
+                        "params": params or [],
+                        "duration": (time.monotonic() - started_at) * 1000.0,
+                        "dialect": self._dialect,
+                        "error": normalized,
+                        "message": str(normalized),
+                    },
+                )
             if normalized is not exc:
                 raise normalized from exc
             raise
@@ -332,12 +396,44 @@ class An5Adapter:
         return self._run_cursor(query, params, lambda cur: getattr(cur, "lastrowid", None))
 
     def query_raw(self, query: str, *values) -> List[Dict]:
-        prepared_sql, prepared_params = prepare_raw_query(query, list(values), self._dialect)
-        return self.exec(prepared_sql, prepared_params)
+        middlewares = self.__dict__.get("_middlewares") or []
+        if not middlewares:
+            prepared_sql, prepared_params = prepare_raw_query(query, list(values), self._dialect)
+            return self.exec(prepared_sql, prepared_params)
+
+        def _exec_raw(next_args):
+            q = next_args.get("query", query)
+            vals = list(next_args.get("values", values))
+            prepared_sql, prepared_params = prepare_raw_query(q, vals, self._dialect)
+            return self.exec(prepared_sql, prepared_params)
+
+        return run_middleware_chain(
+            middlewares,
+            None,
+            "query_raw",
+            {"query": query, "values": list(values)},
+            _exec_raw,
+        )
 
     def execute_raw(self, query: str, *values) -> int:
-        prepared_sql, prepared_params = prepare_raw_query(query, list(values), self._dialect)
-        return self.execute(prepared_sql, prepared_params)
+        middlewares = self.__dict__.get("_middlewares") or []
+        if not middlewares:
+            prepared_sql, prepared_params = prepare_raw_query(query, list(values), self._dialect)
+            return self.execute(prepared_sql, prepared_params)
+
+        def _exec_raw(next_args):
+            q = next_args.get("query", query)
+            vals = list(next_args.get("values", values))
+            prepared_sql, prepared_params = prepare_raw_query(q, vals, self._dialect)
+            return self.execute(prepared_sql, prepared_params)
+
+        return run_middleware_chain(
+            middlewares,
+            None,
+            "execute_raw",
+            {"query": query, "values": list(values)},
+            _exec_raw,
+        )
 
     def table(self, model_name: str) -> AdapterTableClient[Any]:
         return AdapterTableClient(self, model_name)

@@ -1,19 +1,22 @@
 from __future__ import annotations
 
 from dataclasses import fields as dc_fields, is_dataclass
+import functools
+import inspect
 import json
 import math
 import re
+import threading
 import uuid
 from typing import Any, Dict, Generic, List, Optional, Tuple, TypeVar
 try:
     from .base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, describe_relation_direction, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
-    from .base.sql import _normalize_dataclass_dict, _sanitize_param_name
+    from .base.sql import _normalize_dataclass_dict, _sanitize_param_name, run_middleware_chain
     from .base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from .base.vector_providers import VectorProviderError
 except ImportError:
     from base import DIALECT_MSSQL, DIALECT_MYSQL, DIALECT_POSTGRES, DIALECT_SQLITE, An5NotFoundError, get_fields_for_model, _build_having, _build_order_by, _parse_where, _quote, _quote_table, _resolve_table, describe_relation_direction, get_relations_for_model, normalize_cursor_pagination, normalize_distinct_fields, normalize_omit_fields, resolve_field_name, resolve_relation_key, resolve_relation_keys
-    from base.sql import _normalize_dataclass_dict, _sanitize_param_name
+    from base.sql import _normalize_dataclass_dict, _sanitize_param_name, run_middleware_chain
     from base.vectors import decode_vector, encode_vector, is_vector_field, needs_vector_encoding, normalize_max_distance, normalize_metric, run_sqlite_vector_search, vector_distance
     from base.vector_providers import VectorProviderError
 
@@ -683,6 +686,40 @@ def _encode_json_value(value: Any) -> Any:
     return json.dumps(value, default=_json_default)
 
 
+_MW_ACTIVE = threading.local()
+
+
+def _middleware_action(action: str):
+    """Wrap public AdapterTableClient methods with adapter middlewares without re-entry on internal cross-calls."""
+    def decorator(fn):
+        sig = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        def wrapper(self, *args, **kwargs):
+            adapter_dict = getattr(self._adapter, "__dict__", {})
+            middlewares = adapter_dict.get("_middlewares") or []
+            if not middlewares or getattr(_MW_ACTIVE, "active", False):
+                return fn(self, *args, **kwargs)
+
+            bound = sig.bind(self, *args, **kwargs)
+            bound.apply_defaults()
+            initial_args = {k: v for k, v in bound.arguments.items() if k != "self"}
+
+            def _terminal(final_args):
+                prev = getattr(_MW_ACTIVE, "active", False)
+                _MW_ACTIVE.active = True
+                try:
+                    return fn(self, **final_args)
+                finally:
+                    _MW_ACTIVE.active = prev
+
+            return run_middleware_chain(middlewares, self._model, action, initial_args, _terminal)
+
+        return wrapper
+
+    return decorator
+
+
 class AdapterTableClient(Generic[T]):
     """Typed table client.
 
@@ -864,6 +901,7 @@ class AdapterTableClient(Generic[T]):
             }
         return fields
 
+    @_middleware_action("find_many")
     def find_many(self, where=None, order_by=None, skip: int = 0, take: Optional[int] = None, select=None, include=None, distinct=None, omit=None, cursor=None) -> List[T]:
         if _is_find_args_dataclass(where):
             args = where
@@ -995,6 +1033,7 @@ class AdapterTableClient(Generic[T]):
             rows = [_omit_fields(r, omitted_cols) for r in rows]
         return rows
 
+    @_middleware_action("find_first")
     def find_first(self, where=None, order_by=None, select=None, include=None, distinct=None, omit=None, cursor=None, skip: int = 0) -> Optional[T]:
         if _is_find_args_dataclass(where):
             args = where
@@ -1016,21 +1055,25 @@ class AdapterTableClient(Generic[T]):
         rows = self.find_many(where=where, order_by=order_by, skip=skip, take=1, select=select, include=include, distinct=distinct, omit=omit, cursor=cursor)
         return rows[0] if rows else None
 
+    @_middleware_action("find_first_or_throw")
     def find_first_or_throw(self, where=None, order_by=None, select=None, include=None, distinct=None, omit=None, cursor=None, skip: int = 0) -> T:
         row = self.find_first(where=where, order_by=order_by, select=select, include=include, distinct=distinct, omit=omit, cursor=cursor, skip=skip)
         if row is None:
             raise An5NotFoundError(model_name=self._model)
         return row
 
+    @_middleware_action("find_unique")
     def find_unique(self, where: Any, select=None, include=None, omit=None) -> Optional[T]:
         return self.find_first(where=where, select=select, include=include, omit=omit)
 
+    @_middleware_action("find_unique_or_throw")
     def find_unique_or_throw(self, where: Any, select=None, include=None, omit=None) -> T:
         row = self.find_unique(where=where, select=select, include=include, omit=omit)
         if row is None:
             raise An5NotFoundError(model_name=self._model)
         return row
 
+    @_middleware_action("count")
     def count(self, where=None) -> int:
         params: Dict = {}
         where_sql = _parse_where(self._model, where, params, self._dialect)
@@ -1072,6 +1115,7 @@ class AdapterTableClient(Generic[T]):
         base = re.sub(r"\(.*\)$", "", raw_type.rstrip("?").strip()).strip()
         return base in _AUTO_STRING_ID_TYPES
 
+    @_middleware_action("create")
     def create(self, data: Any, include=None, select=None, omit=None) -> T:
         select = _resolve_select(self._model, select)
         omitted_cols = normalize_omit_fields(omit, self._model, select)
@@ -1432,6 +1476,7 @@ class AdapterTableClient(Generic[T]):
                 for del_item in _to_list(del_many):
                     child_client.delete_many(where=self._scope_relation_where(child_key, parent_val, del_item))
 
+    @_middleware_action("create_many")
     def create_many(self, data: Any, skip_duplicates: bool = False) -> Dict:
         if _is_create_many_args_dataclass(data):
             args = data
@@ -1504,6 +1549,7 @@ class AdapterTableClient(Generic[T]):
                         raise
         return {"count": count}
 
+    @_middleware_action("create_many_and_return")
     def create_many_and_return(
         self,
         data: Any,
@@ -1616,6 +1662,7 @@ class AdapterTableClient(Generic[T]):
 
         return self._finalize_rows(created_rows, select=select, include=include, omitted_cols=omitted_cols)
 
+    @_middleware_action("update")
     def update(self, where: Any, data: Any, include=None, select=None, omit=None) -> Optional[T]:
         select = _resolve_select(self._model, select)
         omitted_cols = normalize_omit_fields(omit, self._model, select)
@@ -1760,6 +1807,7 @@ class AdapterTableClient(Generic[T]):
             results.extend(self.find_many(where=where_chunk))
         return results
 
+    @_middleware_action("update_many")
     def update_many(self, where: Optional[Any] = None, data: Any = None) -> Dict:
         if _is_update_many_args_dataclass(where):
             args = where
@@ -1785,6 +1833,7 @@ class AdapterTableClient(Generic[T]):
         count = self._adapter.execute(query, all_values)
         return {"count": count}
 
+    @_middleware_action("update_many_and_return")
     def update_many_and_return(
         self,
         where: Optional[Any] = None,
@@ -1850,6 +1899,7 @@ class AdapterTableClient(Generic[T]):
         updated_rows = self._refetch_rows_after_update_many(existing_rows, raw_scalar_data)
         return self._finalize_rows(updated_rows, select=select, include=include, omitted_cols=omitted_cols)
 
+    @_middleware_action("delete")
     def delete(self, where: Dict, include=None, select=None, omit=None) -> Optional[T]:
         params: Dict = {}
         where_sql = _parse_where(self._model, where, params, self._dialect)
@@ -1860,6 +1910,7 @@ class AdapterTableClient(Generic[T]):
         self._adapter.execute(query, list(params.values()))
         return existing
 
+    @_middleware_action("delete_many")
     def delete_many(self, where: Optional[Dict] = None) -> Dict:
         params: Dict = {}
         where_sql = _parse_where(self._model, where, params, self._dialect)
@@ -1869,6 +1920,7 @@ class AdapterTableClient(Generic[T]):
         count = self._adapter.execute(query, list(params.values()))
         return {"count": count}
 
+    @_middleware_action("upsert")
     def upsert(self, where: Dict, create: Dict, update: Dict, include=None, select=None, omit=None) -> T:
         select = _resolve_select(self._model, select)
         normalize_omit_fields(omit, self._model, select)
@@ -1973,6 +2025,7 @@ class AdapterTableClient(Generic[T]):
             result[agg_key] = bucket
         return result
 
+    @_middleware_action("aggregate")
     def aggregate(self, where=None, _count=None, _sum=None, _avg=None, _min=None, _max=None) -> Dict:
         _count = self._resolve_agg_fields(_count, allow_all=True) if isinstance(_count, (str, list, dict)) else _count
         _sum = self._resolve_agg_fields(_sum)
@@ -2008,6 +2061,7 @@ class AdapterTableClient(Generic[T]):
             _max=_max,
         )
 
+    @_middleware_action("group_by")
     def group_by(self, by, where=None, order_by=None, skip: int = 0, take: Optional[int] = None,
                  _count=None, _sum=None, _avg=None, _min=None, _max=None, having=None) -> List[Dict]:
         if _is_group_by_args_dataclass(by):
@@ -2107,6 +2161,7 @@ class AdapterTableClient(Generic[T]):
             reshaped.append(item)
         return reshaped
 
+    @_middleware_action("index_vectors")
     def index_vectors(
         self,
         vector_field: str = "embedding",
@@ -2157,6 +2212,7 @@ class AdapterTableClient(Generic[T]):
                 indexed += int(res.get("count", len(vectors)))
         return {"indexed": indexed}
 
+    @_middleware_action("vector_search")
     def vector_search(
         self,
         vector: Optional[List[float]] = None,

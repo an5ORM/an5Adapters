@@ -75,6 +75,10 @@ export type {
 } from './vector';
 export type {
   An5AdapterConfig,
+  An5Middleware,
+  An5MiddlewareParams,
+  An5QueryEvent,
+  An5ErrorEvent,
   AdapterMetadata,
   Dialect,
 } from './an5Adapter';

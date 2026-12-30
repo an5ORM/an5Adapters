@@ -1067,3 +1067,33 @@ def normalize_transaction_options(
 
     return canonical_level, sql_level, timeout_sec, timeout_ms
 
+
+def run_middleware_chain(
+    middlewares: List[Any],
+    model: Optional[str],
+    action: str,
+    initial_args: Any,
+    terminal,
+) -> Any:
+    """Execute registered adapter middlewares in order with non-reentrant terminal dispatch."""
+    if not middlewares:
+        return terminal(initial_args)
+    state = {"idx": 0}
+    sentinel = object()
+
+    def _step(current_args: Any) -> Any:
+        if state["idx"] >= len(middlewares):
+            return terminal(current_args)
+        mw = middlewares[state["idx"]]
+        state["idx"] += 1
+        return mw(
+            {
+                "model": model,
+                "action": action,
+                "args": current_args,
+                "run": lambda next_args=sentinel: _step(current_args if next_args is sentinel else next_args),
+            }
+        )
+
+    return _step(initial_args)
+
