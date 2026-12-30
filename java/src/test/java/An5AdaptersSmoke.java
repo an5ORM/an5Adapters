@@ -2011,6 +2011,36 @@ public final class An5AdaptersSmoke {
               "GrpOrder");
       equals("Postgres insensitive ILIKE SQL", true, pgInsensitive.sql.contains("ILIKE"));
 
+      Map<String, Object> pgEscParams = new LinkedHashMap<String, Object>();
+      SqlBuilder.Where pgEsc =
+          SqlBuilder.parseWhere(
+              map("code", map("contains", "100%_!x", "mode", "insensitive")),
+              Dialect.POSTGRES,
+              pgEscParams,
+              "");
+      equals("Postgres LIKE escape SQL", "\"code\" ILIKE ? ESCAPE '!'", pgEsc.sql);
+      equals("Postgres LIKE escape param", "%100!%!_!!x%", pgEscParams.values().iterator().next());
+
+      Map<String, Object> mssqlEscParams = new LinkedHashMap<String, Object>();
+      SqlBuilder.Where mssqlEsc =
+          SqlBuilder.parseWhere(
+              map("code", map("startsWith", "[a_b]%")),
+              Dialect.MSSQL,
+              mssqlEscParams,
+              "");
+      equals("MSSQL LIKE escape SQL", "[code] LIKE ? ESCAPE '!'", mssqlEsc.sql);
+      equals("MSSQL LIKE escape param", "![a!_b]!%%", mssqlEscParams.values().iterator().next());
+
+      Map<String, Object> mysqlEscParams = new LinkedHashMap<String, Object>();
+      SqlBuilder.Where mysqlEsc =
+          SqlBuilder.parseWhere(
+              map("path", map("endsWith", "a\\b")),
+              Dialect.MYSQL,
+              mysqlEscParams,
+              "");
+      equals("MySQL LIKE escape SQL", "`path` LIKE ? ESCAPE '!'", mysqlEsc.sql);
+      equals("MySQL LIKE escape param", "%a\\b", mysqlEscParams.values().iterator().next());
+
       Map<String, Object> agg =
           grp.aggregate(
               new An5Aggregate()

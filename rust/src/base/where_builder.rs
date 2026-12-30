@@ -448,18 +448,35 @@ fn build_where_rec(
     Ok(conditions.join(" AND "))
 }
 
+fn escape_like_pattern(raw: &str, dialect: Dialect) -> (String, bool) {
+    let needs_escape = raw.contains('%')
+        || raw.contains('_')
+        || (dialect == Dialect::Mssql && raw.contains('['))
+        || (dialect == Dialect::Mysql && raw.contains('\\'));
+    if !needs_escape {
+        return (raw.to_string(), false);
+    }
+    let mut escaped = raw.replace('!', "!!").replace('%', "!%").replace('_', "!_");
+    if dialect == Dialect::Mssql {
+        escaped = escaped.replace('[', "![");
+    }
+    (escaped, true)
+}
+
 fn format_pattern_condition(
     expr: &str,
     placeholder: &str,
     dialect: Dialect,
     insensitive: bool,
+    has_escape: bool,
 ) -> String {
+    let escape_clause = if has_escape { " ESCAPE '!'" } else { "" };
     if !insensitive {
-        format!("{} LIKE {}", expr, placeholder)
+        format!("{} LIKE {}{}", expr, placeholder, escape_clause)
     } else if dialect == Dialect::Postgres {
-        format!("{} ILIKE {}", expr, placeholder)
+        format!("{} ILIKE {}{}", expr, placeholder, escape_clause)
     } else {
-        format!("LOWER({}) LIKE LOWER({})", expr, placeholder)
+        format!("LOWER({}) LIKE LOWER({}){}", expr, placeholder, escape_clause)
     }
 }
 
@@ -572,13 +589,20 @@ fn build_expr_conditions_with_mode(
                 let s = val.as_str().ok_or_else(|| {
                     format!("'{}' operator on '{}' requires a string value", op, label)
                 })?;
+                let (escaped, has_escape) = escape_like_pattern(s, dialect);
                 let wrapped = match op.as_str() {
-                    "startsWith" => format!("{}%", s),
-                    "endsWith" => format!("%{}", s),
-                    _ => format!("%{}%", s),
+                    "startsWith" => format!("{}%", escaped),
+                    "endsWith" => format!("%{}", escaped),
+                    _ => format!("%{}%", escaped),
                 };
                 let phs = push_arg(args, Value::String(wrapped), ph);
-                parts.push(format_pattern_condition(expr, &phs, dialect, insensitive));
+                parts.push(format_pattern_condition(
+                    expr,
+                    &phs,
+                    dialect,
+                    insensitive,
+                    has_escape,
+                ));
             }
             "gte" | "lte" | "gt" | "lt" => {
                 if val.is_null() || val.is_array() || val.is_object() {
@@ -1196,5 +1220,51 @@ mod tests {
         .unwrap();
         assert_eq!(w_not_null.clause, "\"tag\" IS NOT NULL");
         assert!(w_not_null.args.is_empty());
+    }
+
+    #[test]
+    fn like_filters_escape_wildcards_per_dialect() {
+        let ph = |n: usize| format!("${}", n);
+        let pg = try_build_where_with_model(
+            &json!({ "code": { "contains": "100%_!x", "mode": "insensitive" } }),
+            "",
+            Dialect::Postgres,
+            &ph,
+        )
+        .unwrap();
+        assert_eq!(pg.clause, "\"code\" ILIKE $1 ESCAPE '!'");
+        assert_eq!(pg.args, vec![json!("%100!%!_!!x%")]);
+
+        let mssql_ph = |n: usize| format!("@p{}", n);
+        let mssql = try_build_where_with_model(
+            &json!({ "code": { "startsWith": "[a_b]%" } }),
+            "",
+            Dialect::Mssql,
+            &mssql_ph,
+        )
+        .unwrap();
+        assert_eq!(mssql.clause, "[code] LIKE @p1 ESCAPE '!'");
+        assert_eq!(mssql.args, vec![json!("![a!_b]!%%")]);
+
+        let q_ph = |_: usize| "?".to_string();
+        let mysql = try_build_where_with_model(
+            &json!({ "path": { "endsWith": "a\\b" } }),
+            "",
+            Dialect::Mysql,
+            &q_ph,
+        )
+        .unwrap();
+        assert_eq!(mysql.clause, "`path` LIKE ? ESCAPE '!'");
+        assert_eq!(mysql.args, vec![json!("%a\\b")]);
+
+        let plain = try_build_where_with_model(
+            &json!({ "code": { "contains": "plain" } }),
+            "",
+            Dialect::Sqlite,
+            &q_ph,
+        )
+        .unwrap();
+        assert_eq!(plain.clause, "\"code\" LIKE ?");
+        assert_eq!(plain.args, vec![json!("%plain%")]);
     }
 }

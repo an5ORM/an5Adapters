@@ -695,16 +695,18 @@ public enum SQLBuilder {
                 guard let text = operand as? String else {
                     throw An5Error.invalidQuery("'\(op)' operator for field '\(label)' requires a string value")
                 }
-                let pattern = op == "contains" ? "%\(text)%" : (op == "startsWith" ? "\(text)%" : "%\(text)")
+                let (escaped, hasEscape) = escapeLikePattern(text, dialect: dialect)
+                let pattern = op == "contains" ? "%\(escaped)%" : (op == "startsWith" ? "\(escaped)%" : "%\(escaped)")
+                let escapeClause = hasEscape ? " ESCAPE '!'" : ""
                 parameters.append(.text(pattern))
                 if insensitive {
                     if dialect == .postgres {
-                        conditions.append("\(expr) ILIKE \(placeholder)")
+                        conditions.append("\(expr) ILIKE \(placeholder)\(escapeClause)")
                     } else {
-                        conditions.append("LOWER(\(expr)) LIKE LOWER(\(placeholder))")
+                        conditions.append("LOWER(\(expr)) LIKE LOWER(\(placeholder))\(escapeClause)")
                     }
                 } else {
-                    conditions.append("\(expr) LIKE \(placeholder)")
+                    conditions.append("\(expr) LIKE \(placeholder)\(escapeClause)")
                 }
             case "gte", "lte", "gt", "lt":
                 if isNullValue(operand) || asFilterMap(operand) != nil || isNonScalarCollection(operand) {
@@ -942,5 +944,21 @@ public enum SQLBuilder {
 
     private static func isRelationOperatorValue(_ value: Where) -> Bool {
         value.keys.contains { relationManyKeys.contains($0) || relationOneKeys.contains($0) }
+    }
+
+    private static func escapeLikePattern(_ raw: String, dialect: Dialect) -> (String, Bool) {
+        let needsEscape =
+            raw.contains("%")
+            || raw.contains("_")
+            || (dialect == .mssql && raw.contains("["))
+        guard needsEscape else { return (raw, false) }
+        var escaped = raw
+            .replacingOccurrences(of: "!", with: "!!")
+            .replacingOccurrences(of: "%", with: "!%")
+            .replacingOccurrences(of: "_", with: "!_")
+        if dialect == .mssql {
+            escaped = escaped.replacingOccurrences(of: "[", with: "![")
+        }
+        return (escaped, true)
     }
 }

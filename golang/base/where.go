@@ -11,6 +11,25 @@ import (
 // operatorKeys are the supported comparison operators inside a filter object.
 var operatorKeys = []string{"equals", "in", "notIn", "contains", "startsWith", "endsWith", "not", "gte", "lte", "gt", "lt", "mode"}
 
+// escapeLikePattern escapes LIKE wildcards using '!' so literal '%', '_',
+// and dialect-specific special characters match verbatim.
+func escapeLikePattern(raw string, dialect Dialect) (string, bool) {
+	needsEscape := strings.Contains(raw, "%") ||
+		strings.Contains(raw, "_") ||
+		(dialect == DialectMssql && strings.Contains(raw, "[")) ||
+		(dialect == DialectMysql && strings.Contains(raw, "\\"))
+	if !needsEscape {
+		return raw, false
+	}
+	escaped := strings.ReplaceAll(raw, "!", "!!")
+	escaped = strings.ReplaceAll(escaped, "%", "!%")
+	escaped = strings.ReplaceAll(escaped, "_", "!_")
+	if dialect == DialectMssql {
+		escaped = strings.ReplaceAll(escaped, "[", "![")
+	}
+	return escaped, true
+}
+
 var relationOperatorKeys = map[string]bool{
 	"some":   true,
 	"none":   true,
@@ -339,7 +358,7 @@ func buildWhereRecWithModel(where map[string]interface{}, modelName string, dial
 		}
 
 		col := colPrefix + QuoteIdentifier(key, dialect)
-		fieldConds, err := buildExprConditions(col, key, value, args, ph)
+		fieldConds, err := buildExprConditions(col, key, value, args, ph, dialect)
 		if err != nil {
 			return "", err
 		}
@@ -422,7 +441,7 @@ func tryBuildHavingRec(having map[string]interface{}, bySet map[string]bool, mod
 					}
 					expr = fmt.Sprintf("%s(%s)", sqlFn, QuoteIdentifier(field, dialect))
 				}
-				conds, err := buildExprConditions(expr, key+"."+field, filterVal, args, ph)
+				conds, err := buildExprConditions(expr, key+"."+field, filterVal, args, ph, dialect)
 				if err != nil {
 					return "", err
 				}
@@ -441,7 +460,7 @@ func tryBuildHavingRec(having map[string]interface{}, bySet map[string]bool, mod
 		if len(bySet) > 0 && !bySet[strings.ToLower(key)] && !bySet[ToSnakeCase(key)] {
 			return "", fmt.Errorf("field '%s' in having must be included in groupBy 'by' fields or wrapped in an aggregate (_count, _sum, _avg, _min, _max)", key)
 		}
-		conds, err := buildExprConditions(QuoteIdentifier(key, dialect), key, value, args, ph)
+		conds, err := buildExprConditions(QuoteIdentifier(key, dialect), key, value, args, ph, dialect)
 		if err != nil {
 			return "", err
 		}
@@ -462,11 +481,11 @@ func isNonByteCollection(v interface{}) bool {
 	return rt != nil && (rt.Kind() == reflect.Slice || rt.Kind() == reflect.Array)
 }
 
-func buildExprConditions(expr string, label string, value interface{}, args *[]interface{}, ph func(n int) string) ([]string, error) {
-	return buildExprConditionsWithMode(expr, label, value, args, ph, false)
+func buildExprConditions(expr string, label string, value interface{}, args *[]interface{}, ph func(n int) string, dialect Dialect) ([]string, error) {
+	return buildExprConditionsWithMode(expr, label, value, args, ph, dialect, false)
 }
 
-func buildExprConditionsWithMode(expr string, label string, value interface{}, args *[]interface{}, ph func(n int) string, inheritedInsensitive bool) ([]string, error) {
+func buildExprConditionsWithMode(expr string, label string, value interface{}, args *[]interface{}, ph func(n int) string, dialect Dialect, inheritedInsensitive bool) ([]string, error) {
 	if value == nil {
 		return []string{expr + " IS NULL"}, nil
 	}
@@ -512,7 +531,7 @@ func buildExprConditionsWithMode(expr string, label string, value interface{}, a
 			} else if isNonByteCollection(val) {
 				return nil, fmt.Errorf("'not' operator on field '%s' cannot be a slice; use 'notIn' instead", label)
 			} else if nested, ok := isPlainMap(val); ok {
-				nestedConds, err := buildExprConditionsWithMode(expr, label, nested, args, ph, insensitive)
+				nestedConds, err := buildExprConditionsWithMode(expr, label, nested, args, ph, dialect, insensitive)
 				if err != nil {
 					return nil, err
 				}
@@ -534,35 +553,29 @@ func buildExprConditionsWithMode(expr string, label string, value interface{}, a
 			} else {
 				parts = append(parts, fmt.Sprintf("%s = %s", expr, addArg(val)))
 			}
-		case "contains":
+		case "contains", "startsWith", "endsWith":
 			s, ok := val.(string)
 			if !ok {
-				return nil, fmt.Errorf("'contains' operator on field '%s' requires a string value", label)
+				return nil, fmt.Errorf("'%s' operator on field '%s' requires a string value", op, label)
+			}
+			escaped, hasEscape := escapeLikePattern(s, dialect)
+			var pattern string
+			switch op {
+			case "startsWith":
+				pattern = escaped + "%"
+			case "endsWith":
+				pattern = "%" + escaped
+			default:
+				pattern = "%" + escaped + "%"
+			}
+			escapeClause := ""
+			if hasEscape {
+				escapeClause = " ESCAPE '!'"
 			}
 			if insensitive {
-				parts = append(parts, fmt.Sprintf("LOWER(%s) LIKE LOWER(%s)", expr, addArg("%"+s+"%")))
+				parts = append(parts, fmt.Sprintf("LOWER(%s) LIKE LOWER(%s)%s", expr, addArg(pattern), escapeClause))
 			} else {
-				parts = append(parts, fmt.Sprintf("%s LIKE %s", expr, addArg("%"+s+"%")))
-			}
-		case "startsWith":
-			s, ok := val.(string)
-			if !ok {
-				return nil, fmt.Errorf("'startsWith' operator on field '%s' requires a string value", label)
-			}
-			if insensitive {
-				parts = append(parts, fmt.Sprintf("LOWER(%s) LIKE LOWER(%s)", expr, addArg(s+"%")))
-			} else {
-				parts = append(parts, fmt.Sprintf("%s LIKE %s", expr, addArg(s+"%")))
-			}
-		case "endsWith":
-			s, ok := val.(string)
-			if !ok {
-				return nil, fmt.Errorf("'endsWith' operator on field '%s' requires a string value", label)
-			}
-			if insensitive {
-				parts = append(parts, fmt.Sprintf("LOWER(%s) LIKE LOWER(%s)", expr, addArg("%"+s)))
-			} else {
-				parts = append(parts, fmt.Sprintf("%s LIKE %s", expr, addArg("%"+s)))
+				parts = append(parts, fmt.Sprintf("%s LIKE %s%s", expr, addArg(pattern), escapeClause))
 			}
 		case "gte", "lte", "gt", "lt":
 			if _, isM := isPlainMap(val); val == nil || isM || isNonByteCollection(val) {

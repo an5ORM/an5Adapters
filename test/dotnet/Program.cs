@@ -957,6 +957,40 @@ INSERT INTO grp_orders VALUES
         });
         Check("in [null] ids", string.Join(",", onlyNullRows.Select(r => r.Id)), "2,4");
 
+        // LIKE wildcard escaping per dialect
+        var pgLikeParams = new Dictionary<string, object>();
+        var pgLikeSql = SqlBuilder.ParseWhere(
+            new Dictionary<string, object>
+            {
+                { "code", new Dictionary<string, object> { { "contains", "100%_!x" }, { "mode", "insensitive" } } },
+            },
+            pgLikeParams,
+            Dialect.Postgres);
+        Check("postgres LIKE escape SQL", pgLikeSql.Contains("ESCAPE '!'", StringComparison.Ordinal), true);
+        Check("postgres LIKE escape param", pgLikeParams.Values.First(), "%100!%!_!!x%");
+
+        var mssqlLikeParams = new Dictionary<string, object>();
+        var mssqlLikeSql = SqlBuilder.ParseWhere(
+            new Dictionary<string, object>
+            {
+                { "code", new Dictionary<string, object> { { "startsWith", "[a_b]%" } } },
+            },
+            mssqlLikeParams,
+            Dialect.Mssql);
+        Check("mssql LIKE escape SQL", mssqlLikeSql.Contains("ESCAPE '!'", StringComparison.Ordinal), true);
+        Check("mssql LIKE escape param", mssqlLikeParams.Values.First(), "![a!_b]!%%");
+
+        var mysqlLikeParams = new Dictionary<string, object>();
+        var mysqlLikeSql = SqlBuilder.ParseWhere(
+            new Dictionary<string, object>
+            {
+                { "path", new Dictionary<string, object> { { "endsWith", @"a\b" } } },
+            },
+            mysqlLikeParams,
+            Dialect.Mysql);
+        Check("mysql LIKE escape SQL", mysqlLikeSql.Contains("ESCAPE '!'", StringComparison.Ordinal), true);
+        Check("mysql LIKE escape param", mysqlLikeParams.Values.First(), @"%a\b");
+
         // Aggregate with per-field _count and string min/max preservation
         var agg = grpTbl.Aggregate(new AggregateArgs
         {

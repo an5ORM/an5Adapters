@@ -703,21 +703,24 @@ public final class SqlBuilder {
               "'" + op + "' operator on '" + label + "' requires a string value");
         }
         String text = (String) operand;
+        boolean hasEscape = needsLikeEscape(text, dialect);
+        String escaped = hasEscape ? escapeLikePattern(text, dialect) : text;
         String pattern =
             "contains".equals(op)
-                ? "%" + text + "%"
-                : "startsWith".equals(op) ? text + "%" : "%" + text;
+                ? "%" + escaped + "%"
+                : "startsWith".equals(op) ? escaped + "%" : "%" + escaped;
         String suffix =
             "contains".equals(op) ? "_co" : "startsWith".equals(op) ? "_sw" : "_ew";
+        String escapeClause = hasEscape ? " ESCAPE '!'" : "";
         putParam(params, paramName + suffix, pattern);
         if (insensitive) {
           if (dialect == Dialect.POSTGRES) {
-            conditions.add(expr + " ILIKE " + placeholder);
+            conditions.add(expr + " ILIKE " + placeholder + escapeClause);
           } else {
-            conditions.add("LOWER(" + expr + ") LIKE LOWER(" + placeholder + ")");
+            conditions.add("LOWER(" + expr + ") LIKE LOWER(" + placeholder + ")" + escapeClause);
           }
         } else {
-          conditions.add(expr + " LIKE " + placeholder);
+          conditions.add(expr + " LIKE " + placeholder + escapeClause);
         }
       } else if ("gte".equals(op) || "lte".equals(op) || "gt".equals(op) || "lt".equals(op)) {
         if (operand == null || operand instanceof Map || isNonScalarCollection(operand)) {
@@ -1022,5 +1025,20 @@ public final class SqlBuilder {
       out.append(parts.get(i));
     }
     return out.toString();
+  }
+
+  private static boolean needsLikeEscape(String raw, Dialect dialect) {
+    return raw.indexOf('%') >= 0
+        || raw.indexOf('_') >= 0
+        || (dialect == Dialect.MSSQL && raw.indexOf('[') >= 0)
+        || (dialect == Dialect.MYSQL && raw.indexOf('\\') >= 0);
+  }
+
+  private static String escapeLikePattern(String raw, Dialect dialect) {
+    String escaped = raw.replace("!", "!!").replace("%", "!%").replace("_", "!_");
+    if (dialect == Dialect.MSSQL) {
+      escaped = escaped.replace("[", "![");
+    }
+    return escaped;
   }
 }

@@ -439,3 +439,36 @@ func TestInAndNotInNullMembershipSafety(t *testing.T) {
 		t.Fatalf("unexpected NOT IN [nil] SQL: %s %#v %v", clause, args, err)
 	}
 }
+
+func TestLikeWildcardEscaping(t *testing.T) {
+	pgPh := func(n int) string { return fmt.Sprintf("$%d", n) }
+	clause, args, err := TryBuildWhereWithModel(map[string]interface{}{
+		"code": map[string]interface{}{"contains": "100%_!x", "mode": "insensitive"},
+	}, "", DialectPostgres, pgPh)
+	if err != nil || clause != `LOWER("code") LIKE LOWER($1) ESCAPE '!'` || len(args) != 1 || args[0] != "%100!%!_!!x%" {
+		t.Fatalf("unexpected postgres LIKE escape: %s %#v %v", clause, args, err)
+	}
+
+	mssqlPh := func(n int) string { return fmt.Sprintf("@p%d", n) }
+	clause, args, err = TryBuildWhereWithModel(map[string]interface{}{
+		"code": map[string]interface{}{"startsWith": "[a_b]%"},
+	}, "", DialectMssql, mssqlPh)
+	if err != nil || clause != `[code] LIKE @p1 ESCAPE '!'` || len(args) != 1 || args[0] != "![a!_b]!%%" {
+		t.Fatalf("unexpected mssql LIKE escape: %s %#v %v", clause, args, err)
+	}
+
+	mysqlPh := func(_ int) string { return "?" }
+	clause, args, err = TryBuildWhereWithModel(map[string]interface{}{
+		"path": map[string]interface{}{"endsWith": `a\b`},
+	}, "", DialectMysql, mysqlPh)
+	if err != nil || clause != "`path` LIKE ? ESCAPE '!'" || len(args) != 1 || args[0] != `%a\b` {
+		t.Fatalf("unexpected mysql LIKE escape: %s %#v %v", clause, args, err)
+	}
+
+	clause, args, err = TryBuildWhereWithModel(map[string]interface{}{
+		"code": map[string]interface{}{"contains": "plain"},
+	}, "", DialectSqlite, mysqlPh)
+	if err != nil || clause != `"code" LIKE ?` || len(args) != 1 || args[0] != "%plain%" {
+		t.Fatalf("unexpected unescaped LIKE: %s %#v %v", clause, args, err)
+	}
+}

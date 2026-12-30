@@ -80,4 +80,27 @@ final class QuerySemanticsTests: XCTestCase {
         XCTAssertEqual(notNull.sql, #""tag" IS NOT NULL"#)
         XCTAssertTrue(notNull.parameters.isEmpty)
     }
+
+    func testLikeWildcardEscaping() throws {
+        let pg = try SQLBuilder.buildWhere(
+            ["code": ["contains": "100%_!x", "mode": "insensitive"]],
+            dialect: .postgres
+        )
+        XCTAssertEqual(pg.sql, #""code" ILIKE ? ESCAPE '!'"#)
+        XCTAssertEqual(pg.parameters.compactMap { if case .text(let s) = $0 { return s }; return nil }, ["%100!%!_!!x%"])
+
+        let mssql = try SQLBuilder.buildWhere(
+            ["code": ["startsWith": "[a_b]%"]],
+            dialect: .mssql
+        )
+        XCTAssertEqual(mssql.sql, "[code] LIKE ? ESCAPE '!'")
+        XCTAssertEqual(mssql.parameters.compactMap { if case .text(let s) = $0 { return s }; return nil }, ["![a!_b]!%%"])
+
+        let plain = try SQLBuilder.buildWhere(
+            ["code": ["endsWith": "plain"]],
+            dialect: .sqlite
+        )
+        XCTAssertEqual(plain.sql, #""code" LIKE ?"#)
+        XCTAssertEqual(plain.parameters.compactMap { if case .text(let s) = $0 { return s }; return nil }, ["%plain"])
+    }
 }

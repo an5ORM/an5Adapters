@@ -1078,29 +1078,23 @@ namespace An5Orm
                         }
                         break;
                     case "contains":
-                        if (!(opVal is string sContains))
-                            throw new ArgumentException($"'contains' operator on field '{label}' requires a string value.");
-                        parameters[baseName + "_co"] = "%" + sContains + "%";
-                        conditions.Add(insensitive
-                            ? $"LOWER({expr}) LIKE LOWER({Placeholder(baseName + "_co")})"
-                            : $"{expr} LIKE {Placeholder(baseName + "_co")}");
-                        break;
                     case "startsWith":
-                        if (!(opVal is string sStarts))
-                            throw new ArgumentException($"'startsWith' operator on field '{label}' requires a string value.");
-                        parameters[baseName + "_sw"] = sStarts + "%";
-                        conditions.Add(insensitive
-                            ? $"LOWER({expr}) LIKE LOWER({Placeholder(baseName + "_sw")})"
-                            : $"{expr} LIKE {Placeholder(baseName + "_sw")}");
-                        break;
                     case "endsWith":
-                        if (!(opVal is string sEnds))
-                            throw new ArgumentException($"'endsWith' operator on field '{label}' requires a string value.");
-                        parameters[baseName + "_ew"] = "%" + sEnds;
+                    {
+                        if (!(opVal is string sPattern))
+                            throw new ArgumentException($"'{op}' operator on field '{label}' requires a string value.");
+                        var (escaped, hasEscape) = EscapeLikePattern(sPattern, dialect);
+                        var pattern = op == "contains"
+                            ? "%" + escaped + "%"
+                            : op == "startsWith" ? escaped + "%" : "%" + escaped;
+                        var suffix = op == "contains" ? "_co" : op == "startsWith" ? "_sw" : "_ew";
+                        var escapeClause = hasEscape ? " ESCAPE '!'" : string.Empty;
+                        parameters[baseName + suffix] = pattern;
                         conditions.Add(insensitive
-                            ? $"LOWER({expr}) LIKE LOWER({Placeholder(baseName + "_ew")})"
-                            : $"{expr} LIKE {Placeholder(baseName + "_ew")}");
+                            ? $"LOWER({expr}) LIKE LOWER({Placeholder(baseName + suffix)}){escapeClause}"
+                            : $"{expr} LIKE {Placeholder(baseName + suffix)}{escapeClause}");
                         break;
+                    }
                     case "gte":
                     case "lte":
                     case "gt":
@@ -1332,6 +1326,21 @@ namespace An5Orm
                 conditions.AddRange(BuildFieldConditions(col, key, value, parameters, dialect, prefix, modelName, selfRef, colPrefix));
             }
             return string.Join(" AND ", conditions);
+        }
+
+        private static (string Value, bool Escaped) EscapeLikePattern(string raw, Dialect dialect)
+        {
+            var needsEscape =
+                raw.Contains('%')
+                || raw.Contains('_')
+                || (dialect == Dialect.Mssql && raw.Contains('['))
+                || (dialect == Dialect.Mysql && raw.Contains('\\'));
+            if (!needsEscape)
+                return (raw, false);
+            var escaped = raw.Replace("!", "!!").Replace("%", "!%").Replace("_", "!_");
+            if (dialect == Dialect.Mssql)
+                escaped = escaped.Replace("[", "![");
+            return (escaped, true);
         }
     }
 }
