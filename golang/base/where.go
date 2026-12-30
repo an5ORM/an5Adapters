@@ -748,11 +748,38 @@ func BuildOrderBy(orderBy interface{}, dialect Dialect) string {
 	var parts []string
 	for _, entry := range entries {
 		for _, key := range sortedKeys(entry) {
-			parts = append(parts, fmt.Sprintf("%s %s", QuoteIdentifier(key, dialect), normalizeSortDirection(entry[key])))
+			parts = append(parts, formatOrderByExpr(QuoteIdentifier(key, dialect), entry[key], dialect))
 		}
 	}
 	if len(parts) == 0 {
 		return ""
 	}
 	return "ORDER BY " + strings.Join(parts, ", ")
+}
+
+func formatOrderByExpr(expr string, rawSpec interface{}, dialect Dialect) string {
+	dir := normalizeSortDirection(rawSpec)
+	nulls := ""
+	if m, ok := rawSpec.(map[string]interface{}); ok {
+		dir = normalizeSortDirection(m["sort"])
+		if rawNulls, ok := m["nulls"].(string); ok {
+			switch strings.ToUpper(strings.TrimSpace(rawNulls)) {
+			case "FIRST":
+				nulls = "FIRST"
+			case "LAST":
+				nulls = "LAST"
+			}
+		}
+	}
+	if nulls == "" {
+		return fmt.Sprintf("%s %s", expr, dir)
+	}
+	if dialect == DialectPostgres || dialect == DialectSqlite {
+		return fmt.Sprintf("%s %s NULLS %s", expr, dir, nulls)
+	}
+	nullRank, nonNullRank := 1, 0
+	if nulls == "FIRST" {
+		nullRank, nonNullRank = 0, 1
+	}
+	return fmt.Sprintf("CASE WHEN %s IS NULL THEN %d ELSE %d END ASC, %s %s", expr, nullRank, nonNullRank, expr, dir)
 }

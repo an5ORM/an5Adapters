@@ -472,3 +472,24 @@ func TestLikeWildcardEscaping(t *testing.T) {
 		t.Fatalf("unexpected unescaped LIKE: %s %#v %v", clause, args, err)
 	}
 }
+
+func TestSortOrderInputNullsPlacement(t *testing.T) {
+	spec := map[string]interface{}{
+		"score": map[string]interface{}{"sort": "desc", "nulls": "last"},
+	}
+	if got := BuildOrderBy(spec, DialectPostgres); got != `ORDER BY "score" DESC NULLS LAST` {
+		t.Fatalf("unexpected postgres orderBy: %s", got)
+	}
+	if got := BuildOrderBy(spec, DialectSqlite); got != `ORDER BY "score" DESC NULLS LAST` {
+		t.Fatalf("unexpected sqlite orderBy: %s", got)
+	}
+	if got := BuildOrderBy(spec, DialectMssql); got != "ORDER BY CASE WHEN [score] IS NULL THEN 1 ELSE 0 END ASC, [score] DESC" {
+		t.Fatalf("unexpected mssql orderBy: %s", got)
+	}
+	firstSpec := map[string]interface{}{
+		"score": map[string]interface{}{"sort": "asc", "nulls": "first"},
+	}
+	if got := BuildOrderBy(firstSpec, DialectMysql); got != "ORDER BY CASE WHEN `score` IS NULL THEN 0 ELSE 1 END ASC, `score` ASC" {
+		t.Fatalf("unexpected mysql orderBy: %s", got)
+	}
+}

@@ -836,13 +836,38 @@ public final class SqlBuilder {
         continue;
       }
       for (Map.Entry<?, ?> field : ((Map<?, ?>) entry).entrySet()) {
-        String direction = field.getValue() == null ? "" : String.valueOf(field.getValue());
-        parts.add(
-            dialect.quoteIdentifier(String.valueOf(field.getKey()))
-                + ("DESC".equalsIgnoreCase(direction) ? " DESC" : " ASC"));
+        String expr = dialect.quoteIdentifier(String.valueOf(field.getKey()));
+        parts.add(formatOrderByExpr(expr, field.getValue(), dialect));
       }
     }
     return parts.isEmpty() ? "" : "ORDER BY " + join(parts, ", ");
+  }
+
+  private static String formatOrderByExpr(String expr, Object rawSpec, Dialect dialect) {
+    String direction = rawSpec == null ? "" : String.valueOf(rawSpec);
+    String nulls = null;
+    if (rawSpec instanceof Map) {
+      Map<?, ?> specMap = (Map<?, ?>) rawSpec;
+      Object sortVal = specMap.get("sort");
+      direction = sortVal == null ? "" : String.valueOf(sortVal);
+      Object rawNulls = specMap.get("nulls");
+      if (rawNulls instanceof String) {
+        String upper = ((String) rawNulls).trim().toUpperCase(Locale.ROOT);
+        if ("FIRST".equals(upper) || "LAST".equals(upper)) {
+          nulls = upper;
+        }
+      }
+    }
+    String dir = "DESC".equalsIgnoreCase(direction.trim()) ? "DESC" : "ASC";
+    if (nulls == null) {
+      return expr + " " + dir;
+    }
+    if (dialect == Dialect.POSTGRES || dialect == Dialect.SQLITE) {
+      return expr + " " + dir + " NULLS " + nulls;
+    }
+    int nullRank = "FIRST".equals(nulls) ? 0 : 1;
+    int nonNullRank = "FIRST".equals(nulls) ? 1 : 0;
+    return "CASE WHEN " + expr + " IS NULL THEN " + nullRank + " ELSE " + nonNullRank + " END ASC, " + expr + " " + dir;
   }
 
   /** Appends one {@code SET} assignment, expanding the arithmetic update operators. */

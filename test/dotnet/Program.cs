@@ -991,6 +991,20 @@ INSERT INTO grp_orders VALUES
         Check("mysql LIKE escape SQL", mysqlLikeSql.Contains("ESCAPE '!'", StringComparison.Ordinal), true);
         Check("mysql LIKE escape param", mysqlLikeParams.Values.First(), @"%a\b");
 
+        // SortOrderInput nulls placement per dialect
+        var nullsLast = new Dictionary<string, object>
+        {
+            { "score", new Dictionary<string, object> { { "sort", "desc" }, { "nulls", "last" } } },
+        };
+        Check("postgres orderBy nulls last", SqlBuilder.BuildOrderBy(nullsLast, Dialect.Postgres), "ORDER BY \"score\" DESC NULLS LAST");
+        Check("sqlite orderBy nulls last", SqlBuilder.BuildOrderBy(nullsLast, Dialect.Sqlite), "ORDER BY \"score\" DESC NULLS LAST");
+        Check("mssql orderBy nulls last", SqlBuilder.BuildOrderBy(nullsLast, Dialect.Mssql), "ORDER BY CASE WHEN [score] IS NULL THEN 1 ELSE 0 END ASC, [score] DESC");
+        var nullsFirst = new Dictionary<string, object>
+        {
+            { "score", new Dictionary<string, object> { { "sort", "asc" }, { "nulls", "first" } } },
+        };
+        Check("mysql orderBy nulls first", SqlBuilder.BuildOrderBy(nullsFirst, Dialect.Mysql), "ORDER BY CASE WHEN `score` IS NULL THEN 0 ELSE 1 END ASC, `score` ASC");
+
         // Aggregate with per-field _count and string min/max preservation
         var agg = grpTbl.Aggregate(new AggregateArgs
         {

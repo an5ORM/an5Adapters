@@ -103,4 +103,19 @@ final class QuerySemanticsTests: XCTestCase {
         XCTAssertEqual(plain.sql, #""code" LIKE ?"#)
         XCTAssertEqual(plain.parameters.compactMap { if case .text(let s) = $0 { return s }; return nil }, ["%plain"])
     }
+
+    func testSortOrderInputNullsPlacement() {
+        let nullsLast: [String: Any?] = ["score": ["sort": "desc", "nulls": "last"]]
+        XCTAssertEqual(SQLBuilder.orderBy(nullsLast, dialect: .postgres), #"ORDER BY "score" DESC NULLS LAST"#)
+        XCTAssertEqual(SQLBuilder.orderBy(nullsLast, dialect: .sqlite), #"ORDER BY "score" DESC NULLS LAST"#)
+        XCTAssertEqual(
+            SQLBuilder.orderBy(nullsLast, dialect: .mssql),
+            "ORDER BY CASE WHEN [score] IS NULL THEN 1 ELSE 0 END ASC, [score] DESC"
+        )
+        let nullsFirst: [String: Any?] = ["score": ["sort": "asc", "nulls": "first"]]
+        XCTAssertEqual(
+            SQLBuilder.orderBy(nullsFirst, dialect: .postgres),
+            #"ORDER BY "score" ASC NULLS FIRST"#
+        )
+    }
 }

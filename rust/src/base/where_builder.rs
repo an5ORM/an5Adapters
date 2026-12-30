@@ -863,10 +863,10 @@ pub fn build_order_by(order_by: &Value, dialect: Dialect) -> String {
         let mut keys: Vec<&String> = entry.keys().collect();
         keys.sort();
         for key in keys {
-            parts.push(format!(
-                "{} {}",
-                dialect.quote_identifier(key),
-                normalize_sort_direction(&entry[key])
+            parts.push(format_order_by_expr(
+                &dialect.quote_identifier(key),
+                &entry[key],
+                dialect,
             ));
         }
     }
@@ -875,6 +875,38 @@ pub fn build_order_by(order_by: &Value, dialect: Dialect) -> String {
         return String::new();
     }
     format!("ORDER BY {}", parts.join(", "))
+}
+
+fn format_order_by_expr(expr: &str, raw_spec: &Value, dialect: Dialect) -> String {
+    let mut dir = normalize_sort_direction(raw_spec);
+    let mut nulls: Option<&str> = None;
+    if let Some(m) = as_object(raw_spec) {
+        if let Some(sort_val) = m.get("sort") {
+            dir = normalize_sort_direction(sort_val);
+        } else {
+            dir = "ASC";
+        }
+        if let Some(raw_nulls) = m.get("nulls").and_then(|v| v.as_str()) {
+            match raw_nulls.trim().to_ascii_uppercase().as_str() {
+                "FIRST" => nulls = Some("FIRST"),
+                "LAST" => nulls = Some("LAST"),
+                _ => {}
+            }
+        }
+    }
+    match nulls {
+        None => format!("{} {}", expr, dir),
+        Some(n) if matches!(dialect, Dialect::Postgres | Dialect::Sqlite) => {
+            format!("{} {} NULLS {}", expr, dir, n)
+        }
+        Some(n) => {
+            let (null_rank, non_null_rank) = if n == "FIRST" { (0, 1) } else { (1, 0) };
+            format!(
+                "CASE WHEN {} IS NULL THEN {} ELSE {} END ASC, {} {}",
+                expr, null_rank, non_null_rank, expr, dir
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1266,5 +1298,27 @@ mod tests {
         .unwrap();
         assert_eq!(plain.clause, "\"code\" LIKE ?");
         assert_eq!(plain.args, vec![json!("%plain%")]);
+    }
+
+    #[test]
+    fn order_by_supports_sort_order_input_nulls_placement() {
+        let last = json!({ "score": { "sort": "desc", "nulls": "last" } });
+        assert_eq!(
+            build_order_by(&last, Dialect::Postgres),
+            "ORDER BY \"score\" DESC NULLS LAST"
+        );
+        assert_eq!(
+            build_order_by(&last, Dialect::Sqlite),
+            "ORDER BY \"score\" DESC NULLS LAST"
+        );
+        assert_eq!(
+            build_order_by(&last, Dialect::Mssql),
+            "ORDER BY CASE WHEN [score] IS NULL THEN 1 ELSE 0 END ASC, [score] DESC"
+        );
+        let first = json!({ "score": { "sort": "asc", "nulls": "first" } });
+        assert_eq!(
+            build_order_by(&first, Dialect::Mysql),
+            "ORDER BY CASE WHEN `score` IS NULL THEN 0 ELSE 1 END ASC, `score` ASC"
+        );
     }
 }

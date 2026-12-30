@@ -887,9 +887,32 @@ namespace An5Orm
             {
                 if (!(entry is Dictionary<string, object> map)) continue;
                 foreach (var kv in map)
-                    parts.Add($"{SqlQuote.QuoteName(kv.Key, dialect)} {NormalizeSortDirection(kv.Value)}");
+                    parts.Add(FormatOrderByExpr(SqlQuote.QuoteName(kv.Key, dialect), kv.Value, dialect));
             }
             return parts.Count > 0 ? "ORDER BY " + string.Join(", ", parts) : "";
+        }
+
+        private static string FormatOrderByExpr(string expr, object rawSpec, Dialect dialect)
+        {
+            var dir = NormalizeSortDirection(rawSpec);
+            string nulls = null;
+            if (rawSpec is Dictionary<string, object> specMap)
+            {
+                dir = specMap.TryGetValue("sort", out var sortVal) ? NormalizeSortDirection(sortVal) : "ASC";
+                if (specMap.TryGetValue("nulls", out var rawNulls) && rawNulls is string nullsStr)
+                {
+                    var upper = nullsStr.Trim().ToUpperInvariant();
+                    if (upper == "FIRST" || upper == "LAST")
+                        nulls = upper;
+                }
+            }
+            if (nulls == null)
+                return $"{expr} {dir}";
+            if (dialect == Dialect.Postgres || dialect == Dialect.Sqlite)
+                return $"{expr} {dir} NULLS {nulls}";
+            var nullRank = nulls == "FIRST" ? 0 : 1;
+            var nonNullRank = nulls == "FIRST" ? 1 : 0;
+            return $"CASE WHEN {expr} IS NULL THEN {nullRank} ELSE {nonNullRank} END ASC, {expr} {dir}";
         }
 
         private static string ParseRelationFilter(string modelName, string relKey, RelationDef relation, object rawValue, Dictionary<string, object> parameters, Dialect dialect, string prefix, string selfRef)

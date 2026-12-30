@@ -2041,6 +2041,25 @@ public final class An5AdaptersSmoke {
       equals("MySQL LIKE escape SQL", "`path` LIKE ? ESCAPE '!'", mysqlEsc.sql);
       equals("MySQL LIKE escape param", "%a\\b", mysqlEscParams.values().iterator().next());
 
+      Map<String, Object> nullsLast = map("score", map("sort", "desc", "nulls", "last"));
+      equals(
+          "Postgres orderBy nulls last",
+          "ORDER BY \"score\" DESC NULLS LAST",
+          SqlBuilder.buildOrderBy(nullsLast, Dialect.POSTGRES));
+      equals(
+          "SQLite orderBy nulls last",
+          "ORDER BY \"score\" DESC NULLS LAST",
+          SqlBuilder.buildOrderBy(nullsLast, Dialect.SQLITE));
+      equals(
+          "MSSQL orderBy nulls last",
+          "ORDER BY CASE WHEN [score] IS NULL THEN 1 ELSE 0 END ASC, [score] DESC",
+          SqlBuilder.buildOrderBy(nullsLast, Dialect.MSSQL));
+      Map<String, Object> nullsFirst = map("score", map("sort", "asc", "nulls", "first"));
+      equals(
+          "MySQL orderBy nulls first",
+          "ORDER BY CASE WHEN `score` IS NULL THEN 0 ELSE 1 END ASC, `score` ASC",
+          SqlBuilder.buildOrderBy(nullsFirst, Dialect.MYSQL));
+
       Map<String, Object> agg =
           grp.aggregate(
               new An5Aggregate()

@@ -838,9 +838,46 @@ public enum SQLBuilder {
     /// client may hand over whichever form its own language finds natural.
     public static func orderBy(_ orderBy: Any?, dialect: Dialect) -> String {
         var parts: [String] = []
-        for entry in orderEntries(orderBy) {
-            for (column, direction) in entry {
-                parts.append("\(dialect.quote(column)) \(direction.lowercased() == "desc" ? "DESC" : "ASC")")
+        let entries: [[String: Any?]]
+        if let list = orderBy as? [[String: String]] {
+            entries = list.map { $0.mapValues { $0 as Any? } }
+        } else if let list = orderBy as? [[String: Any?]] {
+            entries = list
+        } else if let single = orderBy as? [String: String] {
+            entries = [single.mapValues { $0 as Any? }]
+        } else if let single = orderBy as? [String: Any?] {
+            entries = [single]
+        } else if let pair = orderBy as? (String, String) {
+            entries = [[pair.0: pair.1]]
+        } else {
+            entries = []
+        }
+        for entry in entries {
+            for (column, rawSpec) in entry {
+                let expr = dialect.quote(column)
+                var direction = (rawSpec as? String) ?? "asc"
+                var nulls: String? = nil
+                if let specMap = rawSpec as? [String: Any?] {
+                    direction = (specMap["sort"] as? String) ?? "asc"
+                    if let rawNulls = specMap["nulls"] as? String {
+                        let upper = rawNulls.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                        if upper == "FIRST" || upper == "LAST" {
+                            nulls = upper
+                        }
+                    }
+                }
+                let dir = direction.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "desc" ? "DESC" : "ASC"
+                if let nulls {
+                    if dialect == .postgres || dialect == .sqlite {
+                        parts.append("\(expr) \(dir) NULLS \(nulls)")
+                    } else {
+                        let nullRank = nulls == "FIRST" ? 0 : 1
+                        let nonNullRank = nulls == "FIRST" ? 1 : 0
+                        parts.append("CASE WHEN \(expr) IS NULL THEN \(nullRank) ELSE \(nonNullRank) END ASC, \(expr) \(dir)")
+                    }
+                } else {
+                    parts.append("\(expr) \(dir)")
+                }
             }
         }
         return parts.isEmpty ? "" : "ORDER BY \(parts.joined(separator: ", "))"
