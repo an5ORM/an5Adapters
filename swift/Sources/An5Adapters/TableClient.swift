@@ -49,6 +49,7 @@ public struct TableClient {
         var sql = "\(columns) FROM \(tableSQL)\(noLock)"
         if !clause.isEmpty { sql += " WHERE \(clause.sql)" }
         if !orderBy.isEmpty { sql += " \(orderBy)" }
+        if query.take == 0 { return [] }
         sql += dialect.pagination(take: query.take, skip: query.skip, orderBy: orderBy)
 
         var rows = try adapter.query(sql, parameters(clause.parameters))
@@ -495,6 +496,7 @@ public struct TableClient {
             orderBy = "ORDER BY \(byColumns)"
         }
         if !orderBy.isEmpty { sql += " \(orderBy)" }
+        if aggregate.take == 0 { return [] }
         if paging {
             sql += dialect.pagination(take: aggregate.take, skip: aggregate.skip, orderBy: orderBy)
         }

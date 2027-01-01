@@ -645,6 +645,9 @@ namespace An5Orm
                 cols = string.Join(", ", quoted);
             }
 
+            if (take == 0)
+                return new List<T>();
+
             string query;
             if (take != null && !hasSkip)
             {
@@ -1316,6 +1319,8 @@ namespace An5Orm
             if (!string.IsNullOrEmpty(havingSql)) query += $" HAVING {havingSql}";
 
             var orderSql = SqlBuilder.BuildOrderBy(args.OrderBy, _dialect);
+            if (args.Take == 0)
+                return new List<Dictionary<string, object>>();
             var hasSkip = args.Skip != null;
             var hasTake = args.Take != null;
             if (!string.IsNullOrEmpty(orderSql)) query += $" {orderSql}";

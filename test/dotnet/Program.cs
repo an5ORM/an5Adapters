@@ -1005,6 +1005,12 @@ INSERT INTO grp_orders VALUES
         };
         Check("mysql orderBy nulls first", SqlBuilder.BuildOrderBy(nullsFirst, Dialect.Mysql), "ORDER BY CASE WHEN `score` IS NULL THEN 0 ELSE 1 END ASC, `score` ASC");
 
+        // take=0 short-circuits cleanly without invalid FETCH NEXT 0 ROWS ONLY
+        var takeZeroRows = grpTbl.FindMany(new FindManyArgs { Skip = 1, Take = 0 });
+        Check("findMany skip=1 take=0 empty", takeZeroRows.Count, 0);
+        var groupTakeZeroRows = grpTbl.GroupBy(new GroupByArgs { By = new List<string> { "status" }, Skip = 1, Take = 0 });
+        Check("groupBy skip=1 take=0 empty", groupTakeZeroRows.Count, 0);
+
         // Aggregate with per-field _count and string min/max preservation
         var agg = grpTbl.Aggregate(new AggregateArgs
         {

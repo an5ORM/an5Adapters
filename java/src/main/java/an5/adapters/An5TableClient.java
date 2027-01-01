@@ -149,6 +149,9 @@ public class An5TableClient {
     if (!orderSql.isEmpty()) {
       sql.append(' ').append(orderSql);
     }
+    if (Integer.valueOf(0).equals(query.takeValue())) {
+      return new ArrayList<Map<String, Object>>();
+    }
     sql.append(dialect.pagination(query.takeValue(), query.skipValue(), orderSql));
 
     List<Map<String, Object>> rows = adapter.exec(sql.toString(), where.params);
@@ -747,6 +750,9 @@ public class An5TableClient {
     }
     if (!orderSql.isEmpty()) {
       sql.append(' ').append(orderSql);
+    }
+    if (Integer.valueOf(0).equals(take)) {
+      return new ArrayList<Map<String, Object>>();
     }
     if (paging) {
       sql.append(dialect.pagination(take, skip, orderSql));

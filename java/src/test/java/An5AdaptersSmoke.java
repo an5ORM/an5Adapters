@@ -2124,6 +2124,14 @@ public final class An5AdaptersSmoke {
       equals("groupBy skip-only returns 2 groups", 2, offsetOnly.size());
       equals("groupBy skip-only first status", "open", offsetOnly.get(0).get("status"));
 
+      // take=0 short-circuits cleanly without emitting FETCH NEXT 0 ROWS ONLY on MSSQL
+      List<Map<String, Object>> findTakeZero =
+          grp.findMany(new An5Query().skip(1).take(0));
+      equals("findMany skip=1 take=0 empty", 0, findTakeZero.size());
+      List<Map<String, Object>> groupTakeZero =
+          grp.groupBy(new An5GroupBy().by("status").skip(1).take(0));
+      equals("groupBy skip=1 take=0 empty", 0, groupTakeZero.size());
+
       // Strict validation checks
       expectInvalidQuery("invalid filter mode", grp, map("status", map("equals", "paid", "mode", "fuzzy")));
       expectInvalidQuery("unknown model field in where", grp, map("bogus", "paid"));

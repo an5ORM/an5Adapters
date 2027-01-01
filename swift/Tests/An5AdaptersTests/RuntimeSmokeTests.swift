@@ -370,6 +370,22 @@ final class RuntimeSmokeTests: XCTestCase {
         XCTAssertEqual(Dialect.mssql.pagination(take: nil, skip: 5, orderBy: ""), " ORDER BY (SELECT NULL) OFFSET 5 ROWS")
     }
 
+    func testTakeZeroShortCircuits() throws {
+        let db = try An5Adapter(path: ":memory:")
+        try db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, grp TEXT, val INTEGER)")
+        try db.execute("INSERT INTO items (id, grp, val) VALUES (1, 'a', 10), (2, 'b', 20)")
+        let table = db.table("items")
+        var q = Query()
+        q.skip = 1
+        q.take = 0
+        XCTAssertTrue(try table.findMany(q).isEmpty)
+        var g = Aggregate()
+        g.by = ["grp"]
+        g.skip = 1
+        g.take = 0
+        XCTAssertTrue(try table.groupBy(g).isEmpty)
+    }
+
     // MARK: - Vectors
 
     func testVectors() {
