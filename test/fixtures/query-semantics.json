@@ -12,6 +12,14 @@
     {"name": "nested scalar NOT", "where": {"score": {"not": {"gte": 10}}}, "ids": [1]},
     {"name": "nested OR and NOT", "where": {"OR": [{"id": 1}, {"NOT": [{"id": 1}, {"id": 2}]}]}, "ids": [1,3]},
     {"name": "empty OR within AND", "where": {"AND": [{"OR": []}, {"score": {"gte": 0}}]}, "ids": []},
-    {"name": "nested compound key", "where": {"AND": [{"id_score": {"id": 2, "score": 10}}]}, "ids": [2]}
+    {"name": "nested compound key", "where": {"AND": [{"id_score": {"id": 2, "score": 10}}]}, "ids": [2]},
+    {"name": "empty in matches nothing", "where": {"score": {"in": []}}, "ids": []},
+    {"name": "empty notIn matches all", "where": {"score": {"notIn": []}}, "ids": [1,2,3]},
+    {"name": "in with null value", "where": {"score": {"in": [0, null]}}, "ids": [1]},
+    {"name": "notIn with null value", "where": {"score": {"notIn": [0, null]}}, "ids": [2,3]},
+    {"name": "in only null matches none", "where": {"score": {"in": [null]}}, "ids": []},
+    {"name": "notIn only null matches all", "where": {"score": {"notIn": [null]}}, "ids": [1,2,3]},
+    {"name": "NOT wrapping in with null", "where": {"score": {"not": {"in": [0, null]}}}, "ids": [2,3]},
+    {"name": "NOT wrapping notIn with null", "where": {"score": {"not": {"notIn": [0, null]}}}, "ids": [1]}
   ]
 }
