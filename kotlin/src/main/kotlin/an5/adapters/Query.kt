@@ -16,7 +16,7 @@ package an5.adapters
  */
 class QueryBuilder {
     private val clauses = mutableListOf<Where>()
-    private val order = mutableListOf<Map<String, String>>()
+    private val order = mutableListOf<Map<String, Any?>>()
     private var offset = 0
     private var limit: Int? = null
     private var columns: List<String>? = null
@@ -29,6 +29,11 @@ class QueryBuilder {
 
     fun orderBy(column: String, direction: Sort = Sort.ASC) {
         order += mapOf(column to direction.sql)
+    }
+
+    /** Orders by [column] with explicit null placement (`NULLS FIRST` / `NULLS LAST`). */
+    fun orderBy(column: String, direction: Sort, nulls: Nulls) {
+        order += mapOf(column to mapOf("sort" to direction.sql, "nulls" to nulls.sql))
     }
 
     /** Orders by several columns at once, each with its own direction. */
@@ -62,7 +67,7 @@ class QueryBuilder {
             query.where(if (clauses.size == 1) clauses[0].toJavaWhere() else andOf(*clauses.toTypedArray()).toJavaWhere())
         }
         if (order.isNotEmpty()) {
-            query.orderBy(order.toList())
+            query.orderBy(order.map { it.toJavaMap() })
         }
         query.skip(offset)
         query.take(limit)

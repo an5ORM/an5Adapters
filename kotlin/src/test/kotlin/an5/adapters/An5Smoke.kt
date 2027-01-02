@@ -21,6 +21,7 @@ object An5Smoke {
             autoIncrementCreate()
             filters()
             aggregates()
+            sortOrderNullsAndTakeZero()
             insensitiveGroupByHavingAndValidation()
             relations()
             relationFiltersAndValidation()
@@ -493,6 +494,51 @@ object An5Smoke {
             check("isNotNull") { users.findMany { where("name".isNotNull()) }.size == 3 }
             check("findFirst") { users.findFirst(mapOf("name" to "Ada"))?.int("score") == 10 }
             check("findFirst misses") { users.findFirst(mapOf("name" to "Nobody")) == null }
+        }
+    }
+
+    private fun sortOrderNullsAndTakeZero() {
+        openRelational().use { db ->
+            db.table("User").create(mapOf("id" to "u4", "name" to "NoScore", "score" to null))
+            val nullsLast = db.table("User").findMany {
+                orderBy("score", Sort.DESC, Nulls.LAST)
+                orderBy("id", Sort.ASC)
+            }
+            check("orderBy DESC NULLS LAST puts null last") {
+                nullsLast.map { it.string("id") } == listOf("u1", "u2", "u3", "u4")
+            }
+            val nullsFirst = db.table("User").findMany {
+                orderBy("score", Sort.ASC, Nulls.FIRST)
+                orderBy("id", Sort.ASC)
+            }
+            check("orderBy ASC NULLS FIRST puts null first") {
+                nullsFirst.map { it.string("id") } == listOf("u4", "u3", "u2", "u1")
+            }
+            val groupNullsFirst = db.table("User").groupBy("score") {
+                count()
+                orderBy("score", Sort.ASC, Nulls.FIRST)
+            }
+            check("groupBy orderBy ASC NULLS FIRST puts null first") {
+                groupNullsFirst.size == 4 && groupNullsFirst[0].get("score") == null
+            }
+            val groupNullsLast = db.table("User").groupBy("score") {
+                count()
+                orderBy("score", Sort.DESC, Nulls.LAST)
+            }
+            check("groupBy orderBy DESC NULLS LAST puts null last") {
+                groupNullsLast.size == 4 && groupNullsLast[3].get("score") == null
+            }
+            val takeZeroFind = db.table("User").findMany {
+                skip(1)
+                take(0)
+            }
+            check("findMany skip=1 take=0 returns empty") { takeZeroFind.isEmpty() }
+            val takeZeroGroup = db.table("User").groupBy("score") {
+                count()
+                skip(1)
+                take(0)
+            }
+            check("groupBy skip=1 take=0 returns empty") { takeZeroGroup.isEmpty() }
         }
     }
 

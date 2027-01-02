@@ -30,7 +30,7 @@ class AggregateBuilder {
     private val clauses = mutableListOf<Where>()
     private val havingClauses = mutableListOf<Where>()
     private val groups = mutableListOf<String>()
-    private val order = mutableListOf<Map<String, String>>()
+    private val order = mutableListOf<Map<String, Any?>>()
     private var offset = 0
     private var limit: Int? = null
 
@@ -77,6 +77,11 @@ class AggregateBuilder {
         order += mapOf(column to direction.sql)
     }
 
+    /** Orders grouped rows by [column] with explicit null placement (`NULLS FIRST` / `NULLS LAST`). */
+    fun orderBy(column: String, direction: Sort, nulls: Nulls) {
+        order += mapOf(column to mapOf("sort" to direction.sql, "nulls" to nulls.sql))
+    }
+
     /** Orders grouped rows by several columns at once, each with its own direction. */
     fun orderBy(columns: List<Pair<String, Sort>>) {
         order.addAll(columns.map { (column, direction) -> mapOf(column to direction.sql) })
@@ -119,7 +124,7 @@ class AggregateBuilder {
         }
         aggregate.by(*groups.toTypedArray())
         if (order.isNotEmpty()) {
-            aggregate.orderBy(order.toList())
+            aggregate.orderBy(order.map { it.toJavaMap() })
         }
         aggregate.skip(offset)
         aggregate.take(limit)

@@ -27,6 +27,12 @@ enum class Sort(val sql: String) {
     DESC("desc"),
 }
 
+/** Null placement option for explicit `ORDER BY` sorting. */
+enum class Nulls(val sql: String) {
+    FIRST("first"),
+    LAST("last"),
+}
+
 /**
  * The distance metrics a vector search understands.
  *
