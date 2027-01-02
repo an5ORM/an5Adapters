@@ -644,6 +644,40 @@ final class RuntimeSmokeTests: XCTestCase {
         XCTAssertThrowsError(try adapter.table("User").findMany(badCountQuery))
     }
 
+    func testSortOrderNullsPlacement() throws {
+        let adapter = try makeAdapter()
+        let users = adapter.table("User")
+        try users.create(["id": "u1", "name": "Alice", "score": 100])
+        try users.create(["id": "u2", "name": "Bob", "score": 50])
+        try users.create(["id": "u3", "name": "NoScore", "score": nil])
+
+        var nullsLast = Query()
+        nullsLast.orderBy("score", .desc, nulls: .last)
+        let lastRows = try users.findMany(nullsLast)
+        XCTAssertEqual(lastRows.compactMap { $0["id"] as? String }, ["u1", "u2", "u3"])
+
+        var nullsFirst = Query()
+        nullsFirst.orderBy("score", .asc, nulls: .first)
+        let firstRows = try users.findMany(nullsFirst)
+        XCTAssertEqual(firstRows.compactMap { $0["id"] as? String }, ["u3", "u2", "u1"])
+
+        var groupFirst = Aggregate()
+        groupFirst.by = ["score"]
+        groupFirst.count = true
+        groupFirst.orderBy("score", .asc, nulls: .first)
+        let groupFirstRows = try users.groupBy(groupFirst)
+        XCTAssertEqual(groupFirstRows.count, 3)
+        XCTAssertNil(groupFirstRows[0]["score"])
+
+        var groupLast = Aggregate()
+        groupLast.by = ["score"]
+        groupLast.count = true
+        groupLast.orderBy("score", .desc, nulls: .last)
+        let groupLastRows = try users.groupBy(groupLast)
+        XCTAssertEqual(groupLastRows.count, 3)
+        XCTAssertNil(groupLastRows[2]["score"])
+    }
+
     // MARK: - Transactions
 
     func testTransactionRollback() throws {

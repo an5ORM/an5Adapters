@@ -33,7 +33,7 @@ public struct TableClient {
     /// The rows matching `query`.
     public func findMany(_ query: Query) throws -> [Row] {
         let clause = try SQLBuilder.buildWhere(query.filter, dialect: dialect, model: model, metadata: metadata)
-        let orderBy = SQLBuilder.orderBy(query.orderBy, dialect: dialect)
+        let orderBy = SQLBuilder.orderBy(query.resolvedOrderBy, dialect: dialect)
         let relations = metadata.relations(model)
         let selected = query.select ?? []
         let includeKeys = collectIncludeKeys(query.include)
@@ -488,7 +488,7 @@ public struct TableClient {
         sql += " GROUP BY \(byColumns)"
         if !having.isEmpty { sql += " HAVING \(having.sql)" }
 
-        var orderBy = SQLBuilder.orderBy(aggregate.orderBy, dialect: dialect)
+        var orderBy = SQLBuilder.orderBy(aggregate.resolvedOrderBy, dialect: dialect)
         let paging = aggregate.take != nil || aggregate.skip > 0
         if orderBy.isEmpty && paging {
             // Paging an unordered result gives an arbitrary slice of the groups; ordering by

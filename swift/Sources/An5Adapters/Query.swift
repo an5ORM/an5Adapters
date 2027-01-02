@@ -8,6 +8,7 @@ public struct Query {
 
     public var filter: Where?
     public var orderBy: [[String: String]]
+    public var sortOrder: [[String: Any?]]
     public var skip: Int
     public var take: Int?
     public var select: [String]?
@@ -16,6 +17,7 @@ public struct Query {
     public init(
         filter: Where? = nil,
         orderBy: [[String: String]] = [],
+        sortOrder: [[String: Any?]] = [],
         skip: Int = 0,
         take: Int? = nil,
         select: [String]? = nil,
@@ -23,10 +25,23 @@ public struct Query {
     ) {
         self.filter = filter
         self.orderBy = orderBy
+        self.sortOrder = sortOrder
         self.skip = max(0, skip)
         self.take = take
         self.select = select
         self.include = include
+    }
+
+    /// Appends a sort entry with explicit null placement (`NULLS FIRST` / `NULLS LAST`).
+    public mutating func orderBy(_ column: String, _ direction: SortDirection = .asc, nulls: NullsOrder) {
+        sortOrder.append([column: ["sort": direction.rawValue.lowercased(), "nulls": nulls.rawValue]])
+    }
+
+    /// Merges legacy `orderBy` entries with `sortOrder` entries so `SQLBuilder.orderBy` honors both.
+    var resolvedOrderBy: Any {
+        if sortOrder.isEmpty { return orderBy }
+        if orderBy.isEmpty { return sortOrder }
+        return orderBy.map { $0 as [String: Any?] } + sortOrder
     }
 
     /// The same query with a row cap, leaving the caller's query untouched.
@@ -150,10 +165,23 @@ public struct Aggregate {
     public var having: Where?
     public var by: [String] = []
     public var orderBy: [[String: String]] = []
+    public var sortOrder: [[String: Any?]] = []
     public var skip = 0
     public var take: Int?
 
     public init() {}
+
+    /// Appends a grouped sort entry with explicit null placement (`NULLS FIRST` / `NULLS LAST`).
+    public mutating func orderBy(_ column: String, _ direction: SortDirection = .asc, nulls: NullsOrder) {
+        sortOrder.append([column: ["sort": direction.rawValue.lowercased(), "nulls": nulls.rawValue]])
+    }
+
+    /// Merges legacy `orderBy` entries with `sortOrder` entries so `SQLBuilder.orderBy` honors both.
+    var resolvedOrderBy: Any {
+        if sortOrder.isEmpty { return orderBy }
+        if orderBy.isEmpty { return sortOrder }
+        return orderBy.map { $0 as [String: Any?] } + sortOrder
+    }
 
     public var isEmpty: Bool {
         !count && countFields.isEmpty && sum.isEmpty && average.isEmpty && minimum.isEmpty && maximum.isEmpty
@@ -163,4 +191,10 @@ public struct Aggregate {
 public enum SortDirection: String, Sendable {
     case asc = "ASC"
     case desc = "DESC"
+}
+
+/// Null placement option for explicit `ORDER BY` sorting.
+public enum NullsOrder: String, Sendable {
+    case first = "first"
+    case last = "last"
 }
