@@ -2060,6 +2060,19 @@ public final class An5AdaptersSmoke {
           "ORDER BY CASE WHEN `score` IS NULL THEN 0 ELSE 1 END ASC, `score` ASC",
           SqlBuilder.buildOrderBy(nullsFirst, Dialect.MYSQL));
 
+      List<Map<String, Object>> noteLastRows =
+          grp.findMany(new An5Query().orderBy("note", "desc", "last"));
+      equals("An5Query orderBy nulls last keeps null last", true, noteLastRows.get(noteLastRows.size() - 1).get("note") == null);
+      List<Map<String, Object>> noteFirstRows =
+          grp.findMany(new An5Query().orderBy("note", "asc", "first"));
+      equals("An5Query orderBy nulls first keeps null first", true, noteFirstRows.get(0).get("note") == null);
+      List<Map<String, Object>> groupNoteFirst =
+          grp.groupBy(new An5GroupBy().by("note").count().orderBy("note", "asc", "first"));
+      equals("An5GroupBy orderBy nulls first keeps null first", true, groupNoteFirst.get(0).get("note") == null);
+      List<Map<String, Object>> groupNoteLast =
+          grp.groupBy(new An5GroupBy().by("note").count().orderBy("note", "desc", "last"));
+      equals("An5GroupBy orderBy nulls last keeps null last", true, groupNoteLast.get(groupNoteLast.size() - 1).get("note") == null);
+
       Map<String, Object> agg =
           grp.aggregate(
               new An5Aggregate()

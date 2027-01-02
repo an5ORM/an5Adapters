@@ -77,6 +77,12 @@ public class An5GroupBy extends An5Aggregate {
     return this;
   }
 
+  /** Orders grouped rows with explicit null placement ({@code "first"} or {@code "last"}). */
+  public An5GroupBy orderBy(String column, String direction, String nulls) {
+    this.orderBy = An5Aggregate.orderEntry(column, direction, nulls);
+    return this;
+  }
+
   public An5GroupBy orderBy(Object orderBy) {
     this.orderBy = orderBy;
     return this;

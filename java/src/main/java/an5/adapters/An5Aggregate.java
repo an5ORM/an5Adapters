@@ -137,4 +137,14 @@ public class An5Aggregate {
     entry.put(column, direction);
     return entry;
   }
+
+  /** Convenience for an explicit {@code { sort, nulls }} order entry ({@code "first"} or {@code "last"}). */
+  public static Map<String, Object> orderEntry(String column, String direction, String nulls) {
+    Map<String, Object> spec = new LinkedHashMap<String, Object>();
+    spec.put("sort", direction);
+    spec.put("nulls", nulls);
+    Map<String, Object> entry = new LinkedHashMap<String, Object>();
+    entry.put(column, spec);
+    return entry;
+  }
 }

@@ -38,9 +38,13 @@ public class An5Query {
   }
 
   public An5Query orderBy(String column, String direction) {
-    Map<String, Object> entry = new LinkedHashMap<String, Object>();
-    entry.put(column, direction);
-    this.orderBy = entry;
+    this.orderBy = An5Aggregate.orderEntry(column, direction);
+    return this;
+  }
+
+  /** Orders by a single column with explicit null placement ({@code "first"} or {@code "last"}). */
+  public An5Query orderBy(String column, String direction, String nulls) {
+    this.orderBy = An5Aggregate.orderEntry(column, direction, nulls);
     return this;
   }
 
