@@ -129,7 +129,7 @@ func TestTryBuildWhereWithModelRelationsAndDialectSQL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected Postgres error: %v", err)
 	}
-	if !strings.Contains(pgClause, `NOT EXISTS (SELECT 1 FROM "dbo"."users" AS r_user_isNot WHERE r_user_isNot."id" = "dbo"."orders"."user_id" AND (LOWER(r_user_isNot."email") LIKE LOWER($1)))`) {
+	if !strings.Contains(pgClause, `NOT EXISTS (SELECT 1 FROM "dbo"."users" AS r_user_isNot WHERE r_user_isNot."id" = "dbo"."orders"."user_id" AND (r_user_isNot."email" ILIKE $1))`) {
 		t.Fatalf("unexpected Postgres to-one SQL: %s", pgClause)
 	}
 	if len(pgArgs) != 1 || pgArgs[0] != "%spam%" {
@@ -226,7 +226,7 @@ func TestTryBuildHavingWithModelAndModeInsensitiveIn(t *testing.T) {
 			"mode": "insensitive",
 		},
 	}, "User", DialectPostgres, pgPh)
-	if err != nil || nestedClause != `NOT (LOWER("email") LIKE LOWER($1))` || len(nestedArgs) != 1 || nestedArgs[0] != "alice%" {
+	if err != nil || nestedClause != `NOT ("email" ILIKE $1)` || len(nestedArgs) != 1 || nestedArgs[0] != "alice%" {
 		t.Fatalf("unexpected nested insensitive not clause=%q args=%#v err=%v", nestedClause, nestedArgs, err)
 	}
 
@@ -248,7 +248,7 @@ func TestTryBuildHavingWithModelAndModeInsensitiveIn(t *testing.T) {
 	}, []string{"status"}, "Order", DialectPostgres, func(n int) string {
 		return fmt.Sprintf("$%d", n+1)
 	})
-	if err != nil || havingNotClause != `NOT (LOWER("status") LIKE LOWER($2))` {
+	if err != nil || havingNotClause != `NOT ("status" ILIKE $2)` {
 		t.Fatalf("unexpected having nested insensitive not clause=%q err=%v", havingNotClause, err)
 	}
 
@@ -445,7 +445,7 @@ func TestLikeWildcardEscaping(t *testing.T) {
 	clause, args, err := TryBuildWhereWithModel(map[string]interface{}{
 		"code": map[string]interface{}{"contains": "100%_!x", "mode": "insensitive"},
 	}, "", DialectPostgres, pgPh)
-	if err != nil || clause != `LOWER("code") LIKE LOWER($1) ESCAPE '!'` || len(args) != 1 || args[0] != "%100!%!_!!x%" {
+	if err != nil || clause != `"code" ILIKE $1 ESCAPE '!'` || len(args) != 1 || args[0] != "%100!%!_!!x%" {
 		t.Fatalf("unexpected postgres LIKE escape: %s %#v %v", clause, args, err)
 	}
 

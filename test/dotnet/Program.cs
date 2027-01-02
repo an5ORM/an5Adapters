@@ -966,7 +966,7 @@ INSERT INTO grp_orders VALUES
             },
             pgLikeParams,
             Dialect.Postgres);
-        Check("postgres LIKE escape SQL", pgLikeSql.Contains("ESCAPE '!'", StringComparison.Ordinal), true);
+        Check("postgres LIKE escape SQL", pgLikeSql.Contains("ILIKE", StringComparison.Ordinal) && pgLikeSql.Contains("ESCAPE '!'", StringComparison.Ordinal), true);
         Check("postgres LIKE escape param", pgLikeParams.Values.First(), "%100!%!_!!x%");
 
         var mssqlLikeParams = new Dictionary<string, object>();

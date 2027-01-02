@@ -1114,7 +1114,9 @@ namespace An5Orm
                         var escapeClause = hasEscape ? " ESCAPE '!'" : string.Empty;
                         parameters[baseName + suffix] = pattern;
                         conditions.Add(insensitive
-                            ? $"LOWER({expr}) LIKE LOWER({Placeholder(baseName + suffix)}){escapeClause}"
+                            ? (dialect == Dialect.Postgres
+                                ? $"{expr} ILIKE {Placeholder(baseName + suffix)}{escapeClause}"
+                                : $"LOWER({expr}) LIKE LOWER({Placeholder(baseName + suffix)}){escapeClause}")
                             : $"{expr} LIKE {Placeholder(baseName + suffix)}{escapeClause}");
                         break;
                     }

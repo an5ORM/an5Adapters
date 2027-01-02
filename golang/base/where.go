@@ -573,7 +573,11 @@ func buildExprConditionsWithMode(expr string, label string, value interface{}, a
 				escapeClause = " ESCAPE '!'"
 			}
 			if insensitive {
-				parts = append(parts, fmt.Sprintf("LOWER(%s) LIKE LOWER(%s)%s", expr, addArg(pattern), escapeClause))
+				if dialect == DialectPostgres {
+					parts = append(parts, fmt.Sprintf("%s ILIKE %s%s", expr, addArg(pattern), escapeClause))
+				} else {
+					parts = append(parts, fmt.Sprintf("LOWER(%s) LIKE LOWER(%s)%s", expr, addArg(pattern), escapeClause))
+				}
 			} else {
 				parts = append(parts, fmt.Sprintf("%s LIKE %s%s", expr, addArg(pattern), escapeClause))
 			}
